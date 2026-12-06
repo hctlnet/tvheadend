@@ -209,6 +209,7 @@ typedef struct htsp_subscription {
   int hs_90khz;
 
   int64_t hs_queue_depth;
+  int hs_queue_depth_rate;  /* no queueDepth asked: the depth follows the rate */
 
   /* data rate of the stream (bytes/s, smoothed over the last seconds) */
   int64_t hs_rate;
@@ -2724,7 +2725,7 @@ static void _bytes_out_cb(void *aux)
 static htsmsg_t *
 htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
 {
-  uint32_t chid, sid, weight, req90khz, timeshiftPeriod = 0;
+  uint32_t chid, sid, weight, req90khz, timeshiftPeriod = 0, qdepth;
   const char *str, *profile_id;
   channel_t *ch;
   htsp_subscription_t *hs;
@@ -2769,8 +2770,15 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
    * AIT for HbbTV) and to be told about it */
   hs->hs_early_start = htsmsg_get_u32_or_default(in, "earlyStart", 0);
   hs->hs_report_noaccess = htsmsg_get_u32_or_default(in, "reportNoAccess", 0);
-  hs->hs_queue_depth = htsmsg_get_u32_or_default(in, "queueDepth",
-						 HTSP_DEFAULT_QUEUE_DEPTH);
+  /* the bytes waiting for the client from which video frames are dropped
+   * (B frames, P at twice, all at three times that); a client that does not
+   * ask gets the default, but at least 1.5 s of the stream */
+  if (htsmsg_get_u32(in, "queueDepth", &qdepth)) {
+    hs->hs_queue_depth = HTSP_DEFAULT_QUEUE_DEPTH;
+    hs->hs_queue_depth_rate = 1;
+  } else {
+    hs->hs_queue_depth = qdepth;
+  }
   htsp_init_queue(&hs->hs_q, 0);
 
   hs->hs_sid = sid;
@@ -4340,6 +4348,9 @@ static const char frametypearray[PKT_NTYPES] = {
 /**
  * Build a htsmsg from a th_pkt and enqueue it on our HTSP service
  */
+/* the queue depth from the measured rate at most this much (bytes) */
+#define HTSP_RATE_DEPTH_MAX (40000000LL / 8 * 3 / 2)
+
 static void
 htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
 {
@@ -4350,7 +4361,7 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
   int64_t qlen = hs->hs_q.hmq_payload;
   int video = SCT_ISVIDEO(pkt->pkt_type);
   int64_t now;
-  int64_t depth;
+  int64_t depth, rdepth;
   size_t payloadlen;
 
   if (pkt->pkt_err)
@@ -4384,10 +4395,16 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
     hs->hs_rate_bytes = 0;
   }
 
-  /* the queue depth asked for, at least one and a half seconds of the stream */
+  /* the queue depth the client asked for, as asked (a small one keeps the
+   * delay small); without one the default, at least one and a half seconds
+   * of the stream - that at most 1.5 s of 40 Mbit/s (UHD on DVB-S2 is
+   * 20-25): slow clients of a fast stream must not fill the memory */
   depth = hs->hs_queue_depth;
-  if (hs->hs_rate * 3 / 2 > depth)
-    depth = hs->hs_rate * 3 / 2;
+  if (hs->hs_queue_depth_rate) {
+    rdepth = MIN(hs->hs_rate * 3 / 2, (int64_t)HTSP_RATE_DEPTH_MAX);
+    if (rdepth > depth)
+      depth = rdepth;
+  }
 
   if(video &&
      ((qlen > depth     && pkt->v.pkt_frametype == PKT_B_FRAME) ||
