@@ -231,6 +231,16 @@ dvb_network_class_orbital_pos_list ( void *o, const char *lang )
 
 PROP_DOC(predefinedmuxlist)
 
+static htsmsg_t *
+dvb_network_class_unlisted_enum ( void *o, const char *lang )
+{
+  static const struct strtab tab[] = {
+    { N_("Delete"),                        MN_UNLISTED_DELETE },
+    { N_("Disable (missing in PAT/SDT)"),  MN_UNLISTED_DISABLE },
+  };
+  return strtab2htsmsg(tab, 1, lang);
+}
+
 const idclass_t dvb_network_class =
 {
   .ic_super      = &mpegts_network_class,
@@ -251,6 +261,26 @@ const idclass_t dvb_network_class =
       .off      = offsetof(dvb_network_t, ln_tsid_accept_zero),
       .def.i    = 0,
       .opts     = PO_EXPERT,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "unlisted_services",
+      .name     = N_("Services no longer listed"),
+      .desc     = N_("What becomes of a service that neither the PAT nor "
+                     "the SDT of its own transponder lists any more, when "
+                     "a scan read both tables whole: it is deleted (with "
+                     "its channel link), or it is disabled and marked as "
+                     "missing in PAT/SDT - then it is enabled again when "
+                     "the transponder lists it again. A service that is "
+                     "only in the SDT stays (a channel that is on air at "
+                     "times). Services with automatic checking disabled "
+                     "are left alone. Nothing is done in a scan in which "
+                     "the transponder told another TSID or ONID than "
+                     "before."),
+      .off      = offsetof(mpegts_network_t, mn_unlisted),
+      .list     = dvb_network_class_unlisted_enum,
+      .def.i    = MN_UNLISTED_DELETE,
+      .opts     = PO_ADVANCED | PO_DOC_NLIST,
     },
     {}
   }

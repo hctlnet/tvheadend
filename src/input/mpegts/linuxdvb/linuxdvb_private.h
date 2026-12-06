@@ -141,6 +141,11 @@ struct linuxdvb_frontend
   int                       lfe_search_fails;   /* Neumo: searches that ended without the carrier */
   int                       lfe_blind_narrow;   /* Neumo: a blind tune of a narrow carrier */
   int                       lfe_blind;          /* Neumo: a blind tune */
+  int                       lfe_pls_list;       /* Neumo: how many PLS codes the tune gave the driver to try */
+  uint32_t                  lfe_pls_gold[64];   /* their gold codes (LINUXDVB_PLS_CANDIDATES) */
+  int                       lfe_range_read;     /* FE_GET_INFO was asked for the range below */
+  uint32_t                  lfe_range_min;      /* the frequencies the tuner tunes (kHz for a */
+  uint32_t                  lfe_range_max;      /* satellite tuner), 0 0: not known */
   int64_t                   lfe_other_retry;    /* Neumo: mclk() of the next search after another carrier */
   int                       lfe_other_hold;     /* Neumo: locked again, on another carrier: the input
                                                  * thread drops its packets */
@@ -734,6 +739,10 @@ void linuxdvb_rotor_feed_lost ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp )
 /* ... and the device of that tuner, kept open for the wait, closes when
  * its demod is idle */
 void linuxdvb_frontend_wait_close ( linuxdvb_frontend_t *lfe );
+
+/* the frequencies the tuner tunes (FE_GET_INFO, read once): 1 and *min,
+ * *max; 0 not known */
+int linuxdvb_frontend_range ( linuxdvb_frontend_t *lfe, uint32_t *min, uint32_t *max );
 
 /*
  * FE_SET_PROPERTY and FE_GET_PROPERTY. The headers of the Neumo driver give

@@ -660,13 +660,15 @@ mpegts_submux_find ( mpegts_mux_t *parent, const char *chain )
   return NULL;
 }
 
-void
-mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len )
+/* a field of what the last scan of the parent found at the chain of a
+ * sub-mux ("info", "content"), into buf; "" none */
+static void
+submux_find_field ( mpegts_mux_t *mm, const char *field, char *buf, size_t len )
 {
   mpegts_mux_t *parent = mpegts_mux_is_submux(mm) ? mpegts_submux_parent(mm) : NULL;
   htsmsg_field_t *f;
   htsmsg_t *e;
-  const char *chain, *info;
+  const char *chain, *value;
 
   *buf = '\0';
   if (parent == NULL || parent->mm_probe_finds == NULL)
@@ -675,12 +677,24 @@ mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len )
     if ((e = htsmsg_field_get_map(f)) == NULL)
       continue;
     chain = htsmsg_get_str(e, "chain");
-    info = htsmsg_get_str(e, "info");
-    if (chain && info && mpegts_submux_chain_same(chain, mm->mm_sub_chain)) {
-      snprintf(buf, len, "%s", info);
+    value = htsmsg_get_str(e, field);
+    if (chain && value && mpegts_submux_chain_same(chain, mm->mm_sub_chain)) {
+      snprintf(buf, len, "%s", value);
       return;
     }
   }
+}
+
+void
+mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len )
+{
+  submux_find_field(mm, "info", buf, len);
+}
+
+void
+mpegts_submux_content ( mpegts_mux_t *mm, char *buf, size_t len )
+{
+  submux_find_field(mm, "content", buf, len);
 }
 
 
@@ -704,10 +718,10 @@ mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
 {
   htsmsg_field_t *f;
   htsmsg_t *e;
-  const char *chain, *out, *label, *info;
+  const char *chain, *out, *label, *info, *content;
   mpegts_service_t *ms;
   char name[256];
-  char lbuf[256], ibuf[512];
+  char lbuf[256], ibuf[512], cbuf[40];
   char svc[16];
   uint32_t sid;
   size_t n = 0, w;
@@ -728,9 +742,12 @@ mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
       continue;
     label = htsmsg_get_str(e, "label");
     info = htsmsg_get_str(e, "info");
+    content = htsmsg_get_str(e, "content");
     /* (the service of the mux the stream is in, where one has it: it is
-     * called as that service, like a sub-mux in one) */
+     * called as that service, like a sub-mux in one; empty before a content) */
     svc[0] = '\0';
+    if (content)
+      snprintf(svc, sizeof(svc), "\t");
     if ((sid = htsmsg_get_u32_or_default(e, "service", 0)) != 0) {
       snprintf(svc, sizeof(svc), "\t%u", sid);
       ms = mpegts_service_find(mm, sid, 0, 0, NULL);
@@ -738,9 +755,10 @@ mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
                                             name, sizeof(name)))
         label = name;
     }
-    w = snprintf(buf + n, len - n, "%s%s\t%s\t%s%s", n ? "\n" : "", chain,
+    w = snprintf(buf + n, len - n, "%s%s\t%s\t%s%s%s%s", n ? "\n" : "", chain,
                  submux_found_field(label, lbuf, sizeof(lbuf)),
-                 submux_found_field(info, ibuf, sizeof(ibuf)), svc);
+                 submux_found_field(info, ibuf, sizeof(ibuf)), svc,
+                 content ? "\t" : "", submux_found_field(content, cbuf, sizeof(cbuf)));
     /* whole lines only: one that does not fit goes, with the rest */
     if (w >= len - n) {
       buf[n] = '\0';
@@ -847,20 +865,65 @@ mpegts_submux_chain_check ( mpegts_mux_t *parent, const char *text, char *err, s
   return r;
 }
 
+/* whether an address of the chain holds a key ("biss=<key>", which a stage
+ * descrambles a PID with outside tvheadend). Not taken in a chain: here the
+ * CA client gives the keys and the service of the parent descrambles the
+ * PIDs (a scrambled packet never reaches the first stage), and the chain is
+ * kept in the configuration and told in the log as it is */
+int
+mpegts_submux_chain_has_key ( const char *text )
+{
+  const char *p = text;
+
+  while (p && (p = strstr(p, "biss=")) != NULL) {
+    if (p == text || p[-1] == ' ' || p[-1] == ';' || p[-1] == '\t')
+      return 1;
+    p += 5;
+  }
+  return 0;
+}
+
+/* the service of the parent whose PMT lists the PIDs the first stage of the
+ * chain names - as a scan finds it for a sub-mux it found: its PIDs are
+ * taken through that service then, descrambled where it is scrambled. 0:
+ * none, more than one, or a first stage that names no PIDs */
+uint16_t
+mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text )
+{
+  const decap_stage_t *stage[SUBMUX_CHAIN_MAX];
+  submux_chain_t c;
+  uint16_t pids[SUBMUX_IN_PIDS];
+  char err[160];
+  uint16_t sid = 0;
+  int n = 0;
+
+  submux_chain_parse(&c, text);
+  if (submux_chain_resolve(&c, mpegts_decap_mux_kind(parent), stage, err, sizeof(err)) == 0 &&
+      DECAP_STAGE_HAS(stage[0], in_pids))
+    n = stage[0]->in_pids(c.sc_address[0], pids, SUBMUX_IN_PIDS);
+  if (n > 0)
+    sid = mpegts_decap_service_of_pids(parent, pids, MIN(n, SUBMUX_IN_PIDS));
+  submux_chain_free(&c);
+  return sid;
+}
+
 /* a new sub-mux: the tuning of its parent (what its network class needs) and
  * its settings, the parent, the chain, the label - not what belongs to the TS
- * of the parent (its ids, its EPG module, its character set, a SID filter) or
- * to the mux itself. An input stream of a transponder has its stream id in
- * its tuning, for a tuner that picks the stream itself */
+ * of the parent (its ids, also the ONID its SDT told, its EPG module, its
+ * character set, a SID filter) or to the mux itself (the name the mux it is
+ * in gives it). An input stream of a transponder has its stream id in its
+ * tuning, for a tuner that picks the stream itself. (All the parent saves
+ * is taken but this list: a field a mux gets later goes into new sub-muxes
+ * unless it is named here) */
 mpegts_mux_t *
 mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *label )
 {
   static const char *const drop[] = {
-    "parent", "parent_service", "chain", "label", "frames", "scan_result",
+    "parent", "parent_service", "chain", "label", "sub_given", "frames", "scan_result",
     "scan_first", "scan_last", "scan_tried", "scan_lock", "scan_signal",
     "scan_signal_scale", "scan_snr", "scan_snr_scale", "uuid", "name", "created",
     "network", "network_uuid",
-    "pnetwork_name", "num_svc", "num_chn", "onid", "tsid", "cridauth",
+    "pnetwork_name", "num_svc", "num_chn", "onid", "sdt_onid", "tsid", "cridauth",
     "epg_module_id", "charset", "sid_filter", "sdr_window",
     /* a sub-mux comes out of its parent's stream: what the parent is
      * fetched by, its entry in a playlist and its SAT>IP frequencies are

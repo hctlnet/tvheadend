@@ -132,6 +132,13 @@ api_decap_submux_create
    * blindscan: the user typed the chain */
   if (mm == NULL) {
     r = ENOENT;
+  /* (a key is not told in the log: the chain is not named) */
+  } else if (mpegts_submux_chain_has_key(chain)) {
+    tvhwarn(LS_DECAP, "%s - no sub-mux: a key in its chain (the CA client gives the keys, "
+            "the service of the parent descrambles its PIDs)", mm->mm_nicename);
+    *resp = htsmsg_create_map();
+    htsmsg_add_str(*resp, "error", "no key in a chain: the CA client gives the keys, and the "
+                   "service of the parent descrambles its PIDs");
   } else if (mpegts_submux_chain_check(mm, chain, err, sizeof(err))) {
     tvhwarn(LS_DECAP, "%s - no sub-mux \"%s\": %s", mm->mm_nicename, chain, err);
     *resp = htsmsg_create_map();
@@ -144,7 +151,17 @@ api_decap_submux_create
     *resp = htsmsg_create_map();
     htsmsg_add_str(*resp, "error", "the network of the mux makes no sub-muxes");
   } else {
-    tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\" (by hand)", mm->mm_nicename, chain);
+    /* its PIDs through the service whose PMT lists them, as for a sub-mux a
+     * scan found: descrambled where that is scrambled */
+    uint16_t sid = mpegts_submux_chain_service(mm, chain);
+    if (sid) {
+      sub->mm_sub_service = sid;
+      idnode_changed(&sub->mm_id);
+      tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\" (by hand), carried in the service %d",
+              mm->mm_nicename, chain, sid);
+    } else {
+      tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\" (by hand)", mm->mm_nicename, chain);
+    }
     if (sub->mm_enabled == MM_ENABLE)
       mpegts_network_scan_queue_add(sub, SUBSCRIPTION_PRIO_SCAN_USER, SUBSCRIPTION_USERSCAN, 0);
     *resp = htsmsg_create_map();

@@ -20,6 +20,9 @@
 #include "input.h"
 #include "input/mpegts/mpegts_dvb.h"
 #include "input/mpegts/mpegts_pidstats.h"
+#if ENABLE_DECAP
+#include "input/mpegts/mpegts_decap.h"
+#endif
 
 /******************************************************************************
  * Timer
@@ -120,6 +123,53 @@ mpegts_network_scan_parent_first ( const mpegts_mux_t *mm )
     return 0;
   return parent->mm_scan_ended <= mm->mm_scan_queued;
 }
+
+/* A sub-mux unpacked from the stream of its parent (an input stream too, out
+ * of the BBFrames its parent is tuned for - not one a tuner picks itself)
+ * whose parent waits for its own scan, or is tuned
+ * for it and its receiver tells no lock yet: it starts with the lock of the parent
+ * (mpegts_network_scan_submux_kick), on the tuner the parent has. Started
+ * before, it would tune the parent itself - or find no tuner for it and
+ * try again and again. A parent tuned for other work: the sub-mux joins it
+ * at once; one that is scanned no more: the sub-mux goes as before. */
+static int
+mpegts_network_scan_parent_tunes ( const mpegts_mux_t *mm )
+{
+  const mpegts_mux_t *parent;
+
+  if (!mpegts_mux_is_submux(mm) || (parent = mpegts_submux_parent(mm)) == NULL)
+    return 0;
+  /* (an input stream of a transponder not tuned for its BBFrames: a tuner
+   * picks it itself, it needs no parent) */
+  if (mpegts_submux_isi(mm) >= 0 && mpegts_decap_mux_kind((mpegts_mux_t *)parent) != DECAP_GS)
+    return 0;
+  /* (a lock only from a receiver that tells one: a tuner, a stage that
+   * demodulates - not a SAT>IP or HDHomeRun input, nor a sub-mux that is
+   * only unpacked, where the sub-mux joins its parent at once) */
+  if (parent->mm_scan_state == MM_SCAN_STATE_ACTIVE)
+    return parent->mm_scan_rx.told && !parent->mm_scan_rx.locked;
+  if (parent->mm_active)
+    return 0;
+  return parent->mm_scan_state == MM_SCAN_STATE_PEND ||
+         (parent->mm_scan_state == MM_SCAN_STATE_IPEND &&
+          mm->mm_scan_state == MM_SCAN_STATE_IPEND);
+}
+
+/* the scan of a mux has its lock: its sub-muxes that wait for it start now,
+ * not with the next round of the queue */
+static void
+mpegts_network_scan_submux_kick ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *sub;
+
+  MPEGTS_SUBMUX_FOREACH(sub, mm)
+    if (sub->mm_scan_state == MM_SCAN_STATE_PEND || sub->mm_scan_state == MM_SCAN_STATE_IPEND) {
+      tvhdebug(LS_MPEGTS, "%s - locked: the scans of its sub-muxes start", mm->mm_nicename);
+      mtimer_arm_rel(&mm->mm_network->mn_scan_timer, mpegts_network_scan_timer_cb,
+                     mm->mm_network, 0);
+      return;
+    }
+}
 #endif
 
 /*
@@ -194,6 +244,11 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
    * brings it) */
   if (mpegts_network_scan_parent_first(mm)) {
     tvhtrace(LS_MPEGTS, "%s - scan waits for the service it is carried in", mm->mm_nicename);
+    return 0;
+  }
+  /* (it starts with the lock of the parent's scan, on that tuner) */
+  if (mpegts_network_scan_parent_tunes(mm)) {
+    tvhtrace(LS_MPEGTS, "%s - scan waits for the lock of its parent", mm->mm_nicename);
     return 0;
   }
 #endif
@@ -347,6 +402,9 @@ mpegts_mux_scan_signal
   if (lock && !mm->mm_scan_rx.locked) {
     mm->mm_scan_rx.locked = 1;
     mpegts_mux_scan_locked(mm);
+#if ENABLE_DECAP
+    mpegts_network_scan_submux_kick(mm);
+#endif
   }
   /* the level: of whatever comes in. A receiver that changes its scale
    * (a driver that answers another way after a while): from then on */

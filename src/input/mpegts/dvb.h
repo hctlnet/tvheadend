@@ -156,6 +156,11 @@ struct lang_str;
 #define DVB_DESC_DATA_BROADCAST       0x64
 #define DVB_DESC_SCRAMBLING           0x65
 #define DVB_DESC_DATA_BROADCAST_ID    0x66
+#define DVB_DATA_BROADCAST_ID_SSU     0x000A   /* system software update */
+/* the applications a stream signals (an AIT; ETSI TS 102 809): of which
+ * type, HbbTV among them (ETSI TS 102 796) */
+#define DVB_DESC_APP_SIGNALLING       0x6F
+#define DVB_APP_TYPE_HBBTV            0x0010
 #define DVB_DESC_TRANSPORT_STREAM     0x67
 #define DVB_DESC_DSNG                 0x68
 #define DVB_DESC_PDC                  0x69

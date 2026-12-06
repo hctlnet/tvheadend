@@ -418,6 +418,11 @@ dvb_psi_parse_pmt
   caid_t *c, *cn;
   char listed[2048];   /* all the streams of the largest PMT: ~200 of 9 bytes */
   size_t listed_len = 0;
+  int listed_es;       /* this stream is in the list: its note may follow */
+  int data_id;         /* its data broadcast id, -1 none */
+  uint32_t data_oui[4];/* ... of a system software update: whose receivers it is for */
+  int data_ouis, q, e;
+  int hbbtv;           /* it signals HbbTV applications (an AIT) */
 
   listed[0] = '\0';
   version = (ptr[2] >> 1) & 0x1f;
@@ -478,9 +483,13 @@ dvb_psi_parse_pmt
     tvhdebug(mt->mt_subsys, "%s:  pid %04X estype %d", mt->mt_name, pid, estype);
     tvhlog_hexdump(mt->mt_subsys, ptr, 5);
     /* what the PMT lists, as it lists it */
-    if (listed_len + 12 < sizeof(listed))
+    listed_es = listed_len + 12 < sizeof(listed);
+    if (listed_es)
       listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, "%s%u:%u",
                              listed_len ? "," : "", pid, estype);
+    data_id = -1;
+    data_ouis = 0;
+    hbbtv = 0;
 
     ptr += 5;
     len -= 5;
@@ -670,11 +679,45 @@ dvb_psi_parse_pmt
           hts_stream_type = SCT_RDS;
         break;
 
+      case DVB_DESC_DATA_BROADCAST_ID:
+        /* what the data of the stream is for. A system software update
+         * (ETSI TS 102 006) tells the makers whose receivers it is for:
+         * a list of OUIs, each with a selector */
+        if (dlen < 2)
+          break;
+        data_id = (ptr[0] << 8) | ptr[1];
+        if (data_id != DVB_DATA_BROADCAST_ID_SSU || dlen < 3)
+          break;
+        e = MIN(dlen, 3 + ptr[2]);
+        for (q = 3; q + 6 <= e; q += 6 + ptr[q + 5])
+          if (data_ouis < ARRAY_SIZE(data_oui))
+            data_oui[data_ouis++] = (ptr[q] << 16) | (ptr[q + 1] << 8) | ptr[q + 2];
+        break;
+
+      case DVB_DESC_APP_SIGNALLING:
+        /* the types of the applications its AIT has, each with the version
+         * of that: of HbbTV ones? */
+        for (q = 0; q + 3 <= dlen; q += 3)
+          if ((((ptr[q] & 0x7f) << 8) | ptr[q + 1]) == DVB_APP_TYPE_HBBTV)
+            hbbtv = 1;
+        break;
+
       default:
         break;
       }
       len -= dlen; ptr += dlen; dllen -= dlen;
     }
+
+    /* (the note of the stream behind its entry: ":b<id>" and ".<OUI>"s,
+     * ":h" for one that signals HbbTV applications) */
+    if (listed_es && data_id >= 0 && listed_len + 8 + 7 * data_ouis < sizeof(listed)) {
+      listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":b%04x", data_id);
+      for (q = 0; q < data_ouis; q++)
+        listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ".%06x",
+                               data_oui[q]);
+    }
+    if (listed_es && hbbtv && listed_len + 3 < sizeof(listed))
+      listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":h");
 
     if (supp_lang)
       lang = supp_lang;

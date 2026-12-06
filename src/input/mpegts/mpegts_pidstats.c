@@ -35,8 +35,11 @@
  * the frames carry is not looked at here: the stages of the sub-muxes tell.
  */
 
+#include "build.h"
 #include "mpegts_pidstats.h"
+#if ENABLE_DECAP
 #include "tvh_decap_host.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -110,6 +113,7 @@ ps_bbheader_mode ( const uint8_t *h )
   return m == 0 || m == 1 ? m : -1;
 }
 
+#if ENABLE_DECAP
 /*
  * MATYPE-2 of a frame of a multistream transponder: its input stream - or,
  * on some carriers, a number that counts the frames, which is no stream at
@@ -121,14 +125,10 @@ ps_bbheader_mode ( const uint8_t *h )
  * to a number, a counter does not.
  */
 static void
-ps_isi ( mpegts_pidstats_bb_t *bb, uint8_t isi )
+ps_isi_counter ( mpegts_pidstats_bb_t *bb, uint8_t isi )
 {
   const uint8_t step = (uint8_t)(isi - bb->isi_last);
 
-  if (!(bb->isis[isi >> 3] & (1 << (isi & 7)))) {
-    bb->isis[isi >> 3] |= 1 << (isi & 7);
-    bb->isi_values++;
-  }
   if (bb->isi_pairs >= DECAP_GS_ORDER_PAIRS) {
     bb->isi_last = isi;
     return;
@@ -146,6 +146,23 @@ ps_isi ( mpegts_pidstats_bb_t *bb, uint8_t isi )
   bb->isi_counter = bb->isi_values >= DECAP_GS_ORDER_VALUES &&
                     bb->isi_forward * 100 >= bb->isi_pairs * DECAP_GS_ORDER_PERCENT &&
                     bb->isi_back <= DECAP_GS_ORDER_BACK;
+}
+#endif
+
+/* the MATYPE-2 of a multistream frame: its value, and whether the values
+ * count the frames - by the limits of tvh-decap, so only in a build with
+ * it (without it the frames of a transponder have no use: no sub-mux is
+ * unpacked from them; the statistics show the values, not the counter) */
+static void
+ps_isi ( mpegts_pidstats_bb_t *bb, uint8_t isi )
+{
+  if (!(bb->isis[isi >> 3] & (1 << (isi & 7)))) {
+    bb->isis[isi >> 3] |= 1 << (isi & 7);
+    bb->isi_values++;
+  }
+#if ENABLE_DECAP
+  ps_isi_counter(bb, isi);
+#endif
 }
 
 /* a packet of the BBFrame PID: Neumo puts the bytes of the frames in the

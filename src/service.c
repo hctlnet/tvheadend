@@ -105,6 +105,10 @@ service_class_encrypted_get ( void *p )
 static int service_streams_known(const service_t *t);
 
 /* what the service is: its type where its streams bear it out */
+static int service_tv_any_size(const service_t *t);
+static int service_has_video(const service_t *t);
+static int service_video_height(const service_t *t);
+
 static const void *
 service_class_kind_get ( void *obj )
 {
@@ -115,8 +119,18 @@ service_class_kind_get ( void *obj )
   /* (what was never looked into is not known, whatever it is taken as) */
   if (svc->s_type_user == ST_UNSET && !service_streams_known(svc))
     s = "Unknown";
+  /* (television of no named size whose picture was never seen) */
+  else if (service_tv_any_size(svc) && service_has_video(svc) &&
+           !service_video_height(svc))
+    s = "TV";
   else
     s = service_servicetype_txt(svc);
+#if ENABLE_MPEGTS
+  /* (no sound, no picture: an HbbTV application, whatever its SDT says) */
+  if (!strcmp(s, "Other") && svc->s_source_type == S_MPEG_TS &&
+      mpegts_service_hbbtv_only((mpegts_service_t *)svc))
+    s = "HbbTV";
+#endif
   tvh_mutex_unlock(&svc->s_stream_mutex);
   return &s;
 }
@@ -249,11 +263,16 @@ const idclass_t service_class = {
       .name     = N_("Kind"),
       .desc     = N_("What the service is: HDTV, SDTV, FHDTV, UHDTV, "
                      "Radio or Other - or Unknown, while its streams were "
-                     "never read. A service its SDT calls television "
+                     "never read. TV: a service its SDT calls television "
+                     "without a picture size (service type 0x01) that "
+                     "was never played; once its picture was seen, it is "
+                     "taken by the height of that. A service its SDT calls television "
                      "counts as that only with a video stream in its PMT, "
                      "one it calls radio only with an audio stream; "
-                     "without, it is Other. A service nothing tells the "
-                     "type of is taken by its streams."),
+                     "without, it is Other - or HbbTV, when its PMT has a "
+                     "stream that signals HbbTV applications (an AIT) and "
+                     "neither sound nor picture. A service nothing tells "
+                     "the type of is taken by its streams."),
       .get      = service_class_kind_get,
       .opts     = PO_NOSAVE | PO_RDONLY | PO_HIDDEN,
     },
@@ -1039,16 +1058,47 @@ service_type_of(const service_t *t, int *holds)
   return t->s_type_user != ST_UNSET ? t->s_type_user : t->s_servicetype;
 }
 
+/* Whether the type a service is told says television and no more: the DVB
+ * service type 0x01, "digital television service" (EN 300 468), which
+ * names no picture size - other than 0x16 (SD), 0x11 and 0x19 (HD). It
+ * stands in the table as SD, the least it may be */
+static int
+service_tv_any_size(const service_t *t)
+{
+#if ENABLE_MPEGTS
+  if (t->s_type_user == ST_UNSET && t->s_servicetype == ST_SDTV &&
+      t->s_source_type == S_MPEG_TS)
+    return ((const mpegts_service_t *)t)->s_dvb_servicetype == 0x01;
+#endif
+  return 0;
+}
+
+/* the height of the picture of a service, 0 not known: what its video
+ * stream had when it was played last (kept with the service) */
+static int
+service_video_height(const service_t *t)
+{
+  const elementary_stream_t *st;
+  int h = 0;
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
+    if (SCT_ISVIDEO(st->es_type) && st->es_height > h)
+      h = st->es_height;
+  return h;
+}
+
 /* a television service of the type type: told so (and holding, see
  * above), or told no type and with a video stream of a height from min_h
- * up to below max_h */
+ * up to below max_h. A service told to be television of no named size is
+ * taken by the height of its picture once that is known */
 static int
 service_is_tv_type(const service_t *t, char type, int min_h, int max_h)
 {
   const elementary_stream_t *st;
-  int holds;
+  int holds, h;
   const char s_type = service_type_of(t, &holds);
 
+  if (service_tv_any_size(t) && (h = service_video_height(t)) > 0)
+    return h >= min_h && h < max_h;
   if (s_type == type)
     return holds || service_has_video(t);
   if (s_type != ST_NONE)
@@ -1112,7 +1162,12 @@ service_is_radio(const service_t *t)
   const char s_type = service_type_of(t, &holds);
   if (s_type == ST_RADIO)
     return holds || service_has_audio(t);
-  else if (s_type == ST_NONE) {
+  /* told television of no named size (0x01) but read to carry sound and
+   * no picture: some stations tell their radio programmes so (7E 10720 V,
+   * a PMT with one MPEG audio stream and no PCR) */
+  if (service_tv_any_size(t) && !holds)
+    return !service_has_video(t) && service_has_audio(t);
+  if (s_type == ST_NONE) {
     elementary_stream_t *st;
     TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {
       if (SCT_ISVIDEO(st->es_type))

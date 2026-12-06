@@ -99,6 +99,22 @@ psi_own_si ( const mpegts_mux_t *mm )
 }
 
 
+/* the services a table of the transport stream itself lists (which: the PAT
+ * or the SDT actual), for what a scan does with those it lists no more
+ * (mpegts_mux_scan_unlisted): a new version of the table lists them anew */
+static void
+psi_own_listing ( mpegts_mux_t *mm, int which, int *seen, int ver )
+{
+  mpegts_service_t *s;
+
+  if (*seen == ver)
+    return;
+  *seen = ver;
+  mm->mm_own_tables &= ~which;
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    s->s_dvb_own_listed &= ~which;
+}
+
 static inline uint16_t
 extract_2byte(const uint8_t *ptr)
 {
@@ -203,6 +219,7 @@ mpegts_mux_tsid_check(mpegts_mux_t *mm, mpegts_table_t *mt, uint16_t tsid)
       if (++mm->mm_tsid_checks > 12) {
         tvhwarn(mt->mt_subsys, "%s: %s: TSID change detected - old %04x (%d), new %04x (%d)",
                 mt->mt_name, mm->mm_nicename, mm->mm_tsid, mm->mm_tsid, tsid, tsid);
+        mm->mm_own_tables |= MM_OWN_CHANGED;
       } else {
         if (tvhtrace_enabled()) {
           tvhtrace(mt->mt_subsys, "%s: %s: ignore TSID - old %04x (%d), new %04x (%d) (checks %d)",
@@ -1100,6 +1117,7 @@ dvb_pat_callback
   (mpegts_table_t *mt, const uint8_t *ptr, int len, int tableid)
 {
   int r, sect, last, ver;
+  int listed = 0;
   uint16_t sid, pid, tsid;
   uint16_t nit_pid = 0;
   mpegts_mux_t             *mm  = mt->mt_mux;
@@ -1118,6 +1136,8 @@ dvb_pat_callback
   r = mpegts_mux_tsid_check(mm, mt, tsid);
   if (r < 0) return -1;
   if (r > 0) goto end;
+  psi_own_listing(mm, MM_OWN_PAT, &mm->mm_own_pat_ver, ver);
+  listed = 1;
   
   /* Process each programme */
   ptr += 5;
@@ -1138,6 +1158,7 @@ dvb_pat_callback
       tvhdebug(mt->mt_subsys, "%s:  sid %04X (%d) on pid %04X (%d)", mt->mt_name, sid, sid, pid, pid);
       int save = 0;
       if ((s = mpegts_service_find(mm, sid, pid, 1, &save))) {
+        s->s_dvb_own_listed |= MM_OWN_PAT;
         mpegts_table_add(mm, DVB_PMT_BASE, DVB_PMT_MASK, dvb_pmt_callback,
                          NULL, "pmt", LS_TBL_BASE,
                          MT_CRC | MT_QUICKREQ | MT_ONESHOT | MT_SCANSUBS,
@@ -1160,7 +1181,10 @@ dvb_pat_callback
 
   /* End */
 end:
-  return dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
+  r = dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
+  if (listed && st->complete)
+    mm->mm_own_tables |= MM_OWN_PAT;
+  return r;
 }
 
 /*
@@ -1757,12 +1781,12 @@ dvberr:
 }
 
 /**
- * DVB SDT (Service Description Table)
+ * DVB SDT (Service Description Table): the services of the transport
+ * stream it comes in, as that stream describes them itself
  */
 static int
 dvb_sdt_mux
-  (mpegts_table_t *mt, mpegts_mux_t *mm, mpegts_mux_t *mm_orig,
-   const uint8_t *ptr, int len, uint8_t tableid)
+  (mpegts_table_t *mt, mpegts_mux_t *mm, const uint8_t *ptr, int len)
 {
   uint32_t priv = 0;
   uint8_t dtag;
@@ -1775,7 +1799,7 @@ dvb_sdt_mux
   /* Service loop */
   while(len >= 5) {
     mpegts_service_t *s;
-    int master = 0, save = 0, save2 = 0;
+    int save = 0, save2 = 0;
     uint16_t service_id                = extract_svcid(ptr);
     int      free_ca_mode              = (ptr[3] >> 4) & 0x1;
     int      stype = 0;
@@ -1793,8 +1817,10 @@ dvb_sdt_mux
     s       = mpegts_service_find(mm, service_id, 0, 1, &save);
     charset = dvb_charset_find(mn, mm, s);
 
-    if (s)
+    if (s) {
+      s->s_dvb_own_listed |= MM_OWN_SDT;
       mpegts_service_autoenable(s, "SDT");
+    }
 
     /* Descriptor loop */
     DVB_DESC_EACH(mt, lptr, llen, dtag, dlen, dptr) {
@@ -1841,12 +1867,6 @@ dvb_sdt_mux
         s->s_servicetype = r;
     }
     
-    /* Check if this is master 
-     * Some networks appear to provide diff service names on diff transponders
-     */
-    if (tableid == 0x42 || mm == mm_orig)
-      master = 1;
-    
     /* Update CRID authority */
     if (*sauth && strcmp(s->s_dvb_cridauth ?: "", sauth)) {
       tvh_str_update(&s->s_dvb_cridauth, sauth);
@@ -1856,20 +1876,16 @@ dvb_sdt_mux
 
     /* Update name */
     if (*sname && strcmp(s->s_dvb_svcname ?: "", sname)) {
-      if (!s->s_dvb_svcname || master) {
-        tvh_str_update(&s->s_dvb_svcname, sname);
-        save2 = 1;
-        tvhtrace(mt->mt_subsys, "%s:    name changed", mt->mt_name);
-      }
+      tvh_str_update(&s->s_dvb_svcname, sname);
+      save2 = 1;
+      tvhtrace(mt->mt_subsys, "%s:    name changed", mt->mt_name);
     }
     
     /* Update provider */
     if (*sprov && strcmp(s->s_dvb_provider ?: "", sprov)) {
-      if (!s->s_dvb_provider || master) {
-        tvh_str_update(&s->s_dvb_provider, sprov);
-        save2 = 1;
-        tvhtrace(mt->mt_subsys, "%s:    provider changed", mt->mt_name);
-      }
+      tvh_str_update(&s->s_dvb_provider, sprov);
+      save2 = 1;
+      tvhtrace(mt->mt_subsys, "%s:    provider changed", mt->mt_name);
     }
 
     /* Update nice name */
@@ -1900,14 +1916,73 @@ dvberr:
   return -1;
 }
 
+/*
+ * An SDT actual whose transport stream id is another than the one of the
+ * PAT. By its table id it describes the stream it comes in, by its TSID
+ * another one - a stream that was put together anew with the SDT left as it
+ * was (seen: PAT TSID 5, SDT actual TSID 3238, the same 41 services in
+ * both). Waiting for one with the TSID of the PAT, such a mux never had an
+ * SDT: no names from its own tables, each scan partial.
+ *
+ * It is taken as the SDT of the stream when the PAT was read whole, no SDT
+ * actual with the TSID of the PAT came, and its sections, all of them, name
+ * exactly the services of the PAT. They are looked at once for that; then
+ * the table starts anew and they are read as the SDT. 0: keep rolling.
+ */
+static int
+dvb_sdt_other_tsid
+  (mpegts_table_t *mt, mpegts_mux_t *mm, mpegts_psi_table_state_t *st,
+   int sect, uint16_t tsid, const uint8_t *ptr, int len)
+{
+  mpegts_service_t *s;
+  int r, llen, pat = 0;
+
+  if (!(mm->mm_own_tables & MM_OWN_PAT) || (mm->mm_own_tables & MM_OWN_SDT_TSID))
+    return 0;
+  if (mm->mm_sdt_cand_tsid != tsid) {
+    if (mm->mm_sdt_cand_tsid != MPEGTS_TSID_NONE)
+      return 0;
+    mm->mm_sdt_cand_tsid = tsid;
+    mm->mm_sdt_cand_in = mm->mm_sdt_cand_out = 0;
+  }
+  if (st->complete)
+    return 0;
+  while (len >= 5) {
+    s = mpegts_service_find(mm, extract_svcid(ptr), 0, 0, NULL);
+    if (s && (s->s_dvb_own_listed & MM_OWN_PAT))
+      mm->mm_sdt_cand_in++;
+    else
+      mm->mm_sdt_cand_out++;
+    llen = ((ptr[3] & 0x0f) << 8) | ptr[4];
+    ptr += 5 + llen;
+    len -= 5 + llen;
+  }
+  r = dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
+  if (!st->complete)
+    return r;
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    if (s->s_dvb_own_listed & MM_OWN_PAT)
+      pat++;
+  if (pat == 0 || mm->mm_sdt_cand_out || mm->mm_sdt_cand_in != pat) {
+    tvhdebug(mt->mt_subsys, "%s: %s: an SDT actual with the TSID %d (PAT: %d) names %d of the %d services of the PAT and %d others: not its SDT",
+             mt->mt_name, mm->mm_nicename, tsid, mm->mm_tsid, mm->mm_sdt_cand_in, pat, mm->mm_sdt_cand_out);
+    return r;
+  }
+  tvhinfo(mt->mt_subsys, "%s: %s: the SDT actual has the TSID %d, the PAT %d; it names exactly the %d services of the PAT and is taken as the SDT of the stream",
+          mt->mt_name, mm->mm_nicename, tsid, mm->mm_tsid, pat);
+  mm->mm_sdt_alias_tsid = tsid;
+  /* (its sections are read again, as the SDT now) */
+  dvb_table_reset((mpegts_psi_table_t *)mt);
+  return 0;
+}
+
 int
 dvb_sdt_callback
   (mpegts_table_t *mt, const uint8_t *ptr, int len, int tableid)
 {
   int r, sect, last, ver, extraid;
   uint16_t onid, tsid;
-  mpegts_mux_t     *mm = mt->mt_mux, *mm_orig = mm;
-  mpegts_network_t *mn = mm->mm_network;
+  mpegts_mux_t     *mm = mt->mt_mux;
   mpegts_psi_table_state_t *st  = NULL;
 
   /* Begin */
@@ -1931,30 +2006,45 @@ dvb_sdt_callback
 
   /* Find Transport Stream */
   if (tableid == 0x42) {
-    if (mm->mm_tsid != tsid) return 0; /* keep rolling - perhaps PAT was not parsed yet */
+    /* keep rolling - perhaps PAT was not parsed yet (or it is the SDT of
+     * the stream under another TSID) */
+    if (mm->mm_tsid != tsid && mm->mm_sdt_alias_tsid != tsid)
+      return dvb_sdt_other_tsid(mt, mm, st, sect, tsid, ptr, len);
+    if (mm->mm_tsid == tsid) {
+      mm->mm_own_tables |= MM_OWN_SDT_TSID;
+      mm->mm_sdt_alias_tsid = MPEGTS_TSID_NONE;
+    }
+    /* (not by mm_onid: a NIT that tells another ONID for the transponder
+     * than its own SDT does puts that there with every scan) */
+    if (mm->mm_sdt_onid != onid) {
+      if (mm->mm_sdt_onid != MPEGTS_ONID_NONE)
+        mm->mm_own_tables |= MM_OWN_CHANGED;
+      mm->mm_sdt_onid = onid;
+      idnode_changed(&mm->mm_id);
+    }
     mpegts_mux_set_onid(mm, onid);
-    r = dvb_sdt_mux(mt, mm, mm, ptr, len, tableid);
+    psi_own_listing(mm, MM_OWN_SDT, &mm->mm_own_sdt_ver, ver);
+    r = dvb_sdt_mux(mt, mm, ptr, len);
     if (r)
       return r;
     /* install EIT handlers, but later than from optional NIT */
     if (mm->mm_start_monoclock + sec2mono(10) < mclk())
       eit_sdt_callback(mt, mt->mt_priv);
-  } else if (psi_own_si(mm_orig)) {
-    /* (not the SDT other of a feed a sub-mux unpacks: it tells of the
-     * transport streams of another network, their ids may be any here) */
-    LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link)
-      if (mm->mm_onid == onid && mm->mm_tsid == tsid &&
-          (mm == mm_orig || mpegts_mux_alive(mm))) {
-        r = dvb_sdt_mux(mt, mm, mm_orig, ptr, len, tableid);
-        if (r)
-          return r;
-      }
   }
+  /* (the SDT "other" - what this transport stream says of the services of
+   * another one - adds no service there and changes none: a transport
+   * stream has the services its own tables tell. The other one's view is
+   * often old or the operator's own - services that are long gone, under
+   * the name of the provider that lists them -, and as it comes again with
+   * every scan here, what it made was never taken for gone there) */
 
   eit_sdt_callback(mt, mt->mt_priv);
 
   /* Done */
-  return dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
+  r = dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
+  if (tableid == 0x42 && st->complete)
+    mm->mm_own_tables |= MM_OWN_SDT;
+  return r;
 }
 
 /*

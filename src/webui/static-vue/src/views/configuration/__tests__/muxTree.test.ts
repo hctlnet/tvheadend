@@ -6,12 +6,14 @@ import { clearLocale, switchLocale } from '@/test/__helpers__/switchLocale'
 import {
   addressText,
   compareNetworks,
+  networkGroup,
   compareText,
   orbitalOf,
   buildMuxTree,
   enabledMuxes,
   isIptv,
   isOneRow,
+  serviceDataName,
   serviceKindName,
   serviceTypeTitle,
   levelText,
@@ -31,6 +33,8 @@ import {
   nodeType,
   parseChain,
   parseFoundStreams,
+  contentName,
+  withContent,
   isCarrier,
   ownServiceCount,
   pathTo,
@@ -690,8 +694,83 @@ describe('the type of a service', () => {
     expect(serviceKindName({ uuid: 's', kind: 'Unknown', dvb_servicetype: 1 })).toBe('Unknown')
     expect(serviceKindName({ uuid: 's', kind: 'Unknown' })).toBe('Unknown')
     expect(serviceTypeTitle({ uuid: 's', kind: 'Unknown', dvb_servicetype: 1 })).toBe(
-      'Its streams were never read: what it is shows when it is scanned or played — By its SDT: SD TV',
+      'Its streams were never read: what it is shows when it is scanned or played — By its SDT: TV',
     )
+  })
+
+  it('is DSM-CC with what its data is, whatever its SDT says, for a service of no TV or radio', () => {
+    const ssu = { uuid: 's', kind: 'Other', dvb_servicetype: 0, data: 'Software update (OUI 00:02:78)' }
+    expect(serviceKindName(ssu)).toBe('DSM-CC: Software update')
+    expect(serviceDataName(ssu)).toBe('Software update (OUI 00:02:78)')
+    expect(serviceKindName({ uuid: 's', kind: 'Other', data: 'Data carousel' })).toBe('DSM-CC: Data carousel')
+    expect(serviceDataName({ uuid: 's', kind: 'Other', data: 'Data carousel' })).toBe('Data carousel')
+    /* the SDT calls it data, or a mosaic (0x0b): its data still */
+    expect(serviceKindName({ uuid: 's', kind: 'Other', dvb_servicetype: 0x0c, data: 'Data carousel' })).toBe(
+      'DSM-CC: Data carousel',
+    )
+    expect(
+      serviceKindName({ uuid: 's', kind: 'Other', dvb_servicetype: 0x0b, data: 'Data carousel', streams: 'DSM-CC (0x0B)' }),
+    ).toBe('DSM-CC: Data carousel')
+    /* DSM-CC alone that tells nothing of its data; with other streams: the type of its SDT */
+    expect(serviceKindName({ uuid: 's', kind: 'Other', dvb_servicetype: 0x02, streams: 'DSM-CC (0x0D)' })).toBe('DSM-CC')
+    expect(
+      serviceKindName({ uuid: 's', kind: 'Other', dvb_servicetype: 0x0c, streams: 'DSM-CC (0x0B), private (0x89)' }),
+    ).toBe('Data')
+    /* a name stays */
+    expect(serviceDataName({ uuid: 's', svcname: 'Loader', data: 'Data carousel' })).toBe('')
+    expect(serviceDataName({ uuid: 's', kind: 'Other' })).toBe('')
+  })
+
+  it('is HbbTV for an application without sound and picture, with the one it starts in its title', () => {
+    const app = {
+      uuid: 's',
+      kind: 'HbbTV',
+      dvb_servicetype: 1,
+      streams: 'private sections (0x05): HbbTV applications',
+      data: 'HbbTV application (M.E.N., https://example.com/app)',
+    }
+    expect(serviceKindName(app)).toBe('HbbTV')
+    expect(serviceTypeTitle(app)).toBe(
+      'By its SDT: TV — its PMT lists: private sections (0x05): HbbTV applications — its application: M.E.N., https://example.com/app',
+    )
+    expect(serviceDataName({ ...app, svcname: undefined })).toBe('HbbTV application (M.E.N., https://example.com/app)')
+    /* its AIT not read: no application */
+    expect(serviceTypeTitle({ ...app, data: 'HbbTV application' })).toBe(
+      'By its SDT: TV — its PMT lists: private sections (0x05): HbbTV applications',
+    )
+  })
+
+  it('is television of no named size for the service type 0x01, by its picture once that was seen', () => {
+    expect(serviceKindName({ uuid: 's', kind: 'TV', dvb_servicetype: 1 })).toBe('TV')
+    expect(serviceKindName({ uuid: 's', kind: 'FHDTV', dvb_servicetype: 1 })).toBe('Full HD TV')
+    expect(serviceKindName({ uuid: 's', kind: 'SDTV', dvb_servicetype: 1 })).toBe('SD TV')
+    /* told television, its PMT holds sound alone: radio */
+    expect(serviceKindName({ uuid: 's', kind: 'Radio', dvb_servicetype: 1 })).toBe('Radio')
+    /* told data broadcast, its streams make it radio: radio */
+    expect(serviceKindName({ uuid: 's', kind: 'Radio', dvb_servicetype: 0x0c })).toBe('Radio')
+    expect(serviceKindName({ uuid: 's', kind: 'Other', dvb_servicetype: 0x0c })).toBe('Data')
+    /* a type that names the size stays what the SDT says */
+    expect(serviceKindName({ uuid: 's', kind: 'SDTV', dvb_servicetype: 0x16 })).toBe('SD TV')
+    expect(serviceKindName({ uuid: 's', kind: 'HDTV', dvb_servicetype: 0x19 })).toBe('HD TV')
+  })
+
+  it('is missing in the PAT when only the SDT of its transponder lists it', () => {
+    expect(serviceKindName({ uuid: 's', kind: 'Unknown', dvb_servicetype: 1, listed: 3 })).toBe('Missing in PAT')
+    expect(serviceTypeTitle({ uuid: 's', kind: 'Unknown', dvb_servicetype: 1, listed: 3 })).toBe(
+      'The SDT of its transponder lists it, the PAT does not: it has no PMT (a channel that is not on air) — By its SDT: TV',
+    )
+    /* (one that had a PMT before keeps what that told, and says where it stands) */
+    expect(serviceKindName({ uuid: 's', kind: 'HDTV', dvb_servicetype: 0x19, listed: 3 })).toBe('HD TV')
+    expect(serviceTypeTitle({ uuid: 's', kind: 'HDTV', dvb_servicetype: 0x19, streams: 'H264', listed: 3 })).toBe(
+      'By its SDT: HD TV — its PMT lists: H264 — not in the PAT at the last scan',
+    )
+    /* (one the SDT does not describe says so) */
+    expect(serviceTypeTitle({ uuid: 's', kind: 'Other', streams: 'private (0xe0)', listed: 2 })).toBe(
+      'its PMT lists: private (0xe0) — the SDT does not list it',
+    )
+    /* (unknown stays unknown while no scan told where it stands, and for one the PAT lists) */
+    expect(serviceKindName({ uuid: 's', kind: 'Unknown', listed: 0 })).toBe('Unknown')
+    expect(serviceKindName({ uuid: 's', kind: 'Unknown', listed: 4 })).toBe('Unknown')
   })
 
   it('is what its SDT calls it, where its streams bear that out', () => {
@@ -934,6 +1013,36 @@ describe('found_streams', () => {
     })
     for (const line of ['mpe pid=8130\t\t\t', 'mpe pid=8130\t\t\t0', 'mpe pid=8130\t\t\tx', 'mpe pid=8130\t\t'])
       expect(parseFoundStreams(line)[0].service, line).toBeUndefined()
+  })
+
+  it('reads what a find carries for the most part from a fifth field, after the service or none', () => {
+    expect(parseFoundStreams('mpe pid=500\tdn1-sgp-BASIC\tmulticast\t1000\ttellicast')[0]).toMatchObject({
+      service: 1000,
+      content: 'tellicast',
+    })
+    const [none] = parseFoundStreams('mpe pid=500\t\tmulticast\t\ttellicast')
+    expect(none.service).toBeUndefined()
+    expect(none.content).toBe('tellicast')
+    expect(parseFoundStreams('mpe pid=500\t\tmulticast\t1000')[0].content).toBeUndefined()
+  })
+
+  it('shows what a find or a sub-mux carries for the most part beside its type (13E 11219.1H)', () => {
+    const tree = buildMuxTree(
+      [
+        { uuid: 't', name: '11219.1H', stream_kind: 'TS',
+          found_streams: 'mpe pid=500\tdn1-sgp-BASIC\tmulticast 20.6 Mbit/s\t1000\ttellicast\nmpe pid=8001\t\tIP\t800' },
+        sub('s', 't', '11219.1H', 'mpe pid=601', 'PID 601', { sub_content: 'rtp' }),
+      ],
+      stageTitle,
+    )
+    const types = Object.fromEntries(tree[0].children.map((n) => [n.key, nodeType(n)]))
+    const mpe = titles.get('mpe')
+    expect(types['t/mpe pid=500']).toBe(`${mpe} · TelliCast`)
+    expect(types['t/mpe pid=8001']).toBe(mpe)
+    expect(types['s']).toBe(`${mpe} · RTP`)
+    expect(withContent('', 'tellicast')).toBe('TelliCast')
+    expect(withContent('MPE', 'dvb-nip')).toBe('MPE · DVB-NIP')
+    expect(contentName('other-kind')).toBe('other-kind')
   })
 
   it('takes the service of a find for its carrier, not for a service of its mux (5W 11478.9H)', () => {
@@ -1354,3 +1463,15 @@ describe('compareText', () => {
   })
 })
 
+
+describe('networkGroup', () => {
+  it('puts a network in its group by its class', () => {
+    expect(networkGroup('dvb_network_dvbs')).toBe('dvb')
+    expect(networkGroup('dvb_network_dab')).toBe('dvb')
+    expect(networkGroup('iptv_network')).toBe('iptv')
+    expect(networkGroup('iptv_auto_network')).toBe('iptv')
+    expect(networkGroup('dvb_network_sdr')).toBe('sdr')
+    /* (a server without the field: all in one) */
+    expect(networkGroup(undefined)).toBe('dvb')
+  })
+})

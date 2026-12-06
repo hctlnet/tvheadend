@@ -61,7 +61,7 @@ typedef struct mpegts_pidstats_bb {
   uint32_t isi_forward;          /* of them forward by 1 to 127 */
   uint32_t isi_back;             /* back by 128 to 255 */
   int      isi_counter;          /* 1: MATYPE-2 counts the frames, no input
-                                    streams (mpegts_pidstats.c ps_isi()) */
+                                    streams (mpegts_pidstats.c ps_isi_counter()) */
 } mpegts_pidstats_bb_t;
 
 typedef struct mpegts_pidstats_pid {

@@ -157,7 +157,10 @@ mpegts_decap_subscribe
 /* the service of the mux whose PMT has all these PIDs as its streams - ones
  * tvheadend makes nothing of, or takes for something by their stream type
  * (a DAB ensemble under the private type 0x80): what is unpacked from them
- * is carried in it. 0: none (or more than one - no service is told then) */
+ * is carried in it. Also by the streams its PMT listed when it was read
+ * last, kept with the service: a stream of a private type is no component,
+ * and before the PMT is read again (after a start) only that tells. 0: none
+ * (or more than one - no service is told then) */
 uint16_t
 mpegts_decap_service_of_pids ( mpegts_mux_t *mm, const uint16_t *pids, int n )
 {
@@ -180,6 +183,8 @@ mpegts_decap_service_of_pids ( mpegts_mux_t *mm, const uint16_t *pids, int n )
             has = 1;
             break;
           }
+      if (!has)
+        has = mpegts_service_pmt_lists(s, pids[i]);
     }
     tvh_mutex_unlock(&s->s_stream_mutex);
     if (!has)

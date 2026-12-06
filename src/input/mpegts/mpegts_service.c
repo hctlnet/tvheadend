@@ -133,7 +133,169 @@ mpegts_service_class_load(struct idnode *self, htsmsg_t *c)
  * the private range, which says nothing by itself ("MPEG2VIDEO (0x80)") -
  * and what it makes nothing of by its stream type ("PES private data
  * (0x06)", "private (0x89)"). A service loaded without that list (stored
- * before there was one): its streams as tvheadend has them. */
+ * before there was one): its streams as tvheadend has them. A stream with
+ * a data broadcast id has what that says behind it ("DSM-CC (0x0B):
+ * software update, Sagemcom Broadband SAS" - or "OUI 00:60:4C" where the
+ * system has no list of the makers). */
+
+/*
+ * The maker an OUI stands for, from the list of the IEEE where the system
+ * has it (the package ieee-data, hwdata): "Sagemcom Broadband SAS" - else
+ * the OUI itself, "OUI 00:60:4C". The list is some megabytes and a grid
+ * asks under global_lock for every service it shows: it is read once, by a
+ * thread of its own that the first question starts, into a sorted table;
+ * until that is done the OUI is told as itself.
+ */
+typedef struct { uint32_t oui; uint32_t at; } oui_entry_t;
+
+static oui_entry_t *oui_table;      /* sorted by oui; set once, when done */
+static char        *oui_names;      /* the makers, at oui_table[].at */
+static int          oui_count;
+static int          oui_state;      /* 0 not started, 1 reading, 2 done */
+static tvh_mutex_t  oui_start = TVH_THREAD_MUTEX_INITIALIZER;
+
+static int
+oui_cmp ( const void *a, const void *b )
+{
+  uint32_t x = ((const oui_entry_t *)a)->oui, y = ((const oui_entry_t *)b)->oui;
+  return x < y ? -1 : x > y;
+}
+
+static void *
+oui_read_thread ( void *aux )
+{
+  static const char *lists[] = {
+    "/usr/share/ieee-data/oui.txt", "/var/lib/ieee-data/oui.txt",
+    "/usr/share/hwdata/oui.txt", "/usr/share/misc/oui.txt",
+  };
+  oui_entry_t *tab = NULL, *t2;
+  char *names = NULL, *n2, line[256], *t, *e;
+  size_t ntab = 0, atab = 0, nnames = 0, anames = 0, l;
+  unsigned long oui;
+  FILE *f = NULL;
+
+  for (l = 0; l < ARRAY_SIZE(lists) && f == NULL; l++)
+    f = tvh_fopen(lists[l], "r");
+  /* "00604C     (base 16)<tabs>Sagemcom Broadband SAS" */
+  while (f && fgets(line, sizeof(line), f)) {
+    if ((t = strstr(line, "(base 16)")) == NULL)
+      continue;
+    oui = strtoul(line, &e, 16);
+    if (e != line + 6)
+      continue;
+    t += 9;
+    t += strspn(t, " \t");
+    t[strcspn(t, "\r\n")] = '\0';
+    if (*t == '\0')
+      continue;
+    l = strlen(t) + 1;
+    if (ntab == atab) {
+      atab = atab ? 2 * atab : 4096;
+      if ((t2 = realloc(tab, atab * sizeof(*tab))) == NULL)
+        break;
+      tab = t2;
+    }
+    if (nnames + l > anames) {
+      anames = anames ? 2 * anames + l : 131072;
+      if ((n2 = realloc(names, anames)) == NULL)
+        break;
+      names = n2;
+    }
+    memcpy(names + nnames, t, l);
+    tab[ntab].oui = oui;
+    tab[ntab++].at = nnames;
+    nnames += l;
+  }
+  if (f)
+    fclose(f);
+  if (ntab)
+    qsort(tab, ntab, sizeof(*tab), oui_cmp);
+  oui_table = tab;
+  oui_names = names;
+  oui_count = ntab;
+  atomic_set(&oui_state, 2);   /* (a barrier: the table before the state) */
+  return NULL;
+}
+
+static const char *
+mpegts_service_oui_maker ( uint32_t oui )
+{
+  static __thread char ret[64];
+  oui_entry_t k, *r = NULL;
+  pthread_attr_t attr;
+  pthread_t tid;
+
+  oui &= 0xffffff;
+  if (atomic_get(&oui_state) == 2) {
+    k.oui = oui;
+    if (oui_count)
+      r = bsearch(&k, oui_table, oui_count, sizeof(k), oui_cmp);
+    if (r) {
+      strlcpy(ret, oui_names + r->at, sizeof(ret));
+      return ret;
+    }
+  } else {
+    tvh_mutex_lock(&oui_start);
+    if (atomic_get(&oui_state) == 0) {
+      atomic_set(&oui_state, 1);
+      pthread_attr_init(&attr);
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+      if (tvh_thread_create(&tid, &attr, oui_read_thread, NULL, "oui"))
+        atomic_set(&oui_state, 2);   /* (no list then) */
+      pthread_attr_destroy(&attr);
+    }
+    tvh_mutex_unlock(&oui_start);
+  }
+  snprintf(ret, sizeof(ret), "OUI %02X:%02X:%02X",
+           (oui >> 16) & 0xff, (oui >> 8) & 0xff, oui & 0xff);
+  return ret;
+}
+
+/* the note of a stream of the list (s_pmt_streams: "pid:type" and then,
+ * for a stream with a data broadcast id, ":b<id>" and a ".<OUI>" for each
+ * maker a software update is for; ":h" for one that signals HbbTV
+ * applications) as a text; 0 if it has none. *end: where the entry ends;
+ * *ssu, *hbbtv (may be NULL): set when it is that */
+static size_t
+mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t len,
+                             int *ssu, int *hbbtv )
+{
+  char *e;
+  unsigned long id, oui;
+  size_t o = 0;
+
+  buf[0] = '\0';
+  *end = p + strcspn(p, ",");
+  if (p[0] == ':' && p[1] == 'b') {
+    id = strtoul(p + 2, &e, 16);
+    if (e == p + 2)
+      return 0;
+    if (id != DVB_DATA_BROADCAST_ID_SSU) {
+      o = snprintf(buf, len, "data broadcast 0x%04lX", id);
+    } else {
+      if (ssu)
+        *ssu = 1;
+      o = snprintf(buf, len, "software update");
+    }
+    /* (the maker of each OUI, or the OUI where no list names it) */
+    for (p = e; *p == '.' && o + 16 < len; p = e) {
+      oui = strtoul(p + 1, &e, 16);
+      if (e == p + 1)
+        break;
+      o += snprintf(buf + o, len - o, ", %s", mpegts_service_oui_maker(oui));
+      if (o >= len)
+        o = len - 1;
+    }
+    while (*p == '.')
+      p += 1 + strspn(p + 1, "0123456789abcdefABCDEF");
+  }
+  if (p[0] == ':' && p[1] == 'h' && o + 24 < len) {
+    if (hbbtv)
+      *hbbtv = 1;
+    o += snprintf(buf + o, len - o, "%sHbbTV applications", o ? ", " : "");
+  }
+  return o;
+}
 static const char *
 mpegts_service_stream_type_name ( unsigned type )
 {
@@ -151,6 +313,8 @@ mpegts_service_class_get_streams ( void *ptr )
   const elementary_stream_t *es;
   const char *p;
   char *end;
+  const char *next;
+  char note[256];
   unsigned long pid, type;
   size_t o = 0;
   int known;
@@ -158,7 +322,9 @@ mpegts_service_class_get_streams ( void *ptr )
   prop_sbuf[0] = '\0';
   tvh_mutex_lock(&ms->s_stream_mutex);
   if (ms->s_pmt_streams && ms->s_pmt_streams[0]) {
-    for (p = ms->s_pmt_streams; *p && o + 48 < PROP_SBUF_LEN; p = *end == ',' ? end + 1 : end) {
+    for (p = ms->s_pmt_streams; *p && o + 48 + sizeof(note) < PROP_SBUF_LEN;
+         p = *next == ',' ? next + 1 : next) {
+      next = p + strlen(p);
       pid = strtoul(p, &end, 10);
       if (end == p || *end != ':')
         break;
@@ -180,6 +346,8 @@ mpegts_service_class_get_streams ( void *ptr )
                             : mpegts_service_stream_type_name(type), type);
       if (known && es->es_lang[0])
         o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, " %.3s", es->es_lang);
+      if (mpegts_service_stream_note(end, &next, note, sizeof(note), NULL, NULL))
+        o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, ": %s", note);
     }
   } else {
     TAILQ_FOREACH(es, &ms->s_components.set_all, es_link) {
@@ -198,8 +366,146 @@ mpegts_service_class_get_streams ( void *ptr )
   return &prop_sbuf_ptr;
 }
 
+/* The HbbTV application a service shows, by its AIT (read with the option
+ * "hbbtv" on): the one it starts by itself (control code 1, autostart),
+ * else the first - "<name>, <address>", "" none known. With s_stream_mutex */
+static void
+mpegts_service_hbbtv_app ( const mpegts_service_t *ms, char *buf, size_t len )
+{
+  htsmsg_field_t *f, *g;
+  htsmsg_t *apps, *app, *titles, *title;
+  const char *name, *url;
+  int pass;
+
+  buf[0] = '\0';
+  if (ms->s_hbbtv == NULL)
+    return;
+  for (pass = 0; pass < 2; pass++)
+    HTSMSG_FOREACH(f, ms->s_hbbtv) {
+      if ((apps = htsmsg_field_get_list(f)) == NULL)
+        continue;
+      HTSMSG_FOREACH(g, apps) {
+        if ((app = htsmsg_field_get_map(g)) == NULL)
+          continue;
+        if (pass == 0 && htsmsg_get_u32_or_default(app, "control", 0) != 1)
+          continue;
+        if ((url = htsmsg_get_str(app, "url")) == NULL)
+          continue;
+        name = NULL;
+        if ((titles = htsmsg_get_list(app, "title")) != NULL &&
+            (title = htsmsg_get_map_in_list(titles, 1)) != NULL)
+          name = htsmsg_get_str(title, "name");
+        snprintf(buf, len, "%s%s%s", name && name[0] ? name : "", name && name[0] ? ", " : "", url);
+        return;
+      }
+    }
+}
+
+/* whether a service is an HbbTV application and nothing else: its PMT has
+ * neither sound nor picture, and a stream that signals HbbTV applications.
+ * With s_stream_mutex */
+int
+mpegts_service_hbbtv_only ( const mpegts_service_t *ms )
+{
+  const elementary_stream_t *es;
+  const char *p, *next;
+  char *end;
+  char note[64];
+  int hbbtv = 0;
+
+  TAILQ_FOREACH(es, &ms->s_components.set_all, es_link)
+    if (SCT_ISAUDIO(es->es_type) || SCT_ISVIDEO(es->es_type))
+      return 0;
+  for (p = ms->s_pmt_streams; p && *p && !hbbtv; p = *next == ',' ? next + 1 : next) {
+    next = p + strlen(p);
+    strtoul(p, &end, 10);
+    if (end == p || *end != ':')
+      break;
+    p = end + 1;
+    strtoul(p, &end, 10);
+    if (end == p)
+      break;
+    mpegts_service_stream_note(end, &next, note, sizeof(note), NULL, &hbbtv);
+  }
+  return hbbtv;
+}
+
+/* What a service without sound and picture carries for receivers, by the
+ * data broadcast ids of its PMT: "Software update (Sagemcom Broadband
+ * SAS)" - a system software update, with the makers it tells (by name, or
+ * "OUI 00:60:4C") -, "HbbTV application (M.E.N., https://...)" - a stream
+ * that signals HbbTV applications, with the one it starts by itself where
+ * its AIT was read -, "Data carousel" - a DSM-CC carousel of another kind
+ * -, "" nothing told. */
+static const void *
+mpegts_service_class_get_data ( void *ptr )
+{
+  mpegts_service_t *ms = ptr;
+  const elementary_stream_t *es;
+  const char *p, *next;
+  char *end;
+  char note[256], ssu_note[256] = "";
+  unsigned long type;
+  int ssu = 0, carousel = 0, is, hbbtv = 0;
+  char app[512] = "";
+
+  prop_sbuf[0] = '\0';
+  tvh_mutex_lock(&ms->s_stream_mutex);
+  TAILQ_FOREACH(es, &ms->s_components.set_all, es_link)
+    if (SCT_ISAUDIO(es->es_type) || SCT_ISVIDEO(es->es_type))
+      break;
+  for (p = es ? NULL : ms->s_pmt_streams; p && *p; p = *next == ',' ? next + 1 : next) {
+    next = p + strlen(p);
+    strtoul(p, &end, 10);
+    if (end == p || *end != ':')
+      break;
+    p = end + 1;
+    type = strtoul(p, &end, 10);
+    if (end == p)
+      break;
+    is = 0;
+    if (mpegts_service_stream_note(end, &next, note, sizeof(note), &is, &hbbtv) && is && !ssu) {
+      ssu = 1;
+      strlcpy(ssu_note, note, sizeof(ssu_note));
+    }
+    if (type == 0x0b)
+      carousel = 1;
+  }
+  if (hbbtv)
+    mpegts_service_hbbtv_app(ms, app, sizeof(app));
+  tvh_mutex_unlock(&ms->s_stream_mutex);
+  if (hbbtv && !ssu) {
+    if (app[0])
+      snprintf(prop_sbuf, PROP_SBUF_LEN, "HbbTV application (%s)", app);
+    else
+      snprintf(prop_sbuf, PROP_SBUF_LEN, "HbbTV application");
+  } else if (ssu) {
+    p = strstr(ssu_note, ", ");
+    if (p)
+      snprintf(prop_sbuf, PROP_SBUF_LEN, "Software update (%s)", p + 2);
+    else
+      snprintf(prop_sbuf, PROP_SBUF_LEN, "Software update");
+  } else if (carousel) {
+    snprintf(prop_sbuf, PROP_SBUF_LEN, "Data carousel");
+  }
+  return &prop_sbuf_ptr;
+}
+
 CLASS_DOC(mpegts_service)
 PROP_DOC(eit_processing)
+
+static htsmsg_t *
+mpegts_service_class_listed_enum ( void *o, const char *lang )
+{
+  static const struct strtab tab[] = {
+    { N_("Not known"),   MS_LISTED_UNKNOWN },
+    { N_("Neither"),     MS_LISTED_NONE },
+    { N_("PAT only"),    MS_LISTED_PAT },
+    { N_("SDT only"),    MS_LISTED_SDT },
+    { N_("PAT and SDT"), MS_LISTED_BOTH },
+  };
+  return strtab2htsmsg(tab, 1, lang);
+}
 
 const idclass_t mpegts_service_class =
 {
@@ -303,10 +609,31 @@ const idclass_t mpegts_service_class =
     },
     {
       .type     = PT_STR,
+      .id       = "data",
+      .name     = N_("Data"),
+      .desc     = N_("What a service without sound and picture carries "
+                     "for receivers, as its PMT tells: \"Software update\" "
+                     "(a system software update, with the makers whose "
+                     "receivers it is for: by name where the system has "
+                     "the OUI list of the IEEE, else by OUI), \"HbbTV "
+                     "application\" (a stream that signals HbbTV "
+                     "applications; where its AIT was read - the option "
+                     "\"hbbtv\" - with the name and the address of the "
+                     "one the service starts by itself) or \"Data "
+                     "carousel\" (a DSM-CC carousel of another kind). "
+                     "Empty for any other service."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_HIDDEN,
+      .get      = mpegts_service_class_get_data,
+    },
+    {
+      .type     = PT_STR,
       .id       = "pmt_streams",
       .name     = N_("Streams of the PMT"),
       .desc     = N_("The streams of the PMT as it lists them: PID and "
-                     "stream type, a comma between. The last PMT sets it."),
+                     "stream type, a comma between; behind a stream with "
+                     "a data broadcast id that id and, for a software "
+                     "update, the OUIs it tells; \":h\" behind one that "
+                     "signals HbbTV applications. The last PMT sets it."),
       .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
       .off      = offsetof(mpegts_service_t, s_pmt_streams),
     },
@@ -433,6 +760,19 @@ const idclass_t mpegts_service_class =
       .desc     = N_("When the service was last seen during a mux scan."),
       .off      = offsetof(mpegts_service_t, s_dvb_last_seen),
       .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "listed",
+      .name     = N_("Listed in"),
+      .desc     = N_("Which tables of its own transponder listed the "
+                     "service at the last scan that read both the PAT "
+                     "and the SDT whole. In the SDT only: it has no PMT "
+                     "- a channel that is not on air. In the PAT only: "
+                     "the SDT does not describe it (no name, no type)."),
+      .off      = offsetof(mpegts_service_t, s_dvb_listed),
+      .list     = mpegts_service_class_listed_enum,
+      .opts     = PO_ADVANCED | PO_RDONLY | PO_HIDDEN | PO_DOC_NLIST,
     },
     {},
   }
@@ -1142,8 +1482,9 @@ mpegts_service_create0
  * The PIDs of its PMT a service carries for sub-muxes
  */
 /* whether the PMT of the service had the PID when it was read last
- * (s_pmt_streams: "pid:type,pid:type") */
-static int
+ * (s_pmt_streams: "pid:type,pid:type"; kept with the service, so known
+ * before its PMT is read again). With s_stream_mutex */
+int
 mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid )
 {
   const char *p = s->s_pmt_streams;

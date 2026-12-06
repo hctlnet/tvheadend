@@ -307,6 +307,31 @@ typedef enum {
   MN_DISCOVERY_CHANGE  = 2
 } mpegts_discovery_t;
 
+/* what becomes of a service that neither the PAT nor the SDT of the transport
+ * stream of its mux lists any more (mpegts_mux_scan_unlisted) */
+enum {
+  MN_UNLISTED_DELETE  = 0,
+  MN_UNLISTED_DISABLE = 1,
+};
+
+/* what a tune read of the transport stream's own tables (mm_own_tables), and
+ * which of them list a service (s_dvb_own_listed) */
+#define MM_OWN_PAT      0x01    /* the PAT, whole */
+#define MM_OWN_SDT      0x02    /* the SDT actual, whole */
+#define MM_OWN_CHANGED  0x04    /* the stream told another TSID or ONID than it did the last time */
+#define MM_OWN_SDT_TSID 0x08    /* an SDT actual with the TSID of the PAT came */
+
+/* which of these tables listed a service at the last scan that read both
+ * whole (s_dvb_listed): kept, and shown - a service in the SDT only has no
+ * PMT (a channel that is not on air), one in the PAT only no name */
+enum {
+  MS_LISTED_UNKNOWN = 0,        /* no such scan yet */
+  MS_LISTED_NONE    = 1,        /* in neither (it is there as disabled, by the option of its network) */
+  MS_LISTED_PAT     = 2,
+  MS_LISTED_SDT     = 3,
+  MS_LISTED_BOTH    = 4,
+};
+
 /* Network/Input linkage */
 struct mpegts_network_link
 {
@@ -374,6 +399,7 @@ struct mpegts_network
   uint16_t mn_nid;
   uint16_t mn_satip_source;
   int      mn_autodiscovery;
+  int      mn_unlisted;      /* MN_UNLISTED_...: a service its transport stream lists no more */
   int      mn_submux_find;   /* a scan looks for the sub-muxes of a mux */
   int      mn_skipinitscan;
   int      mn_bouquet;
@@ -445,7 +471,19 @@ struct mpegts_mux
   char                   *mm_provider_network_name;
   uint32_t                mm_onid;
   uint32_t                mm_tsid;
+  uint32_t                mm_sdt_onid;      /* the ONID its own SDT told the last time, MPEGTS_ONID_NONE: none
+                                             * yet (mm_onid is also what a NIT says of the mux) */
   int                     mm_tsid_checks;
+  int                     mm_own_tables;    /* MM_OWN_...: what this tune read of the stream's own PAT and SDT */
+  int                     mm_own_pat_ver;   /* the versions the services were listed by, -1 none yet */
+  int                     mm_own_sdt_ver;
+  /* an SDT actual under another TSID than the PAT has (dvb_sdt_other_tsid):
+   * the one that is looked at, what its sections named so far, and the one
+   * that is taken as the SDT of the stream; MPEGTS_TSID_NONE none */
+  uint32_t                mm_sdt_cand_tsid;
+  int                     mm_sdt_cand_in;   /* services of the PAT it named */
+  int                     mm_sdt_cand_out;  /* services it named that the PAT has not */
+  uint32_t                mm_sdt_alias_tsid;
   int                     mm_tsid_accept_zero_value;
   tvhlog_limit_t          mm_tsid_loglimit;
   int64_t                 mm_start_monoclock;
@@ -594,6 +632,9 @@ struct mpegts_mux
   int                 mm_deleting;        /* in mpegts_mux_delete() (its sub-muxes go with it) */
   int                 mm_scan_start_flags; /* mm_scan_flags of the scan as it became active */
   mtimer_t            mm_probe_scan_timer;
+  /* the end of the short hold of the mux after its probe: until the
+   * sub-muxes it found subscribe to it (probe_end) */
+  mtimer_t            mm_submux_hold_timer;
   /*
    * The statistics of the PIDs while a scan of a blindscan tune runs: the
    * input thread feeds them under mi_output_lock (mpegts_pidstats.h)
@@ -700,6 +741,8 @@ struct mpegts_service
   time_t   s_dvb_created;
   time_t   s_dvb_last_seen;
   time_t   s_dvb_check_seen;
+  uint8_t  s_dvb_own_listed;                // MM_OWN_PAT, MM_OWN_SDT: the tables of this tune that list it
+  int      s_dvb_listed;                    // MS_LISTED_...: what the last scan with both tables whole found
   char    *s_stream_logo;                   // the file of the station logo its stream sent (mpegts_logo.c)
 
   /*
@@ -1300,6 +1343,9 @@ int  mpegts_probe_scan_result ( mpegts_mux_t *mm, int result );
 int  mpegts_probe_scanning ( mpegts_mux_t *mm );
 void mpegts_probe_stop ( mpegts_mux_t *mm );
 void mpegts_probe_scan ( mpegts_mux_t *mm );
+/* the short hold of the mux after its probe (for the sub-muxes it found)
+ * ends: the mux stops for good */
+void mpegts_probe_hold_release ( mpegts_mux_t *mm );
 void mpegts_submux_create_instance ( mpegts_mux_t *mm );
 
 /*
@@ -1319,6 +1365,7 @@ void mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found );
  * -1 and why) */
 void mpegts_submux_type ( const mpegts_mux_t *mm, char *buf, size_t len );
 void mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len );
+void mpegts_submux_content ( mpegts_mux_t *mm, char *buf, size_t len );
 /* what the last probe of a mux found that makes no sub-mux of its own - an
  * input stream or a PID that carries IP, no TS: a line each, "chain\tlabel\t
  * info" */
@@ -1326,6 +1373,16 @@ void mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len );
 const char *mpegts_submux_stream_kind ( mpegts_mux_t *mm );
 int  mpegts_submux_chain_check
   ( mpegts_mux_t *parent, const char *chain, char *err, size_t errlen );
+/* whether an address of the chain holds a key ("biss=") - not taken: the
+ * CA client gives the keys, the service of the parent descrambles */
+int  mpegts_submux_chain_has_key ( const char *text );
+/* whether the PMT of the service had the PID when it was read last (with
+ * s_stream_mutex) */
+int  mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid );
+int  mpegts_service_hbbtv_only ( const mpegts_service_t *ms );
+/* the service of the parent whose PMT lists the PIDs of the first stage of
+ * the chain, 0: none (or more than one) */
+uint16_t mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text );
 
 /* the sub-mux of a mux with this chain, NULL none; a new one (the tuning of
  * the parent, the chain, the label) */

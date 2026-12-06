@@ -35,7 +35,7 @@ dvb_psi_parse_hbbtv
     "all",
   };
   mpegts_psi_table_state_t *tst = NULL;
-  int r, sect, last, ver, l, l2, l3, dllen, dlen, flags;
+  int r, sect, last, ver, l, l2, l3, dllen, dlen, flags, control;
   uint8_t tableid = buf[0], dtag;
   const uint8_t *p, *dlptr, *dptr;
   uint16_t app_type, app_id, protocol_id;
@@ -67,6 +67,8 @@ dvb_psi_parse_hbbtv
     org_id = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
     app_id = (p[4] << 8) | p[5];
     tvhtrace(mt->mt_subsys, "%s: app org %08X id %04X control %02X", mt->mt_name, org_id, app_id, p[6]);
+    /* (1 autostart: the application is what the service shows) */
+    control = p[6];
     l2 -= 9;
     title[0] = name[0] = location[0] = '\0';
     titles = NULL;
@@ -146,6 +148,7 @@ dvb_psi_parse_hbbtv
       if (apps == NULL)
         apps = htsmsg_create_list();
       htsmsg_add_str(map, "visibility", visibility_table[(flags >> 5) & 3]);
+      htsmsg_add_u32(map, "control", control);
       htsmsg_add_msg(apps, NULL, map);
     } else {
       htsmsg_destroy(titles);
