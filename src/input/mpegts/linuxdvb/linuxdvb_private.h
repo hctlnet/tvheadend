@@ -146,6 +146,7 @@ struct linuxdvb_frontend
                                                  * thread drops its packets */
   int                       lfe_freq;
   int64_t                   lfe_monitor;
+  int64_t                   lfe_tune_start;     /* mclk() of the tune (after DiSEqC) */
   mtimer_t                  lfe_monitor_timer;
   tvhlog_limit_t            lfe_status_log;
 

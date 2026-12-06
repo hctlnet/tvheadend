@@ -114,14 +114,18 @@ api_decap_submux_create
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
 {
   const char *uuid = htsmsg_get_str(args, "uuid");
-  const char *chain = htsmsg_get_str(args, "chain");
+  const char *text = htsmsg_get_str(args, "chain");
   const char *label = htsmsg_get_str(args, "label");
   mpegts_mux_t *mm, *sub;
   char err[160], ubuf[UUID_HEX_SIZE];
+  char *chain;
   int r = 0;
 
-  if (uuid == NULL || chain == NULL || chain[0] == '\0')
+  if (uuid == NULL || text == NULL || text[0] == '\0')
     return EINVAL;
+  /* (in the spelling of the probe, which finds its sub-mux by it) */
+  if ((chain = mpegts_submux_chain_canon(text)) == NULL)
+    return ENOMEM;
   tvh_mutex_lock(&global_lock);
   mm = mpegts_mux_find(uuid);
   /* why a sub-mux is not made goes back in the answer ("error"), as for a
@@ -147,6 +151,7 @@ api_decap_submux_create
     htsmsg_add_str(*resp, "uuid", idnode_uuid_as_str(&sub->mm_id, ubuf));
   }
   tvh_mutex_unlock(&global_lock);
+  free(chain);
   return r;
 }
 

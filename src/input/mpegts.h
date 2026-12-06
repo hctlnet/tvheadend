@@ -495,6 +495,7 @@ struct mpegts_mux
   mpegts_mux_scan_result_t mm_scan_result;  ///< Result of last scan
   int                      mm_scan_weight;  ///< Scan priority
   int64_t                  mm_scan_queued;  ///< mono: when it entered a scan queue
+  int64_t                  mm_scan_ended;   ///< mono: when a scan of it ran to its end last
   int                      mm_scan_flags;   ///< Subscription flags
   int                      mm_scan_init;    ///< Flag to timeout handler
   mtimer_t                 mm_scan_timeout; ///< Timer to handle timeout
@@ -577,12 +578,18 @@ struct mpegts_mux
   char    *mm_sub_chain;    /* "stage [address] / stage [address] ...": from
                              * the stream of the parent to this TS */
   char    *mm_sub_label;    /* what the probe that found it calls it */
+  char    *mm_sub_given;    /* the name its parent gives it beside the stream
+                             * (an announcement a stage read), NULL none: it
+                             * is called so, and the stage that makes it is
+                             * told (it names the service of the TS) */
   /* what the stages find in it (mpegts_probe.c): a probe running, what the
    * last one found (for the API), one about to start with a scan */
   struct mpegts_probe *mm_probe;
   htsmsg_t           *mm_probe_finds;
   int                 mm_probe_scan_pending;
   int                 mm_probe_scan_fail; /* its scan failed while the probe looked */
+  int                 mm_scan_resume;     /* its scan goes on: it is tuned anew and
+                                           * queued again (probe_retune_arm) */
   int                 mm_probe_fresh;     /* mm_probe_finds are of a probe of the scan now */
   int                 mm_deleting;        /* in mpegts_mux_delete() (its sub-muxes go with it) */
   int                 mm_scan_start_flags; /* mm_scan_flags of the scan as it became active */
@@ -608,7 +615,7 @@ struct mpegts_mux
 #define SVC_PROCESS_SUBTITLE_PREPEND  3
 
 /* Service */
-#define MPEGTS_SERVICE_CARRIED 8
+#define MPEGTS_SERVICE_CARRIED 32
 #define MPEGTS_SERVICE_ANNOUNCED 4
 #define MPEGTS_SERVICE_OTHER_PIDS 16
 
@@ -623,6 +630,7 @@ struct mpegts_service
    * s_stream_mutex
    */
   uint16_t s_carried_pids[MPEGTS_SERVICE_CARRIED];
+  uint8_t  s_carried_refs[MPEGTS_SERVICE_CARRIED]; /* the sub-muxes and probes that need it */
   int      s_carried_count;
 
   /*
@@ -677,6 +685,9 @@ struct mpegts_service
   uint16_t s_dvb_channel_minor;
   uint8_t  s_dvb_channel_dtag;
   char    *s_dvb_svcname;
+  char     s_sub_name[64];  /* the name a service of a sub-mux has without an SDT name
+                             * (mpegts_service_channel_name), not saved */
+  int      s_dvb_name_unsaved; /* its sub-mux named it anew while it ran: saved when it stops */
   char    *s_dvb_provider;
   char    *s_dvb_cridauth;
   uint16_t s_dvb_servicetype;
@@ -866,6 +877,9 @@ struct mpegts_input
   int  (*mi_get_weight)     (mpegts_input_t*, mpegts_mux_t *mm, int flags, int weight);
   int  (*mi_get_priority)   (mpegts_input_t*, mpegts_mux_t *mm, int flags);
   int  (*mi_get_grace)      (mpegts_input_t*, mpegts_mux_t *mm);
+  /* optional: the seconds a scan still needs for its tables once the
+   * input has a lock (no time to search for the carrier any more) */
+  int  (*mi_get_grace_locked) (mpegts_input_t*, mpegts_mux_t *mm);
   int  (*mi_warm_mux)       (mpegts_input_t*,mpegts_mux_instance_t*);
   int  (*mi_start_mux)      (mpegts_input_t*,mpegts_mux_instance_t*, int weight);
   void (*mi_stop_mux)       (mpegts_input_t*,mpegts_mux_instance_t*);
@@ -1048,16 +1062,18 @@ void mpegts_mux_save ( mpegts_mux_t *mm, htsmsg_t *c, int refs );
 void mpegts_mux_tuning_error( const char *mux_uuid, mpegts_mux_instance_t *mmi_match );
 
 /* the tune of the mux comes secs later than its grace time had it: the
- * services, whole-mux subscriptions and the scan on it wait that longer */
+ * services, whole-mux subscriptions and the scan on it wait that longer,
+ * those of the sub-muxes that run out of it as well */
 void mpegts_mux_grace_extend( mpegts_mux_t *mm, int secs );
 
 /* the tune of the mux failed after its start had returned (a DiSEqC device
  * that answers later, an RF input that stayed busy), as a failed start: a
  * scan of it fails; with only work of one try left on it (SUBSCRIPTION_ONESHOT:
- * an EPG grab, a keep, a probe) the mux stops (SM_CODE_TUNING_FAILED) - that
- * work takes no other tuner and held this one until its own timeout, an EPG
- * grab up to the OTA timeout. The other subscriptions are told by the input
- * (TSS_TUNING) and take another tuner */
+ * an EPG grab, a keep) the mux stops (SM_CODE_TUNING_FAILED) - that work
+ * takes no other tuner and held this one until its own timeout, an EPG grab
+ * up to the OTA timeout. The other subscriptions are told by the input
+ * (TSS_TUNING) and take another tuner; so are a probe and a sub-mux, whose
+ * subscriptions are not of one try (mpegts_decap_subscribe) */
 void mpegts_mux_tune_failed( mpegts_mux_t *mm );
 
 mpegts_mux_instance_t *mpegts_mux_instance_create0
@@ -1098,6 +1114,8 @@ th_subscription_t *mpegts_mux_find_subscription_by_name(mpegts_mux_t *mm, const 
 void mpegts_mux_unsubscribe_linked(mpegts_input_t *mi, service_t *t);
 
 void mpegts_mux_scan_done ( mpegts_mux_t *mm, const char *buf, int res );
+/* the input of a scan has its first lock: the time left for the tables */
+void mpegts_mux_scan_locked ( mpegts_mux_t *mm );
 
 /* whether the receiver of a mux locked while its last scan ran */
 #define MM_SCAN_LOCK_NONE  0   ///< not told: no scan yet, or nothing receives the mux itself
@@ -1258,6 +1276,14 @@ static inline int mpegts_mux_is_submux ( const mpegts_mux_t *mm )
  * stage; "" for no sub-mux */
 void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
 void mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len );
+/* a chain as the probe writes it, "stage address / stage address" - one
+ * space after a name, " / " between stages: the sub-mux of a chain is found
+ * by its text. Allocated; a text that is no chain as it is */
+char *mpegts_submux_chain_canon ( const char *text );
+/* two chains are the same stream: the same text, or the same but for the
+ * address fields that are options of their stages (a sub-mux is found by
+ * what its chain is of, with or without them) */
+int mpegts_submux_chain_same ( const char *a, const char *b );
 int mpegts_submux_carried_label ( const char *carrier, const char *label, const char *address,
                                   char *buf, size_t len );
 
@@ -1305,20 +1331,37 @@ int  mpegts_submux_chain_check
 mpegts_mux_t *mpegts_submux_find ( mpegts_mux_t *parent, const char *chain );
 mpegts_mux_t *mpegts_submux_create
   ( mpegts_mux_t *parent, const char *chain, const char *label );
+
+/* the mux mm_sub_parent names (that of a sub-mux, the window of a carrier
+ * of a radio), NULL: none, or it is mm itself */
 mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm );
+/* the way down: the muxes that name parent so - the one after prev, the
+ * first for NULL (a mux is no child of itself). Who wants only some of
+ * them (with a chain, running, not being deleted) tests that itself; who
+ * deletes one in the walk starts over */
+mpegts_mux_t *mpegts_submux_child
+  ( const mpegts_mux_t *parent, const mpegts_mux_t *prev );
+#define MPEGTS_SUBMUX_FOREACH(sub, parent) \
+  for ((sub) = mpegts_submux_child((parent), NULL); (sub) != NULL; \
+       (sub) = mpegts_submux_child((parent), (sub)))
 
 /* an input stream of a multistream transponder: a sub-mux of the transponder
  * with the chain "bbf-ts stream=<n>" - also tuned directly, by a tuner that
  * picks the stream itself. Its stream, -1 for another mux */
 #if ENABLE_DECAP
 int  mpegts_submux_isi ( const mpegts_mux_t *mm );
+/* the service of its parent a sub-mux is carried in, NULL: none, or it is
+ * not there */
+mpegts_service_t *mpegts_submux_carrier ( const mpegts_mux_t *mm );
 /* a scan of a transponder no tuner of its network hears as BBFrames goes to
  * its input streams (its own TS would be one of them, picked by the
  * demodulator) where a tuner picks them itself: 1 when it did */
 int  mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int delay );
+void mpegts_submux_streams_result ( mpegts_mux_t *mm );
 /* a tuner of its network can take the input stream mm: out of the BBFrames
  * of its transponder or directly (1 for other muxes) */
 int  mpegts_submux_isi_reachable ( mpegts_mux_t *mm );
+int  mpegts_submux_network_frames ( mpegts_network_t *mn );
 int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
 /* the sub-muxes of parent that run on the sub-mux input stop (parent is
  * deleted or stops for good) */
@@ -1329,7 +1372,6 @@ mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 int  mpegts_submux_tree_has_services ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
-static inline mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm ) { return NULL; }
 static inline void mpegts_submux_stop_children ( mpegts_mux_t *parent ) { }
 static inline void mpegts_submux_delete_children ( mpegts_mux_t *parent ) { }
 static inline mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm ) { return mm; }
@@ -1375,8 +1417,11 @@ mpegts_service_t *mpegts_service_find
   ( mpegts_mux_t *mm, uint16_t sid, uint16_t pmt_pid, int create, int *save );
 
 /* the service carries these PIDs of its PMT for a sub-mux (as many as it
- * has room for); whether it carries one (with s_stream_mutex) */
+ * has room for), and no more for it (uncarry); whether it carries one (with
+ * s_stream_mutex). A running service starts anew for a PID it carries now
+ * (global_lock) */
 void mpegts_service_carry ( mpegts_service_t *s, const uint16_t *pids, int n );
+void mpegts_service_uncarry ( mpegts_service_t *s, const uint16_t *pids, int n );
 int mpegts_service_carries ( const mpegts_service_t *s, uint16_t pid );
 
 service_t *

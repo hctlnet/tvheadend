@@ -1784,7 +1784,9 @@ void service_save ( service_t *t, htsmsg_t *m )
   list = htsmsg_create_list();
   TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {
 
-    if (st->es_type == SCT_PCR)
+    /* (nor a PID carried for a sub-mux: the list of those is not saved, the
+     * sub-mux carries it again when it starts) */
+    if (st->es_type == SCT_PCR || st->es_type == SCT_PRIVATE)
       continue;
 
     sub = htsmsg_create_map();
@@ -1986,7 +1988,7 @@ void service_load ( service_t *t, htsmsg_t *c )
         continue;
 
       type = streaming_component_txt2type(v);
-      if(type == -1 || type == SCT_PCR)
+      if(type == -1 || type == SCT_PCR || type == SCT_PRIVATE)
         continue;
 
       if(htsmsg_get_u32(c, "pid", &pid))

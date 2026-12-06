@@ -28,7 +28,11 @@
  * ensemble. What unpacks it is a chain of stages (tvh-decap): each turns
  * one kind of stream into another, the last one gives the TS. The stages
  * are those built into that library and those of its plugins, shared
- * libraries in a directory; tvheadend knows none of them by name.
+ * libraries in a directory; tvheadend knows none of them by name - but for
+ * a few things the interface does not tell: an input stream of a
+ * transponder is "bbf-ts stream=<n>" (mpegts_submux.c), "t2mi" names its
+ * PIDs and PLPs, and the frequency of an SDR carrier is the "khz=<n>" at
+ * the start of the address of its first stage (dvb_mux_sdr_chain_freq).
  */
 
 /* the stages there are: the plugins of plugindir are loaded (NULL: of the
@@ -42,10 +46,46 @@ extern const decap_host_t mpegts_decap_host;
 /* "TS", "GS", "IP" or "IQ" */
 const char *mpegts_decap_kind_name ( decap_kind_t kind );
 
+/*
+ * What a mux gives the stages, for its sub-muxes and for its probe - the
+ * same for both, or the chains a probe finds do not fit the sub-muxes made
+ * of them: its kind, the PIDs it comes in, the packets of a BBFrame or
+ * sample source, the subscription that delivers them
+ */
+struct mpegts_service;
+struct profile_chain;
+struct streaming_target;
+struct th_subscription;
+
+/* its transport stream (a sub-mux is the TS at the end of its chain), the
+ * BBFrames of a transponder tuned for them, the samples of a window of a
+ * radio */
+decap_kind_t mpegts_decap_mux_kind ( mpegts_mux_t *mm );
+
+/* the PIDs that carry what a mux of this kind gives: that of its BBFrames,
+ * of its samples, all of a TS */
+void mpegts_decap_kind_pids ( decap_kind_t kind, mpegts_apids_t *pids );
+
+/* packets of a mux for its BBFrames (gs) or its samples (iq; the other
+ * NULL): those of their PID go to the source. How many did */
+size_t mpegts_decap_source_packets
+  ( decap_gs_source_t *gs, decap_iq_source_t *iq, const uint8_t *data, size_t len );
+
+/* a subscription that delivers into st, through prch: on svc, a service of
+ * the mux (its streams, descrambled - "no access" keeps it up), else on the
+ * mux itself for pids. It starts now (ONESHOT: as a new one it would wait
+ * for the next run of the scheduler), then it is one like the others: it
+ * moves to another tuner when it loses its own. flags: those of the client
+ * it is for, besides MPEGTS. NULL: none, *error why (prch is closed by the
+ * caller either way) */
+struct th_subscription *mpegts_decap_subscribe
+  ( struct profile_chain *prch, struct streaming_target *st, mpegts_mux_t *mm,
+    struct mpegts_service *svc, mpegts_apids_t *pids, int weight, int flags,
+    const char *title, const char *name, int *error );
+
 /* a stream of the PMT of a service that tvheadend makes nothing of - its
  * PID, stream type and descriptors: a stage that takes a TS and tells it as
  * its own makes the service announce it (s_announced; with s_stream_mutex) */
-struct mpegts_service;
 void mpegts_decap_pmt_stream
   ( struct mpegts_service *s, uint16_t pid, uint8_t stream_type,
     const uint8_t *desc, size_t desc_len );

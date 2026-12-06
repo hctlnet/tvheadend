@@ -399,11 +399,48 @@ mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len )
     *buf = '\0';
 }
 
+char *
+mpegts_submux_chain_canon ( const char *text )
+{
+  return strdup(text ?: "");
+}
+
+int
+mpegts_submux_chain_same ( const char *a, const char *b )
+{
+  return a && b && !strcmp(a, b);
+}
+
 void
 mpegts_submux_create_instance ( mpegts_mux_t *mm )
 {
 }
 #endif
+
+/* (a mux that names itself as its parent has none: a walk up ends) */
+mpegts_mux_t *
+mpegts_submux_parent ( const mpegts_mux_t *mm )
+{
+  mpegts_mux_t *p = mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
+  return p == mm ? NULL : p;
+}
+
+/* (the muxes of its network: a mux is in the network of the mux it is in) */
+mpegts_mux_t *
+mpegts_submux_child ( const mpegts_mux_t *parent, const mpegts_mux_t *prev )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  if (parent->mm_network == NULL)
+    return NULL;
+  idnode_uuid_as_str(&parent->mm_id, ubuf);
+  for (sub = prev ? LIST_NEXT(prev, mm_network_link) : LIST_FIRST(&parent->mm_network->mn_muxes);
+       sub != NULL; sub = LIST_NEXT(sub, mm_network_link))
+    if (sub != parent && sub->mm_sub_parent && !strcmp(sub->mm_sub_parent, ubuf))
+      return sub;
+  return NULL;
+}
 
 /* the name of a mux: what its class makes of its tuning; of a sub-mux the
  * name of that (the tuning of its transponder), what the sub-muxes it is in
@@ -425,7 +462,7 @@ mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
   else
     *buf = '\0';
   for (m = mm; m && mpegts_mux_is_submux(m) && i < MPEGTS_MUX_NAME_DEPTH; m = parent) {
-    parent = m->mm_sub_parent ? mpegts_mux_find(m->mm_sub_parent) : NULL;
+    parent = mpegts_submux_parent(m);
     /* (what a radio receives in one of its windows is a carrier at its own
      * frequency: that is its name - the window is no mux anyone sees) */
     if (parent && parent->mm_hidden)
@@ -557,10 +594,30 @@ mpegts_mux_class_parent_set ( void *o, const void *v )
                mm->mm_nicename ?: "mux", s);
       return 0;
     }
-    p = p->mm_sub_parent ? mpegts_mux_find(p->mm_sub_parent) : NULL;
+    p = mpegts_submux_parent(p);
   }
   free(mm->mm_sub_parent);
   mm->mm_sub_parent = s ? strdup(s) : NULL;
+  return 1;
+}
+
+/* the chain of a sub-mux in the one spelling the probe writes and finds
+ * again: "mpe pid=3000/udp-ts 239.1.2.3:1234" by hand would else be a
+ * second sub-mux next to the "mpe pid=3000 / udp-ts 239.1.2.3:1234" of a
+ * scan. (Whether its stages fit is told where it starts: at the load of
+ * the configuration its parent and the plugins may not be there yet) */
+static int
+mpegts_mux_class_chain_set ( void *o, const void *v )
+{
+  mpegts_mux_t *mm = o;
+  char *s = mpegts_submux_chain_canon(v);
+
+  if (s == NULL || strcmp(s, mm->mm_sub_chain ?: "") == 0) {
+    free(s);
+    return 0;
+  }
+  free(mm->mm_sub_chain);
+  mm->mm_sub_chain = s;
   return 1;
 }
 
@@ -639,6 +696,11 @@ mpegts_mux_class_enabled_notify ( void *p, const char *lang )
     if (mm->mm_enabled == MM_IGNORE) {
       mpegts_mux_do_stop(mm, 1);
       mm->mm_scan_result = MM_SCAN_IGNORE;
+      /* what its probe found is of a transponder that is not here (the twin
+       * of one of the satellite beside): it goes - a disabled mux keeps it */
+      htsmsg_destroy(mm->mm_probe_finds);
+      mm->mm_probe_finds = NULL;
+      mm->mm_probe_fresh = 0;
     }
   }
 }
@@ -763,6 +825,7 @@ const idclass_t mpegts_mux_class =
                      "for example \"bbf-ts stream=5\" or \"mpe pid=3000 / "
                      "udp-ts 239.1.2.3:1234\". Empty: no sub-mux."),
       .off      = offsetof(mpegts_mux_t, mm_sub_chain),
+      .set      = mpegts_mux_class_chain_set,
       .opts     = PO_EXPERT,
     },
     {
@@ -775,6 +838,18 @@ const idclass_t mpegts_mux_class =
                      "between. It is part of the name of the sub-mux; a "
                      "scan sets it."),
       .off      = offsetof(mpegts_mux_t, mm_sub_label),
+      .opts     = PO_EXPERT,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "sub_given",
+      .name     = N_("Name given"),
+      .desc     = N_("The name the mux a sub-mux is in gives it beside its "
+                     "stream (a session announcement, as a table of a "
+                     "transport stream names its services). The sub-mux is "
+                     "called so, and the service of a stream that names "
+                     "nothing itself. A scan of the mux sets it."),
+      .off      = offsetof(mpegts_mux_t, mm_sub_given),
       .opts     = PO_EXPERT,
     },
 #if ENABLE_DECAP
@@ -1108,6 +1183,7 @@ mpegts_mux_free ( mpegts_mux_t *mm )
   free(mm->mm_sub_parent);
   free(mm->mm_sub_chain);
   free(mm->mm_sub_label);
+  free(mm->mm_sub_given);
   htsmsg_destroy(mm->mm_probe_finds);
   free(mm->mm_nicename);
   free(mm);
@@ -1203,6 +1279,7 @@ mpegts_mux_has_subscribers ( mpegts_mux_t *mm, const char *name )
 static void
 mpegts_mux_stop ( mpegts_mux_t *mm, int force, int reason )
 {
+  mpegts_service_t *ms;
   char *s;
   mpegts_mux_instance_t *mmi = mm->mm_active, *mmi2;
   mpegts_input_t *mi = NULL, *mi2;
@@ -1292,6 +1369,13 @@ mpegts_mux_stop ( mpegts_mux_t *mm, int force, int reason )
 
   /* Scanning */
   mpegts_network_scan_mux_cancel(mm, 1);
+
+  /* the names its SDT gave while it ran (dvb_sdt_mux) */
+  LIST_FOREACH(ms, &mm->mm_services, s_dvb_mux_link)
+    if (ms->s_dvb_name_unsaved) {
+      ms->s_dvb_name_unsaved = 0;
+      idnode_changed(&ms->s_id);
+    }
 
   /* Events */
   mpegts_fire_event1(mm, ml_mux_stop, reason);
@@ -1542,6 +1626,34 @@ mpegts_mux_scan_done ( mpegts_mux_t *mm, const char *buf, int res )
   }
 }
 
+/*
+ * The first lock of the input a scan runs on: the time it was given for a
+ * search of the carrier (a narrow carrier gets much more) is not needed
+ * any more - from now on the tables get what the input gives a scan with a
+ * lock. Only shortened: a scan whose first look is nearer stays as it is.
+ */
+void
+mpegts_mux_scan_locked ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
+  int64_t left, want;
+  int g;
+
+  if (mm->mm_scan_init || !mtimer_armed(&mm->mm_scan_timeout) ||
+      mi == NULL || mi->mi_get_grace_locked == NULL)
+    return;
+  g = mi->mi_get_grace_locked(mi, mm);
+  if (g < 5)
+    g = 5;
+  left = mm->mm_scan_timeout.mti_expire - mclk();
+  want = sec2mono(g);
+  if (left <= want)
+    return;
+  tvhdebug(LS_MPEGTS, "%s - locked: the tables get %d s from now (not %"PRId64" s more)",
+           mm->mm_nicename, g, mono2sec(left));
+  mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, want);
+}
+
 static void
 mpegts_mux_scan_timeout ( void *aux )
 {
@@ -1678,7 +1790,7 @@ mpegts_mux_create0
     idnode_load(&mm->mm_id, conf);
     /* what the stages found in it at the last probe (saved by
      * mpegts_mux_save for every kind of mux) */
-    if ((c = htsmsg_get_list(conf, "probe_finds")) != NULL)
+    if ((c = htsmsg_get_list(conf, "probe_finds")) != NULL && mm->mm_enabled != MM_IGNORE)
       mm->mm_probe_finds = htsmsg_copy(c);
   }
 
@@ -1860,14 +1972,11 @@ static void
 mpegts_mux_update_names_below ( mpegts_mux_t *mm, int depth )
 {
   mpegts_mux_t *sub;
-  char ubuf[UUID_HEX_SIZE];
 
-  if (mm->mm_network == NULL || depth >= MPEGTS_MUX_NAME_DEPTH)
+  if (depth >= MPEGTS_MUX_NAME_DEPTH)
     return;
-  idnode_uuid_as_str(&mm->mm_id, ubuf);
-  LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link) {
-    if (sub == mm || !mpegts_mux_is_submux(sub) || sub->mm_sub_parent == NULL ||
-        strcmp(sub->mm_sub_parent, ubuf))
+  MPEGTS_SUBMUX_FOREACH(sub, mm) {
+    if (!mpegts_mux_is_submux(sub))
       continue;
     mpegts_mux_update_nice_name(sub);
     idnode_changed(&sub->mm_id);
@@ -1943,16 +2052,14 @@ mpegts_mux_find_subscription_by_name
   return NULL;
 }
 
-void
-mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
+static void
+mpegts_mux_grace_extend0 ( mpegts_mux_t *mm, int secs, int depth )
 {
   mpegts_service_t *s;
   th_subscription_t *ths;
+  mpegts_mux_t *sub;
   int64_t left;
 
-  lock_assert(&global_lock);
-  if (secs <= 0)
-    return;
   LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
     service_grace_extend((service_t *)s, secs);
   LIST_FOREACH(ths, &mm->mm_raw_subs, ths_mux_link)
@@ -1963,6 +2070,22 @@ mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
     mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm,
                    (left > 0 ? left : 0) + sec2mono(secs));
   }
+  /* the sub-muxes that run out of it wait for the same dish: their
+   * services and scans took the grace time of the mux as it was when they
+   * started (submux_input_get_grace), and theirs in turn */
+  if (depth >= MPEGTS_MUX_NAME_DEPTH)
+    return;
+  MPEGTS_SUBMUX_FOREACH(sub, mm)
+    if (sub->mm_active && sub->mm_active->mmi_submux)
+      mpegts_mux_grace_extend0(sub, secs, depth + 1);
+}
+
+void
+mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
+{
+  lock_assert(&global_lock);
+  if (secs > 0)
+    mpegts_mux_grace_extend0(mm, secs, 0);
 }
 
 /* a subscription on the mux that is not of one try (SUBSCRIPTION_ONESHOT) */

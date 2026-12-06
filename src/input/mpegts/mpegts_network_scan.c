@@ -92,32 +92,33 @@ mpegts_network_scan_queue_del0 ( mpegts_mux_t *mm )
  * there (the services of its parent were deleted), or has no name yet, the
  * scan of its parent brings it: while that waits in a queue that is served
  * no later than its own, or runs, the sub-mux stays where it is, and the end
- * of that scan runs the queues again. (A service that never gets a name is
- * waited for as long as that scan takes, no longer.) */
+ * of that scan runs the queues again. It waits for one scan of its parent,
+ * no longer: once a scan of the parent ran to its end after the sub-mux was
+ * queued, the sub-mux is scanned with what there is - a service that is
+ * gone and stays so, a parent whose scans fail. (The idle scan queues the
+ * parent again at the end of each of its scans: such a sub-mux waited for
+ * good.) */
 static int
 mpegts_network_scan_parent_first ( const mpegts_mux_t *mm )
 {
   mpegts_mux_t *parent;
   const mpegts_service_t *svc;
 
-  if (!mpegts_mux_is_submux(mm) || mm->mm_sub_parent == NULL || mm->mm_sub_service == 0)
-    return 0;
-  if ((parent = mpegts_mux_find(mm->mm_sub_parent)) == NULL || parent == mm)
+  if (!mpegts_mux_is_submux(mm) || mm->mm_sub_service == 0 ||
+      (parent = mpegts_submux_parent(mm)) == NULL)
     return 0;
   if (parent->mm_scan_state != MM_SCAN_STATE_ACTIVE &&
       parent->mm_scan_state != MM_SCAN_STATE_PEND &&
       !(mm->mm_scan_state == MM_SCAN_STATE_IPEND && parent->mm_scan_state == MM_SCAN_STATE_IPEND))
     return 0;
-  svc = mpegts_service_find(parent, mm->mm_sub_service, 0, 0, NULL);
-  if (svc == NULL)
-    return 1;
-  if (svc->s_dvb_svcname && svc->s_dvb_svcname[0])
+  svc = mpegts_submux_carrier(mm);
+  if (svc && svc->s_dvb_svcname && svc->s_dvb_svcname[0])
     return 0;
-  /* (for a name only while the parent was not scanned with success: the
-   * idle scan queues the parent again at the end of its scan, and a
-   * service the SDT never names - data PIDs often have none - kept the
-   * sub-mux waiting for good) */
-  return !MM_SCAN_CHECK_OK(parent);
+  /* (a service without a name in a mux that was read: its SDT does not
+   * name it, another scan will not either) */
+  if (svc && MM_SCAN_CHECK_OK(parent))
+    return 0;
+  return parent->mm_scan_ended <= mm->mm_scan_queued;
 }
 #endif
 
@@ -185,11 +186,13 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
     mm->mm_scan_state  = MM_SCAN_STATE_IDLE;
     mm->mm_scan_weight = 0;
     mpegts_network_scan_notify(mm);
+    /* (a blind tune of it is over: this scan tells it nothing) */
+    mpegts_network_scan_blind_end(mm, MM_SCAN_NONE);
     return 0;
   }
   /* (the service it is carried in is not there yet: the scan of its parent
    * brings it) */
-  if (state != MM_SCAN_STATE_ACTIVE && mpegts_network_scan_parent_first(mm)) {
+  if (mpegts_network_scan_parent_first(mm)) {
     tvhtrace(LS_MPEGTS, "%s - scan waits for the service it is carried in", mm->mm_nicename);
     return 0;
   }
@@ -274,6 +277,9 @@ failed:
   mm->mm_scan_state  = MM_SCAN_STATE_IDLE;
   mm->mm_scan_weight = 0;
   mpegts_network_scan_notify(mm);
+  /* (a blind tune that could not start: it failed - else its flags stayed,
+   * a new mux stayed, the next blind tune of the carrier was refused) */
+  mpegts_network_scan_blind_end(mm, MM_SCAN_FAIL);
   return 0;
 }
 
@@ -306,8 +312,10 @@ mpegts_network_scan_timer_cb ( void *p )
 
   /* Re-arm timer. Really this is just a safety measure as we'd normally
    * expect the timer to be forcefully triggered on finish of a mux scan
-   */
-  mtimer_arm_rel(&mn->mn_scan_timer, mpegts_network_scan_timer_cb, mn, sec2mono(120));
+   * (not over a timer set in this run: a mux queued from it - the input
+   * streams a transponder hands its scan to - waited two minutes) */
+  if (!mtimer_armed(&mn->mn_scan_timer))
+    mtimer_arm_rel(&mn->mn_scan_timer, mpegts_network_scan_timer_cb, mn, sec2mono(120));
 }
 
 /******************************************************************************
@@ -315,20 +323,12 @@ mpegts_network_scan_timer_cb ( void *p )
  *****************************************************************************/
 
 static void
-mpegts_network_scan_mux_add ( mpegts_network_t *mn, mpegts_mux_t *mm )
-{
-  TAILQ_INSERT_SORTED_R(&mn->mn_scan_ipend, mpegts_mux_queue, mm,
-                        mm_scan_link, mm_cmp);
-  mtimer_arm_rel(&mn->mn_scan_timer, mpegts_network_scan_timer_cb,
-                 mn, sec2mono(10));
-}
-
-static void
 mpegts_network_scan_idle_mux_add ( mpegts_network_t *mn, mpegts_mux_t *mm )
 {
   /* the state tells the queue (mpegts_network_scan_queue_del0) */
   mm->mm_scan_state  = MM_SCAN_STATE_IPEND;
   mm->mm_scan_weight = SUBSCRIPTION_PRIO_SCAN_IDLE;
+  mm->mm_scan_queued = mclk();
   TAILQ_INSERT_SORTED_R(&mn->mn_scan_ipend, mpegts_mux_queue, mm,
                         mm_scan_link, mm_cmp_idle);
   mtimer_arm_rel(&mn->mn_scan_timer, mpegts_network_scan_timer_cb,
@@ -344,8 +344,10 @@ mpegts_mux_scan_signal
   if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
     return;
   mm->mm_scan_rx.told = 1;
-  if (lock)
+  if (lock && !mm->mm_scan_rx.locked) {
     mm->mm_scan_rx.locked = 1;
+    mpegts_mux_scan_locked(mm);
+  }
   /* the level: of whatever comes in. A receiver that changes its scale
    * (a driver that answers another way after a while): from then on */
   if (signal_scale != SIGNAL_STATUS_SCALE_UNKNOWN) {
@@ -590,6 +592,24 @@ mpegts_network_scan_blind_done ( mpegts_mux_t *mm, int result )
 #endif
 }
 
+/* the scan of a mux is over for good by another way than its end on the
+ * tuner - stopped and not queued again, not started at all, handed on to
+ * its input streams: a blind tune of it ends with that, the blindscan
+ * hears so (its flags would tune the mux blind from now on and refuse the
+ * next blind tune of it, a new mux would stay) */
+void
+mpegts_network_scan_blind_end ( mpegts_mux_t *mm, int result )
+{
+#if ENABLE_MPEGTS_DVB
+  dvb_mux_t *lm = mpegts_network_scan_blind_mux(mm);
+
+  if (lm == NULL)
+    return;
+  lm->lm_blindscan_wait = 0;
+  dvb_mux_blindscan_done(lm, result, mpegts_network_scan_pidstats_end(mm, 0), 0);
+#endif
+}
+
 /* the probe of a mux has ended (found: whether it found something; -1: it
  * was stopped before its end): a blindscan that waits for it hears the
  * whole now */
@@ -618,6 +638,29 @@ mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found )
 }
 
 /* Finished */
+
+/* what a failed scan of a mux at the top leads to: after a day of such the
+ * NIT may change a tuning a lock had confirmed, and the NIT is looked into
+ * for other parameters. From the end of the scan, or from the end of the
+ * probe the scan left its failure to.
+ *
+ * A failed tune of the parameters it is only when a tuner tuned the mux
+ * and told no lock in the scan's time (mm_scan_rx: of this scan until the
+ * next one starts) - the rule of the tuner itself for every other tune
+ * (linuxdvb_frontend_stop_mux). A scan that failed without a tune - its
+ * rotor command or its RF input refused - or with a lock and no tables
+ * tells nothing against the parameters */
+void
+mpegts_network_scan_mux_failed ( mpegts_mux_t *mm )
+{
+#if ENABLE_MPEGTS_DVB
+  if (dvb_mux_own_tune(mm) && idnode_is_instance(&mm->mm_id, &dvb_mux_class) &&
+      mm->mm_scan_rx.told && !mm->mm_scan_rx.locked)
+    dvb_mux_tuning_failed((dvb_mux_t *)mm);
+  dvb_network_scan_failed(mm);
+#endif
+}
+
 static inline void
 mpegts_network_scan_mux_done0
   ( mpegts_mux_t *mm, mpegts_mux_scan_result_t result, int weight )
@@ -629,17 +672,14 @@ mpegts_network_scan_mux_done0
   /* what the stages find in it counts too */
   result = mpegts_probe_scan_result(mm, result);
 #endif
+  /* a scan that ran to its end, with a result or with its failure left to
+   * the probe that still looks - not one that was stopped, interrupted, or
+   * goes on with the mux tuned anew (mpegts_network_scan_parent_first) */
+  if (result != MM_SCAN_NONE || mm->mm_probe_scan_fail)
+    mm->mm_scan_ended = mclk();
 
   /* a tune asked for from a blindscan: its result goes back to it */
   mpegts_network_scan_blind_done(mm, result);
-
-#if ENABLE_MPEGTS_DVB
-  /* a scan with the present tuning failed: after a day of such the NIT
-   * may change parameters a lock had confirmed */
-  if (result == MM_SCAN_FAIL && !mpegts_mux_is_submux(mm) &&
-      idnode_is_instance(&mm->mm_id, &dvb_mux_class))
-    dvb_mux_tuning_failed((dvb_mux_t *)mm);
-#endif
 
   if (result == MM_SCAN_OK || result == MM_SCAN_PARTIAL) {
     mm->mm_scan_last_seen = gclk();
@@ -655,12 +695,11 @@ mpegts_network_scan_mux_done0
   mm->mm_scan_state = state;
 
   if (state == MM_SCAN_STATE_PEND || state == MM_SCAN_STATE_IPEND) {
-    if (weight || mn->mn_idlescan) {
+    /* (a scan that waits ends here with no weight: only one that runs is
+     * interrupted and put back, mpegts_network_scan_mux_cancel) */
+    if (mn->mn_idlescan) {
       mpegts_network_scan_queue_del0(mm);
-      if (weight == 0 || weight == SUBSCRIPTION_PRIO_SCAN_IDLE)
-        mpegts_network_scan_idle_mux_add(mn, mm);
-      else
-        mpegts_network_scan_mux_add(mn, mm);
+      mpegts_network_scan_idle_mux_add(mn, mm);
       weight = 0;
     } else {
       mpegts_network_scan_queue_del(mm);
@@ -671,11 +710,10 @@ mpegts_network_scan_mux_done0
     mpegts_network_scan_queue_del(mm);
   }
 
-#if ENABLE_MPEGTS_DVB
-  /* the NIT may describe it with other parameters too */
+  /* what a failed scan leads to (when the mux is out of its queue: the NIT
+   * may describe it with other parameters, and that is tried then) */
   if (result == MM_SCAN_FAIL)
-    dvb_network_scan_failed(mm);
-#endif
+    mpegts_network_scan_mux_failed(mm);
 
   /* a scan that ran to its end - not an interrupted one -, with whatever
    * result: when the mux was tried last, and how it was received then (a
@@ -687,6 +725,12 @@ mpegts_network_scan_mux_done0
       mpegts_mux_scan_signal_done(mm);
     mm->mm_scan_result = result;
     idnode_changed(&mm->mm_id);
+#if ENABLE_DECAP
+    /* (an input stream: a transponder that is scanned by its streams has
+     * its result from them) */
+    if (mpegts_submux_isi(mm) >= 0 && mpegts_submux_parent(mm))
+      mpegts_submux_streams_result(mpegts_submux_parent(mm));
+#endif
   }
 
   /* Re-enable? */
@@ -695,12 +739,12 @@ mpegts_network_scan_mux_done0
 
 #if ENABLE_MPEGTS_DVB
   /* a blind tune whose scan was stopped for good - not queued again, no
-   * probe to tell later: it ends, the blindscan hears so (its flags would
-   * tune the mux blind from now on, a new mux would stay) */
+   * probe to tell later, not about to be tuned anew for its frames (that
+   * scan tells then) */
   if (result == MM_SCAN_NONE && mm->mm_scan_state == MM_SCAN_STATE_IDLE) {
-    dvb_mux_t *lm = mpegts_network_scan_blind_mux(mm);
-    if (lm && !lm->lm_blindscan_wait && !mm->mm_probe_scan_fail)
-      dvb_mux_blindscan_done(lm, MM_SCAN_NONE, mpegts_network_scan_pidstats_end(mm, 0), 0);
+    const dvb_mux_t *lm = mpegts_network_scan_blind_mux(mm);
+    if (lm && !lm->lm_blindscan_wait && !mm->mm_probe_scan_fail && !mm->mm_scan_resume)
+      mpegts_network_scan_blind_end(mm, MM_SCAN_NONE);
   }
 #endif
 }

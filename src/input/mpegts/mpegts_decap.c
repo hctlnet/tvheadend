@@ -20,9 +20,20 @@
 #include "tvheadend.h"
 #include "clock.h"
 #include "input.h"
+#include "subscriptions.h"
+#include "streaming.h"
+#include "profile.h"
+#include "input/mpegts/mpegts_dvb.h"
 #include "input/mpegts/mpegts_decap.h"
 
 #include <stdarg.h>
+
+#if ENABLE_MPEGTS_DVB
+/* the PID tvheadend takes the BBFrames of a transponder from is the one the
+ * stage for them (bbf-ts) reads: two names of one number of the driver */
+_Static_assert(DVB_BBFRAMES_PID == DECAP_GS_PID,
+               "DVB_BBFRAMES_PID and DECAP_GS_PID of tvh-decap differ");
+#endif
 
 /* a line of a stage: the levels are those of syslog. The level comes from
  * a plugin: tvhlog takes it as an index, so it is bounded (no notify flag,
@@ -62,6 +73,85 @@ mpegts_decap_kind_name ( decap_kind_t kind )
   case DECAP_IQ: return "IQ";
   }
   return "?";
+}
+
+decap_kind_t
+mpegts_decap_mux_kind ( mpegts_mux_t *mm )
+{
+  if (mpegts_mux_is_submux(mm))
+    return DECAP_TS;
+  if (idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) && ((dvb_mux_t *)mm)->lm_frames)
+    return DECAP_GS;
+  if (idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class))
+    return DECAP_IQ;
+  return DECAP_TS;
+}
+
+void
+mpegts_decap_kind_pids ( decap_kind_t kind, mpegts_apids_t *pids )
+{
+  if (kind == DECAP_GS)
+    mpegts_pid_add(pids, DVB_BBFRAMES_PID, MPS_WEIGHT_RAW);
+  else if (kind == DECAP_IQ)
+    mpegts_pid_add(pids, DECAP_IQ_PID, MPS_WEIGHT_RAW);
+  else
+    pids->all = 1;
+}
+
+size_t
+mpegts_decap_source_packets
+  ( decap_gs_source_t *gs, decap_iq_source_t *iq, const uint8_t *data, size_t len )
+{
+  size_t n = 0;
+
+  for ( ; len >= 188; data += 188, len -= 188) {
+    if (gs) {
+      if (data[0] != 0x47 || (((data[1] & 0x1f) << 8) | data[2]) != DVB_BBFRAMES_PID)
+        continue;
+      decap_gs_source_packet(gs, data);
+    } else if (iq) {
+      decap_iq_source_packet(iq, data);
+    }
+    n++;
+  }
+  return n;
+}
+
+th_subscription_t *
+mpegts_decap_subscribe
+  ( profile_chain_t *prch, streaming_target_t *st, mpegts_mux_t *mm,
+    mpegts_service_t *svc, mpegts_apids_t *pids, int weight, int flags,
+    const char *title, const char *name, int *error )
+{
+  th_subscription_t *ths;
+  mpegts_service_t *ms;
+  int r;
+
+  profile_chain_init(prch, NULL, svc ? (void *)svc : (void *)mm, 0);
+  prch->prch_st = st;
+  prch->prch_flags = SUBSCRIPTION_MPEGTS;
+  flags |= SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT;
+  if (svc)
+    ths = subscription_create_from_service(prch, NULL, weight, title,
+                                           flags | SUBSCRIPTION_CONTACCESS,
+                                           NULL, NULL, name, error);
+  else
+    ths = subscription_create_from_mux(prch, NULL, weight, title, flags,
+                                       NULL, NULL, name, error);
+  if (ths == NULL)
+    return NULL;
+  ths->ths_flags &= ~SUBSCRIPTION_ONESHOT;
+  if (svc)
+    return ths;
+  ms = (mpegts_service_t *)ths->ths_service;
+  r = ms->s_update_pids(ms, pids);
+  if (r) {
+    subscription_unsubscribe(ths, UNSUBSCRIBE_FINAL);
+    if (error)
+      *error = SM_CODE_TUNING_FAILED;
+    return NULL;
+  }
+  return ths;
 }
 
 /* the service of the mux whose PMT has all these PIDs as its streams - ones

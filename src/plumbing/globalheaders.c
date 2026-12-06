@@ -237,6 +237,12 @@ headers_complete(globalheaders_t *gh)
   for(i = 0; i < ss->ss_num_components; i++) {
     ssc = &ss->ss_components[i];
 
+    /* a PID carried for a sub-mux (elementary_stream_build_start() switches
+     * it off): no stream of the service - it needs no header and would
+     * count as complete, and be switched on for HTSP and the muxers */
+    if(ssc->es_type == SCT_PRIVATE && ssc->ssc_disabled)
+      continue;
+
     if(!header_complete(ssc, threshold)) {
       /*
        * disable stream only when

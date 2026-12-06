@@ -734,7 +734,29 @@ mpegts_service_channel_number ( service_t *s )
 static const char *
 mpegts_service_channel_name ( service_t *s )
 {
-  return ((mpegts_service_t*)s)->s_dvb_svcname;
+  mpegts_service_t *ms = (mpegts_service_t*)s;
+#if ENABLE_DECAP
+  mpegts_mux_t *mm = ms->s_dvb_mux;
+  mpegts_service_t *o;
+  char buf[sizeof(ms->s_sub_name)];
+  size_t l;
+
+  if ((ms->s_dvb_svcname == NULL || ms->s_dvb_svcname[0] == '\0') &&
+      mm != NULL && mpegts_mux_is_submux(mm)) {
+    mpegts_submux_label(mm, buf, sizeof(buf));
+    if (buf[0]) {
+      LIST_FOREACH(o, &mm->mm_services, s_dvb_mux_link)
+        if (o != ms && (o->s_dvb_svcname == NULL || o->s_dvb_svcname[0] == '\0'))
+          break;
+      if (o != NULL && (l = strlen(buf)) + 1 < sizeof(buf))
+        snprintf(buf + l, sizeof(buf) - l, " %u", service_id16(ms));
+      if (strcmp(buf, ms->s_sub_name))
+        strlcpy(ms->s_sub_name, buf, sizeof(ms->s_sub_name));
+      return ms->s_sub_name;
+    }
+  }
+#endif
+  return ms->s_dvb_svcname;
 }
 
 static const char *
@@ -1114,28 +1136,55 @@ mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid )
   return 0;
 }
 
+static int
+mpegts_service_carried_index ( const mpegts_service_t *s, uint16_t pid )
+{
+  int i;
+
+  for (i = 0; i < s->s_carried_count; i++)
+    if (s->s_carried_pids[i] == pid)
+      return i;
+  return -1;
+}
+
 void
 mpegts_service_carry ( mpegts_service_t *s, const uint16_t *pids, int n )
 {
   elementary_stream_t *st;
-  int i;
+  int i, k, restart = 0;
 
+  lock_assert(&global_lock);
   tvh_mutex_lock(&s->s_stream_mutex);
   for (i = 0; i < n; i++) {
-    if (!mpegts_service_carries(s, pids[i]) && s->s_carried_count < MPEGTS_SERVICE_CARRIED)
-      s->s_carried_pids[s->s_carried_count++] = pids[i];
+    if ((k = mpegts_service_carried_index(s, pids[i])) >= 0) {
+      if (s->s_carried_refs[k] < 255)
+        s->s_carried_refs[k]++;
+    } else if (s->s_carried_count < MPEGTS_SERVICE_CARRIED) {
+      s->s_carried_pids[s->s_carried_count] = pids[i];
+      s->s_carried_refs[s->s_carried_count++] = 1;
+    } else {
+      tvhwarn(LS_MPEGTS, "%s - carries %d PIDs for sub-muxes already, not PID %d too",
+              s->s_nicename, MPEGTS_SERVICE_CARRIED, pids[i]);
+      continue;
+    }
     /* a PID its PMT has is a stream of the service at once, as the PMT makes
      * it one when it is read the next time (dvb_psi_parse_pmt). A service
      * that starts without it tells its CA client the stream only when it
      * runs already: a second CA PMT right after the first, and OSCam gave
-     * no key to it then (a constant one, BISS). Not for a service that
-     * runs: there the PMT brings it, and the service starts anew for it */
-    if (s->s_status != SERVICE_RUNNING && mpegts_service_carries(s, pids[i]) &&
-        mpegts_service_pmt_lists(s, pids[i])) {
+     * no key to it then (a constant one, BISS). A running service starts
+     * anew for it, as for a PMT that changed (its PMT monitor reads an
+     * unchanged PMT not again): the other sub-muxes of it miss a moment */
+    if (mpegts_service_pmt_lists(s, pids[i])) {
       st = elementary_stream_find(&s->s_components, pids[i]);
-      if (st == NULL || st->es_type != SCT_PRIVATE)
-        st = elementary_stream_create(&s->s_components, pids[i], SCT_PRIVATE);
-      st->es_type = SCT_PRIVATE;
+      if (st == NULL || st->es_type != SCT_PRIVATE) {
+        if (st == NULL) {
+          elementary_stream_create(&s->s_components, pids[i], SCT_PRIVATE);
+        } else {
+          st->es_type = SCT_PRIVATE;
+          elementary_stream_make_nicename(st, s->s_components.set_nicename);
+        }
+        restart |= s->s_status == SERVICE_RUNNING;
+      }
     }
   }
   /* a data service has no audio or video its PMT would verify it by: what
@@ -1143,17 +1192,36 @@ mpegts_service_carry ( mpegts_service_t *s, const uint16_t *pids, int n )
   if (s->s_carried_count)
     s->s_verified = 1;
   tvh_mutex_unlock(&s->s_stream_mutex);
+  if (restart) {
+    tvhinfo(LS_MPEGTS, "%s - starts anew with a stream a sub-mux needs", s->s_nicename);
+    service_restart((service_t *)s);
+  }
+}
+
+/* (the stream stays until the PMT is read again: one more PID filtered
+ * does no harm, a restart for it would) */
+void
+mpegts_service_uncarry ( mpegts_service_t *s, const uint16_t *pids, int n )
+{
+  int i, k;
+
+  tvh_mutex_lock(&s->s_stream_mutex);
+  for (i = 0; i < n; i++) {
+    if ((k = mpegts_service_carried_index(s, pids[i])) < 0 || --s->s_carried_refs[k] > 0)
+      continue;
+    s->s_carried_count--;
+    memmove(&s->s_carried_pids[k], &s->s_carried_pids[k + 1],
+            (s->s_carried_count - k) * sizeof(s->s_carried_pids[0]));
+    memmove(&s->s_carried_refs[k], &s->s_carried_refs[k + 1],
+            (s->s_carried_count - k) * sizeof(s->s_carried_refs[0]));
+  }
+  tvh_mutex_unlock(&s->s_stream_mutex);
 }
 
 int
 mpegts_service_carries ( const mpegts_service_t *s, uint16_t pid )
 {
-  int i;
-
-  for (i = 0; i < s->s_carried_count; i++)
-    if (s->s_carried_pids[i] == pid)
-      return 1;
-  return 0;
+  return mpegts_service_carried_index(s, pid) >= 0;
 }
 
 /*

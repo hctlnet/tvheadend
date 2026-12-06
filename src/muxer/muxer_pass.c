@@ -55,6 +55,10 @@ typedef struct pass_muxer {
   size_t             pm_pid_buf_size;
   uint8_t            pm_pid_active;
 
+  /* PIDs of disabled components (carried for sub-muxes): not written */
+  uint8_t            pm_pid_drop[8192 / 8];
+  uint8_t            pm_drop;
+
   /* TS muxing */
   uint8_t  pm_rewrite_sdt;
   uint8_t  pm_rewrite_nit;
@@ -119,6 +123,41 @@ pass_muxer_component_match(const streaming_start_component_t *old,
   if (old->es_parent_pid && old->es_parent_pid == new->es_parent_pid)
     score++;
   return score;
+}
+
+static int
+pass_muxer_drop_pid(const pass_muxer_t *pm, int pid)
+{
+  return pm->pm_drop && pid >= 0 && pid < 8192 &&
+         (pm->pm_pid_drop[pid / 8] & (1 << (pid % 8)));
+}
+
+/* the PIDs of the disabled components of the start (a stream carried for a
+ * sub-mux), unless an enabled one, the PCR or the PMT is on it too */
+static void
+pass_muxer_update_drop(pass_muxer_t *pm, const streaming_start_t *ss)
+{
+  const streaming_start_component_t *ssc, *ssc2;
+  int i, j, pid;
+
+  memset(pm->pm_pid_drop, 0, sizeof(pm->pm_pid_drop));
+  pm->pm_drop = 0;
+  for (i = 0; i < ss->ss_num_components; i++) {
+    ssc = &ss->ss_components[i];
+    pid = ssc->es_pid;
+    if (!ssc->ssc_disabled || pid <= 0 || pid >= 8192 ||
+        pid == ss->ss_pcr_pid || pid == ss->ss_pmt_pid)
+      continue;
+    for (j = 0; j < ss->ss_num_components; j++) {
+      ssc2 = &ss->ss_components[j];
+      if (!ssc2->ssc_disabled && ssc2->es_pid == pid)
+        break;
+    }
+    if (j < ss->ss_num_components)
+      continue;
+    pm->pm_pid_drop[pid / 8] |= 1 << (pid % 8);
+    pm->pm_drop = 1;
+  }
 }
 
 static int
@@ -432,7 +471,7 @@ pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
       if (ssc->es_pid == pid)
         break;
     }
-    if (i < pm->pm_ss->ss_num_components) {
+    if (i < pm->pm_ss->ss_num_components && !pass_muxer_drop_pid(pm, pid)) {
       memcpy(out + ol, buf, 5 + l);
       pid = pass_muxer_map_pid(pm, pid);
       out[ol + 1] = (out[ol + 1] & 0xe0) | (pid >> 8);
@@ -747,6 +786,7 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
   pm->pm_rewrite_eit = !!pm->m_config.u.pass.m_rewrite_eit;
 
   pass_muxer_update_pid_map(pm, ss);
+  pass_muxer_update_drop(pm, ss);
 
   for(i=0; i < ss->ss_num_components; i++) {
     ssc = &ss->ss_components[i];
@@ -1012,7 +1052,7 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
   src = pktbuf_ptr(pb);
   pkt = src;
   write_len = pktbuf_len(pb);
-  if (pass_muxer_rewrite_enabled(pm)) {
+  if (pass_muxer_rewrite_enabled(pm) || pm->pm_drop) {
     if (pass_muxer_output_buffer(pm, src, write_len))
       return;
 
@@ -1026,6 +1066,12 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
       len = mpegts_word_count(src, left, 0x001FFF00);
       if (pass_muxer_rewrite_pid(pm, pid)) {
         pass_muxer_flush_table(m, pm, pkt, write_len, src, len, pid);
+        pkt = out + len;
+        write_len = 0;
+      } else if (pass_muxer_drop_pid(pm, pid)) {
+        /* (what comes before goes out, this not) */
+        if (write_len)
+          pass_muxer_write(m, pkt, write_len);
         pkt = out + len;
         write_len = 0;
       } else {
