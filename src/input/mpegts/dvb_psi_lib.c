@@ -121,6 +121,11 @@ mpegts_psi_section_reassemble0
     cb = NULL;
   }
 
+  /* the section is complete: what follows it without a new start is no
+   * part of it (stuffing) - with the lock it would be added to it and the
+   * section delivered once more */
+  mt->mt_sect.ps_lock = 0;
+
   if(crc && tvh_crc32(p, tsize, 0xffffffff)) {
     if (cb && tvhlog_limit(&mt->mt_err_log, 10)) {
       tvhwarn(mt->mt_subsys, "%s: %s: invalid checksum (len %i, errors %zi)",
