@@ -1543,6 +1543,8 @@ channel_tag_map(channel_tag_t *ct, channel_t *ch, void *origin)
     if(ct->ct_enabled && !ct->ct_internal) {
       htsp_tag_update(ct);
       htsp_channel_update(ch);
+    } else if (ct->ct_enabled) {
+      htsp_internal_tag_changed(ct, ch);
     }
     return 1;
   }
@@ -1566,6 +1568,8 @@ channel_tag_mapping_destroy(idnode_list_mapping_t *ilm, void *origin)
       htsp_tag_update(ct);
     if(origin == ct)
       htsp_channel_update(ch);
+  } else if (ct->ct_enabled) {
+    htsp_internal_tag_changed(origin == ch ? ct : NULL, origin == ct ? ch : NULL);
   }
 }
 
@@ -1709,8 +1713,8 @@ channel_tag_access(channel_tag_t *ct, access_t *a, int disabled)
 static void
 channel_tag_class_changed(idnode_t *self)
 {
-  /* HTSP */
-  htsp_tag_update((channel_tag_t *)self);
+  /* HTSP (also for a user who may not see it any more) */
+  htsp_tag_changed((channel_tag_t *)self);
 }
 
 static htsmsg_t *
@@ -1770,12 +1774,41 @@ channel_tag_class_get_list(void *o, const char *lang)
 
 CLASS_DOC(channeltag)
 
+/*
+ * Who gets a tag through the API by its class or id (idnode/load and the
+ * like; the grid and the list of the tags filter with channel_tag_access()
+ * themselves): an internal tag only an admin, or who has the right for the
+ * internal tags over HTSP - "internal" hides a tag from the clients, and an
+ * admin may keep in it what they are not to see (the proxy tags of an
+ * HbbTV client carry an address). A private tag only a user it is for.
+ * The HTSP method "api" and the HTTP API serialised every tag for anyone.
+ * (Without an access - calls from inside - as before.) Changing a tag
+ * needs admin: the rule upstream gave both classes with
+ * channel_write_perm(), which the tags have in here with their rule for
+ * reading.
+ */
+static int
+channel_tag_class_perm(idnode_t *self, access_t *a, htsmsg_t *msg_to_write)
+{
+  channel_tag_t *ct = (channel_tag_t *)self;
+
+  if (a == NULL || !access_verify2(a, ACCESS_ADMIN))
+    return 0;
+  /* changing or deleting one needs admin, as for a channel
+   * (channel_write_perm()) */
+  if (msg_to_write)
+    return -1;
+  if (ct->ct_internal && access_verify2(a, ACCESS_HTSP_INTERNAL_TAGS))
+    return -1;
+  return channel_tag_access(ct, a, 1) ? 0 : -1;
+}
+
 const idclass_t channel_tag_class = {
   .ic_class      = "channeltag",
   .ic_caption    = N_("Channels / EPG - Channel Tags"),
   .ic_doc        = tvh_doc_channeltag_class,
   .ic_event      = "channeltag",
-  .ic_perm       = channel_write_perm,
+  .ic_perm       = channel_tag_class_perm,
   .ic_changed    = channel_tag_class_changed,
   .ic_save       = channel_tag_class_save,
   .ic_get_title  = channel_tag_class_get_title,
@@ -1808,7 +1841,10 @@ const idclass_t channel_tag_class = {
       .type     = PT_BOOL,
       .id       = "internal",
       .name     = N_("Internal"),
-      .desc     = N_("Use tag internally (don't expose to clients)."),
+      .desc     = N_("Use tag internally (don't expose to clients). An "
+                     "HTSP client gets it only when it asks for internal "
+                     "tags and its access entry has the right \"Internal "
+                     "channel tags for HTSP\" (or admin rights)."),
       .off      = offsetof(channel_tag_t, ct_internal),
       .opts     = PO_ADVANCED
     },

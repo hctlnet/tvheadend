@@ -152,6 +152,7 @@ typedef struct access_entry {
   int ae_failed_dvr;
 
   int ae_htsp_anonymize;
+  int ae_htsp_internal_tags;
 
   idnode_list_head_t ae_dvr_configs;
   int ae_change_dvr_configs;
@@ -233,6 +234,7 @@ typedef struct access_ticket {
 #define ACCESS_FAILED_RECORDER    (1<<9)
 #define ACCESS_HTSP_ANONYMIZE     (1<<10)
 #define ACCESS_ADMIN              (1<<11)
+#define ACCESS_HTSP_INTERNAL_TAGS (1<<12) /* the internal channel tags on request */
 #define ACCESS_NO_EMPTY_ARGS      (1<<29)
 #define ACCESS_OR                 (1<<30)
 
