@@ -61,6 +61,9 @@ typedef struct pass_muxer {
   uint8_t  pm_rewrite_eit;
 
   uint16_t pm_pmt_pid;
+  /* the PAT written tells another PMT PID than the one before it: its
+   * version goes on by this, so that a receiver takes it as new */
+  uint8_t  pm_pat_gen;
   uint16_t pm_src_sid;
   uint16_t pm_dst_sid;
   uint16_t pm_src_tsid;
@@ -343,6 +346,8 @@ pass_muxer_pat_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
   out[2] = 13; /* section_length (number of bytes after this field, including CRC) */
   out[3] = pm->pm_dst_tsid >> 8;
   out[4] = pm->pm_dst_tsid;
+  /* the version of the PAT that comes in, and on with what this one tells */
+  out[5] = (out[5] & 0xc1) | ((((out[5] >> 1) + pm->pm_pat_gen) & 0x1f) << 1);
   out[7] = 0;
 
   out[8] = pm->pm_dst_sid >> 8;
@@ -733,6 +738,9 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
     pm->pm_dst_tsid  = pm->pm_src_tsid;
     pm->pm_dst_onid  = pm->pm_src_onid;
   }
+  /* (the stream goes on with another PMT PID: a PAT of another version) */
+  if (pm->pm_pmt_pid != 0 && pm->pm_pmt_pid < 0x1fff && pm->pm_pmt_pid != ss->ss_pmt_pid)
+    pm->pm_pat_gen++;
   pm->pm_pmt_pid     = ss->ss_pmt_pid;
   pm->pm_rewrite_sdt = !!pm->m_config.u.pass.m_rewrite_sdt;
   pm->pm_rewrite_nit = !!pm->m_config.u.pass.m_rewrite_nit;
