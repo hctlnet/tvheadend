@@ -155,16 +155,23 @@ export function orbitalOf(pos: unknown): number | undefined {
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
-/* the numbers in a text: runs of digits with dots between them */
-const NUMBERS = /(\d+(?:\.\d+)*)/
+/* the numbers in a text: a hexadecimal one ("0x01FF", as the tree writes
+ * ids), or runs of digits with dots between them */
+const NUMBERS = /(0x[0-9A-Fa-f]+|\d+(?:\.\d+)*)/
 
-/* two numbers of a text: one with a single dot is a decimal ("10720.691"
- * before "10720.7", "91.55" before "91.8"), one with more dots is compared
- * part by part, as an address ("230.0.0.6" before "230.0.0.10") */
+/* two numbers of a text: hexadecimal ones by their value, before the others;
+ * one with a single dot is a decimal ("10720.691" before "10720.7", "91.55"
+ * before "91.8"), one with more dots is compared part by part, as an
+ * address ("230.0.0.6" before "230.0.0.10"); a decimal before an address
+ * (so that the order is one: "1.10" < "1.9.0" as "1.9" < "1.9.0") */
 function compareNumbers(a: string, b: string): number {
+  const ah = /^0x/i.test(a)
+  const bh = /^0x/i.test(b)
+  if (ah || bh) return ah && bh ? parseInt(a, 16) - parseInt(b, 16) : ah ? -1 : 1
   const ap = a.split('.')
   const bp = b.split('.')
   if (ap.length <= 2 && bp.length <= 2) return Number(a) - Number(b)
+  if (ap.length <= 2 || bp.length <= 2) return ap.length - bp.length
   for (let i = 0; i < Math.min(ap.length, bp.length); i++) {
     const d = Number(ap[i]) - Number(bp[i])
     if (d) return d
@@ -187,10 +194,6 @@ export function compareText(a: string, b: string): number {
   return at.length - bt.length
 }
 
-/* The order of the networks in the tree: by their orbital position from
- * west to east, then by name; the networks without one (cable, terrestrial,
- * IPTV, a satellite network whose position is not set) after them, by
- * name. */
 /* The kinds of networks the tree groups them by, in its order: those of
  * the DVB tuners, IPTV (its automatic networks too), the software defined
  * radios - by the class of the network (the field "class" of its row) */
@@ -204,6 +207,10 @@ export function networkGroup(cls: unknown): NetworkGroup {
   return 'dvb'
 }
 
+/* The order of the networks in the tree: by their orbital position from
+ * west to east, then by name; the networks without one (cable, terrestrial,
+ * IPTV, a satellite network whose position is not set) after them, by
+ * name. */
 export function compareNetworks(
   a: { name: string; orbital?: number },
   b: { name: string; orbital?: number },

@@ -1959,6 +1959,10 @@ linuxdvb_frontend_matype ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
   lfe->lfe_matype_tries = 0;
   lm->lm_matype = matype;
   tvhdebug(LS_LINUXDVB, "%s - MATYPE 0x%02X", mm->mm_nicename, matype);
+#if ENABLE_DECAP
+  /* (a scan of a stream that is no TS need not wait for tables) */
+  mpegts_probe_matype(mm);
+#endif
 }
 #endif
 

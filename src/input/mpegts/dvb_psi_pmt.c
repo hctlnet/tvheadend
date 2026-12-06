@@ -393,8 +393,10 @@ dvb_psi_parse_pmt
   uint32_t update = 0;
   int composition_id;
   int ancillary_id;
-  int component_tag;
+  int program_ca = 0;  /* the program is scrambled (a CA descriptor for all of it) */
+  int es_ca;           /* ... this stream (one of its own) */
   int subtitling_type;
+  int component_tag;
   int version;
   int position;
   int tt_position;
@@ -459,6 +461,7 @@ dvb_psi_parse_pmt
     switch(dtag) {
     case DVB_DESC_CA:
       update |= psi_desc_ca(mt, set, ptr, dlen);
+      program_ca = 1;
       break;
 
     default:
@@ -504,6 +507,7 @@ dvb_psi_parse_pmt
     component_tag = -1;
     subtitling_type = -1;
     rds_uecp = 0;
+    es_ca = 0;
     ac4 = 0;
     tt_position = 1000;
     tt_initial_page = 0;
@@ -592,6 +596,7 @@ dvb_psi_parse_pmt
       switch(dtag) {
       case DVB_DESC_CA:
         update |= psi_desc_ca(mt, set, ptr, dlen);
+        es_ca = 1;
         break;
 
       case DVB_DESC_VIDEO_STREAM:
@@ -737,11 +742,15 @@ dvb_psi_parse_pmt
     /* a stream tvheadend makes nothing of: a stage may tell it as its own
      * by what the PMT says of it, the service announces it then */
     if (hts_stream_type == SCT_UNKNOWN && ms) {
-      mpegts_decap_pmt_stream(ms, pid, estype, es_desc, es_desc_len);
+      mpegts_decap_pmt_stream(ms, pid, estype, es_desc, es_desc_len, program_ca || es_ca);
       /* ... and whatever it is, it is a stream of this service */
       if (ms->s_other_pids_count < MPEGTS_SERVICE_OTHER_PIDS)
         ms->s_other_pids[ms->s_other_pids_count++] = pid;
     }
+#else
+    /* (whether a stream is scrambled is told to the stages only) */
+    (void)program_ca;
+    (void)es_ca;
 #endif
 
     /* a PID a sub-mux is unpacked from: a stream of the service whatever is

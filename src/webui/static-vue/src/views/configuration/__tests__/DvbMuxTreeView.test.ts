@@ -1334,6 +1334,15 @@ describe('DvbMuxTreeView Hide', () => {
     expect(asked.length).toBeGreaterThan(0)
     expect(asked[asked.length - 1].hidemode).toBe('all')
   })
+
+  it('asks the search without the services of ignored muxes while they are hidden', async () => {
+    const w = await mountTree()
+    await hide(w, 'ignored')
+    await searchServiceNames(w, 'erste')
+    const asked = calls('mpegts/service/grid').filter((c) => JSON.stringify(c.filter).includes('svcname'))
+    expect(asked.length).toBeGreaterThan(0)
+    expect(asked[asked.length - 1].hidemode).toBe('ignored')
+  })
 })
 
 /* choose which services the tree shows by their age */

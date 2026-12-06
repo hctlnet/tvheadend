@@ -85,10 +85,11 @@ struct th_subscription *mpegts_decap_subscribe
 
 /* a stream of the PMT of a service that tvheadend makes nothing of - its
  * PID, stream type and descriptors: a stage that takes a TS and tells it as
- * its own makes the service announce it (s_announced; with s_stream_mutex) */
+ * its own makes the service announce it (s_announced; with s_stream_mutex).
+ * scrambled: the PMT has a CA descriptor for the stream or its program */
 void mpegts_decap_pmt_stream
   ( struct mpegts_service *s, uint16_t pid, uint8_t stream_type,
-    const uint8_t *desc, size_t desc_len );
+    const uint8_t *desc, size_t desc_len, int scrambled );
 
 /* the service of a mux whose PMT lists all these PIDs as its streams (what
  * is unpacked from them is carried in it), 0: none, or more than one */

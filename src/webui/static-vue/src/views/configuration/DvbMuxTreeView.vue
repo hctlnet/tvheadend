@@ -346,6 +346,9 @@ const hideMode = ref<HideMode>('ignored')
 /* the Hide mode of the server (the services): the tree hides the ignored muxes itself */
 const serverHide = computed(() => (hideMode.value === 'ignored' ? 'none' : hideMode.value))
 const hidesNetwork = (net: NetworkEntry) => serverHide.value !== 'none' && !net.enabled
+/* ... of the service search: its hits on ignored muxes would have no row,
+ * and take places of the limit (SERVICE_HITS_MAX) and count as found */
+const searchHide = computed(() => hideMode.value)
 
 /* Columns. A view is a set of them: a preset, or the user's own
  * ("Custom") - the columns of the tree it hides and the fields of the grids
@@ -962,7 +965,7 @@ async function fetchServiceHits() {
     apiCall<GridResponse<ServiceRow> & { total?: number }>('mpegts/service/grid', {
       start: 0,
       limit: ageOn.value ? SERVICE_AGE_MAX : SERVICE_HITS_MAX,
-      hidemode: serverHide.value,
+      hidemode: searchHide.value,
       sort: 'svcname',
       dir: 'ASC',
       list: serviceList.value,

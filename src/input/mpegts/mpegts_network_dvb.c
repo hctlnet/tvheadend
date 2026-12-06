@@ -282,6 +282,41 @@ const idclass_t dvb_network_class =
       .def.i    = MN_UNLISTED_DELETE,
       .opts     = PO_ADVANCED | PO_DOC_NLIST,
     },
+    {
+      .type     = PT_BOOL,
+      .id       = "pmt_find",
+      .name     = N_("Find PMTs missing in PAT"),
+      .desc     = N_("A scan that looks for sub-muxes also looks for the "
+                     "program maps of the services that the SDT of a "
+                     "transponder lists and its PAT does not (a "
+                     "transponder that is not as the standard asks): a "
+                     "service gets the PID on which the map of its "
+                     "program was seen, if that is one PID only. Needs "
+                     "\"Find sub-muxes\"; maps longer than one packet "
+                     "are not found."),
+      .off      = offsetof(mpegts_network_t, mn_pmt_find),
+      .opts     = PO_EXPERT,
+      .def.i    = 0,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "scrambled_ts_find",
+      .name     = N_("Find TS in scrambled streams"),
+      .desc     = N_("A scan that looks for sub-muxes also looks through "
+                     "a scrambled service at a stream of it that "
+                     "tvheadend makes nothing of, for a transport stream "
+                     "piped in its PID (the stage pid-ts): it is found "
+                     "when the CA client gives the key, and the sub-mux "
+                     "is carried in the service then. Each such service "
+                     "costs a request to the CA client and some seconds "
+                     "of the scan. Streams of sections and DSM-CC "
+                     "(stream types 0x05, 0x0A-0x0D) are not looked at. "
+                     "Needs \"Find sub-muxes\" and the plugin with "
+                     "pid-ts."),
+      .off      = offsetof(mpegts_network_t, mn_scrambled_ts_find),
+      .opts     = PO_EXPERT,
+      .def.i    = 0,
+    },
     {}
   }
 };
@@ -682,6 +717,44 @@ dvb_network_find_mux_trusted ( dvb_network_t *ln, const dvb_mux_conf_t *dmc )
   return NULL;
 }
 
+/* A mux a NIT entry found by the side of the LNB (DVB-S): it is H or V (a
+ * blindscan tuned its carrier, it knows the sides of the LNB only) and the
+ * NIT names the transponder L or R. The polarisation is the NIT's name of
+ * it; nothing of the reception changes, so a confirmation of the tuning
+ * stays (its key has the polarisation in it). Whatever the discovery mode:
+ * it is not a change of the tuning. Only from linear to circular - what a
+ * blindscan leaves to be named: two NITs that disagree do not turn it to
+ * and fro. The sub-muxes in it that have its polarisation get the name
+ * too; all are named anew */
+static void
+dvb_network_pol_named ( dvb_mux_t *lm, int pol, int depth )
+{
+  const int was = lm->lm_tuning.u.dmc_fe_qpsk.polarisation;
+  mpegts_mux_t *sub;
+  char old[128];
+  int ok;
+
+  if (was == pol || was > DVB_POLARISATION_VERTICAL || pol <= DVB_POLARISATION_VERTICAL ||
+      !dvb_polarisation_same_side(was, pol))
+    return;
+  ok = lm->lm_tuning_ok_key == dvb_mux_tuning_key(&lm->lm_tuning);
+  lm->lm_tuning.u.dmc_fe_qpsk.polarisation = pol;
+  if (ok)
+    lm->lm_tuning_ok_key = dvb_mux_tuning_key(&lm->lm_tuning);
+  idnode_changed(&lm->mm_id);
+  if (depth == 0) {
+    strlcpy(old, lm->mm_nicename ?: "", sizeof(old));
+    mpegts_mux_update_names((mpegts_mux_t *)lm);
+    tvhinfo(LS_MPEGTS, "%s - the NIT names its transponder %s: its polarisation is that now",
+            old, dvb_pol2str(pol));
+  }
+  if (depth < 8)
+    MPEGTS_SUBMUX_FOREACH(sub, (mpegts_mux_t *)lm)
+      if (idnode_is_instance(&sub->mm_id, &dvb_mux_dvbs_class) &&
+          ((dvb_mux_t *)sub)->lm_tuning.u.dmc_fe_qpsk.polarisation == was)
+        dvb_network_pol_named((dvb_mux_t *)sub, pol, depth + 1);
+}
+
 /* The main lobes of two DVB-S carriers overlap: their frequencies closer
  * than half the sum of both symbol rates (frequencies in kHz, symbol rates
  * in symbols/s). Two carriers cannot share their frequencies. (Where the
@@ -881,8 +954,10 @@ dvb_network_find_mux
  * transponder is tuned anew from the entry, the mux becomes its sub-mux -,
  * so not by the search for any mux (dvb_network_find_mux takes the first
  * within 2 to 16 MHz and 7 kS/s, a neighbour carrier too, and falls back to
- * one of another transport stream): the same satellite and polarisation,
- * that stream id, the same carrier - the frequency of the entry on the
+ * one of another transport stream): the same satellite and side of the LNB
+ * (a carrier a blindscan tuned is H or V, also when the NIT calls it L or R:
+ * dvb_network_find_mux_trusted), that stream id, the same carrier - the
+ * frequency of the entry on the
  * carrier of the mux, or the mux on the carrier of the transponder tp when
  * that is known -, and no other ids than the entry tells (one of them not
  * known fits). Of several the nearest.
@@ -902,7 +977,8 @@ dvb_network_isi_find
     lm = (dvb_mux_t *)mm;
     if (lm->lm_tuning.dmc_fe_type != DVB_TYPE_S ||
         lm->lm_tuning.dmc_fe_stream_id != stream_id ||
-        lm->lm_tuning.u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation ||
+        !dvb_polarisation_same_side(lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
+                                    dmc->u.dmc_fe_qpsk.polarisation) ||
         dvb_network_check_orbital_pos(lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos,
                                       dmc->u.dmc_fe_qpsk.orbital_pos))
       continue;
@@ -1140,8 +1216,10 @@ dvb_network_create_isi_mux
                                     dmc->u.dmc_fe_qpsk.orbital_pos))
     return NULL;
   tp = dvb_network_isi_transponder(ln, dmc, create);
-  if (tp)
+  if (tp) {
+    dvb_network_pol_named((dvb_mux_t *)tp, dmc->u.dmc_fe_qpsk.polarisation, 0);
     dvb_network_isi_retune(ln, tp, dmc, origin, force);
+  }
   if (tp == NULL || !ts)
     return NULL;
   snprintf(chain, sizeof(chain), "bbf-ts stream=%d", dmc->dmc_fe_stream_id);
@@ -1150,6 +1228,7 @@ dvb_network_create_isi_mux
     /* one made before at the top, with its stream id */
     lm = dvb_network_isi_find(ln, dmc, dmc->dmc_fe_stream_id, onid, tsid, (dvb_mux_t *)tp);
     if (lm) {
+      dvb_network_pol_named(lm, dmc->u.dmc_fe_qpsk.polarisation, 0);
       dvb_network_isi_adopt((mpegts_mux_t *)lm, tp);
       sub = (mpegts_mux_t *)lm;
     }
@@ -1398,26 +1477,10 @@ dvb_network_create_mux
                "(it has %04X %04X) is ignored", mm->mm_nicename, onid, tsid, mm->mm_onid, mm->mm_tsid);
       return NULL;
     }
-    /* found by the side of the LNB: the mux is H or V (a blindscan tuned
-     * its carrier) and the NIT names the transponder L or R, or the other
-     * way round. The polarisation is the NIT's name of it; nothing of the
-     * reception changes, so the confirmation of the tuning stays (its key
-     * has the polarisation in it). Whatever the discovery mode: it is not
-     * a change of the tuning, and the network gets no second mux of the
-     * carrier. Only from linear to circular - what a blindscan leaves to
-     * be named: two NITs that disagree do not turn it to and fro */
-    if (mm && mm->lm_tuning.u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation &&
-        mm->lm_tuning.u.dmc_fe_qpsk.polarisation <= DVB_POLARISATION_VERTICAL &&
-        dmc->u.dmc_fe_qpsk.polarisation > DVB_POLARISATION_VERTICAL) {
-      char old[128];
-      strlcpy(old, mm->mm_nicename, sizeof(old));
-      mm->lm_tuning.u.dmc_fe_qpsk.polarisation = dmc->u.dmc_fe_qpsk.polarisation;
-      mm->lm_tuning_ok_key = dvb_mux_tuning_key(&mm->lm_tuning);
-      mpegts_mux_update_nice_name((mpegts_mux_t *)mm);
-      tvhinfo(LS_MPEGTS, "%s - the NIT names its transponder %s: its polarisation is that now",
-              old, dvb_pol2str(dmc->u.dmc_fe_qpsk.polarisation));
-      idnode_changed(&mm->mm_id);
-    }
+    /* found by the side of the LNB, the polarisation named as the NIT
+     * names it: the network gets no second mux of the carrier */
+    if (mm)
+      dvb_network_pol_named(mm, dmc->u.dmc_fe_qpsk.polarisation, 0);
   }
   if (!mm && (ln->mn_autodiscovery != MN_DISCOVERY_DISABLE || force)) {
 #if ENABLE_LINUXDVB_NEUMO

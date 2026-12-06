@@ -420,6 +420,15 @@ void
 mpegts_submux_create_instance ( mpegts_mux_t *mm )
 {
 }
+
+/* (no stages: no service of the parent carries it, it is called by its
+ * chain) */
+uint16_t
+mpegts_submux_chain_new ( mpegts_mux_t *sub )
+{
+  mpegts_mux_update_names(sub);
+  return 0;
+}
 #endif
 
 /* (a mux that names itself as its parent has none: a walk up ends) */
@@ -618,6 +627,57 @@ mpegts_mux_class_parent_set ( void *o, const void *v )
   return 1;
 }
 
+/* whether an address of the chain holds a key ("biss=<key>", which a stage
+ * descrambles a PID with outside tvheadend). Not taken in a chain: here the
+ * CA client gives the keys and the service of the parent descrambles the
+ * PIDs (a scrambled packet never reaches the first stage), and the chain is
+ * kept in the configuration and told in the log as it is: a key is left out
+ * (mpegts_submux_chain_no_key). (Here, not in mpegts_submux.c: the setter
+ * of the chain keeps to it in a build without the stages too) */
+int
+mpegts_submux_chain_has_key ( const char *text )
+{
+  const char *p = text;
+
+  while (p && (p = strstr(p, "biss=")) != NULL) {
+    if (p == text || p[-1] == ' ' || p[-1] == ';' || p[-1] == '\t')
+      return 1;
+    p += 5;
+  }
+  return 0;
+}
+
+/* the chain without its keys: each field "biss=<key>" of an address goes,
+ * with the ";" before it (or after it, as the first field) */
+char *
+mpegts_submux_chain_no_key ( const char *text )
+{
+  const char *p = text ?: "", *f, *e;
+  size_t o = 0;
+  char *s = malloc(strlen(p) + 1);
+
+  if (s == NULL)
+    return NULL;
+  while ((f = strstr(p, "biss=")) != NULL) {
+    if (f != text && f[-1] != ' ' && f[-1] != ';' && f[-1] != '\t') {
+      memcpy(s + o, p, f + 5 - p);
+      o += f + 5 - p;
+      p = f + 5;
+      continue;
+    }
+    for (e = f + 5; *e && *e != ';' && *e != ' ' && *e != '\t' && *e != '/'; e++);
+    memcpy(s + o, p, f - p);
+    o += f - p;
+    if (o > 0 && s[o - 1] == ';')
+      o--;                      /* "pid=8001;biss=..." */
+    else if (*e == ';')
+      e++;                      /* "biss=...;pid=8001" */
+    p = e;
+  }
+  strcpy(s + o, p);
+  return s;
+}
+
 /* the chain of a sub-mux in the one spelling the probe writes and finds
  * again: "mpe pid=3000/udp-ts 239.1.2.3:1234" by hand would else be a
  * second sub-mux next to the "mpe pid=3000 / udp-ts 239.1.2.3:1234" of a
@@ -627,21 +687,42 @@ static int
 mpegts_mux_class_chain_set ( void *o, const void *v )
 {
   mpegts_mux_t *mm = o;
-  char *s;
+  char *s, *k = NULL;
 
-  /* (a key is not kept, nor told in the log: the chain is not named) */
+  /* a key is not kept, nor told in the log (the chain is not named). Given
+   * by hand the chain is refused, as the API that makes a sub-mux refuses
+   * it: the sub-mux goes on as it is. As the configuration is loaded it is
+   * left out, and the sub-mux stays a sub-mux, switched off (create0 does
+   * it, whatever order the fields load in) and saved without it */
   if (mpegts_submux_chain_has_key(v)) {
-    tvhwarn(LS_DECAP, "%s - a chain with a key is not taken (the CA client gives the keys, "
-            "the service of the parent descrambles its PIDs)", mm->mm_nicename ?: "");
-    return 0;
+    if (!mm->mm_in_load) {
+      tvhwarn(LS_DECAP, "%s - a chain with a key is not taken (the CA client gives the keys, "
+              "the service of the parent descrambles its PIDs)", mm->mm_nicename ?: "");
+      return 0;
+    }
+    tvhwarn(LS_DECAP, "%s - a key in the chain is not taken (the CA client gives the keys, "
+            "the service of the parent descrambles its PIDs): left out, the sub-mux is "
+            "switched off", mm->mm_nicename ?: "");
+    if ((k = mpegts_submux_chain_no_key(v)) == NULL)
+      return 0;
+    v = k;
+    mm->mm_sub_key_left = 1;
   }
   s = mpegts_submux_chain_canon(v);
+  free(k);
   if (s == NULL || strcmp(s, mm->mm_sub_chain ?: "") == 0) {
     free(s);
     return 0;
   }
-  free(mm->mm_sub_chain);
+  /* (a chain changed, not the first one of the load: the service it is
+   * carried in and its name follow) */
+  k = mm->mm_sub_chain;
   mm->mm_sub_chain = s;
+  if (k) {
+    free(k);
+    if (mm->mm_sub_parent)
+      mpegts_submux_chain_new(mm);
+  }
   return 1;
 }
 
@@ -1794,6 +1875,15 @@ mpegts_mux_scan_locked ( mpegts_mux_t *mm )
   mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, want);
 }
 
+/* the scan looks at its tables now, as when its time is up: whether it
+ * has any - none, and it fails - or waits for more */
+void
+mpegts_mux_scan_check_now ( mpegts_mux_t *mm )
+{
+  if (mtimer_armed(&mm->mm_scan_timeout))
+    mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, 0);
+}
+
 static void
 mpegts_mux_scan_timeout ( void *aux )
 {
@@ -1930,7 +2020,11 @@ mpegts_mux_create0
   /* Configuration */
   if (conf) {
     htsmsg_t *c;
+    mm->mm_in_load = 1;
     idnode_load(&mm->mm_id, conf);
+    mm->mm_in_load = 0;
+    if (mm->mm_sub_key_left)    /* (whatever order the fields load in) */
+      mm->mm_enabled = MM_DISABLE;
     /* what the stages found in it at the last probe (saved by
      * mpegts_mux_save for every kind of mux) */
     if ((c = htsmsg_get_list(conf, "probe_finds")) != NULL && mm->mm_enabled != MM_IGNORE)
@@ -1954,6 +2048,12 @@ mpegts_mux_post_create ( mpegts_mux_t *mm )
 
   mpegts_mux_update_nice_name(mm);
   tvhtrace(LS_MPEGTS, "%s - created", mm->mm_nicename);
+
+  /* saved again without the key its chain held */
+  if (mm->mm_sub_key_left) {
+    mm->mm_sub_key_left = 0;
+    idnode_changed(&mm->mm_id);
+  }
 
   /* Initial scan */
   if (mm->mm_scan_result == MM_SCAN_NONE || !mn->mn_skipinitscan)

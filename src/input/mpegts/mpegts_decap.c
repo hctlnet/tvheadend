@@ -196,13 +196,41 @@ mpegts_decap_service_of_pids ( mpegts_mux_t *mm, const uint16_t *pids, int n )
   return sid;
 }
 
+static void
+mpegts_decap_announce
+  ( mpegts_service_t *s, uint16_t pid, uint8_t stream_type, const decap_stage_t *st,
+    const char *address, const char *why, int guess )
+{
+  int i;
+
+  /* full: a stream a stage tells takes the place of a guess */
+  if (s->s_announced_count >= MPEGTS_SERVICE_ANNOUNCED) {
+    for (i = MPEGTS_SERVICE_ANNOUNCED - 1; i >= 0 && (guess || !s->s_announced[i].guess); i--)
+      ;
+    if (i < 0) {
+      tvhdebug(LS_DECAP, "%s - PID %d of its PMT (stream type 0x%02X): %s %s%s - no place left",
+               s->s_nicename, pid, stream_type, st->name, address, why);
+      return;
+    }
+  } else
+    i = s->s_announced_count++;
+  s->s_announced[i].pid = pid;
+  s->s_announced[i].stage = st;
+  s->s_announced[i].guess = guess;
+  strlcpy(s->s_announced[i].address, address, sizeof(s->s_announced[i].address));
+  tvhdebug(LS_DECAP, "%s - PID %d of its PMT (stream type 0x%02X): %s %s%s",
+           s->s_nicename, pid, stream_type, st->name, address, why);
+}
+
 void
 mpegts_decap_pmt_stream
-  ( mpegts_service_t *s, uint16_t pid, uint8_t stream_type, const uint8_t *desc, size_t desc_len )
+  ( mpegts_service_t *s, uint16_t pid, uint8_t stream_type, const uint8_t *desc, size_t desc_len,
+    int scrambled )
 {
   const decap_stage_t *const *st;
+  const decap_stage_t *pid_ts;
   char address[sizeof(s->s_announced[0].address)];
-  int i;
+  int told = 0;
 
   for (st = decap_stages(); *st; st++) {
     if ((*st)->in != DECAP_TS || !DECAP_STAGE_HAS(*st, pmt_stream))
@@ -211,15 +239,22 @@ mpegts_decap_pmt_stream
     if (!(*st)->pmt_stream(pid, stream_type, desc, desc_len, address, sizeof(address)))
       continue;
     address[sizeof(address) - 1] = '\0';
-    if (s->s_announced_count >= MPEGTS_SERVICE_ANNOUNCED)
-      return;
-    i = s->s_announced_count++;
-    s->s_announced[i].pid = pid;
-    s->s_announced[i].stage = *st;
-    strlcpy(s->s_announced[i].address, address, sizeof(s->s_announced[i].address));
-    tvhdebug(LS_DECAP, "%s - PID %d of its PMT (stream type 0x%02X): %s %s",
-             s->s_nicename, pid, stream_type, (*st)->name, address);
+    mpegts_decap_announce(s, pid, stream_type, *st, address, "", 0);
+    told = 1;
   }
+  /* A stream of a scrambled service that no stage tells and tvheadend makes
+   * nothing of may be a TS piped in its PID that nothing says so of (30W
+   * 12631 V): where the network asks for it, worth a look through the
+   * service - the second look of the probe finds it only when the CA client
+   * gives the key and the descrambled packets are a TS. Not streams of
+   * sections or DSM-CC: they carry those by their type */
+  if (told || !scrambled || pid >= 0x1fff || stream_type == 0x05 ||
+      (stream_type >= 0x0a && stream_type <= 0x0d) ||
+      s->s_dvb_mux == NULL || !s->s_dvb_mux->mm_network->mn_scrambled_ts_find ||
+      (pid_ts = decap_stage_find("pid-ts")) == NULL || pid_ts->in != DECAP_TS)
+    return;
+  snprintf(address, sizeof(address), "pid=%d", pid);
+  mpegts_decap_announce(s, pid, stream_type, pid_ts, address, " (scrambled, to be looked at)", 1);
 }
 
 /* a library of the plugin directory: its stages, or why it gave none */

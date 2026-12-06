@@ -401,6 +401,8 @@ struct mpegts_network
   int      mn_autodiscovery;
   int      mn_unlisted;      /* MN_UNLISTED_...: a service its transport stream lists no more */
   int      mn_submux_find;   /* a scan looks for the sub-muxes of a mux */
+  int      mn_pmt_find;      /* ... and for the program maps of the services a PAT leaves out */
+  int      mn_scrambled_ts_find; /* ... and through a scrambled service for a TS piped in a stream of it */
   int      mn_skipinitscan;
   int      mn_bouquet;
   int      mn_epgauto_default;
@@ -616,6 +618,11 @@ struct mpegts_mux
   char    *mm_sub_chain;    /* "stage [address] / stage [address] ...": from
                              * the stream of the parent to this TS */
   char    *mm_sub_label;    /* what the probe that found it calls it */
+  uint8_t  mm_sub_key_left; /* its chain held a key ("biss=") as it was
+                             * loaded: left out of it, the sub-mux is
+                             * switched off */
+  uint8_t  mm_in_load;      /* its configuration is being loaded
+                             * (mpegts_mux_create0), not edited */
   char    *mm_sub_given;    /* the name its parent gives it beside the stream
                              * (an announcement a stage read), NULL none: it
                              * is called so, and the stage that makes it is
@@ -624,6 +631,9 @@ struct mpegts_mux
    * last one found (for the API), one about to start with a scan */
   struct mpegts_probe *mm_probe;
   htsmsg_t           *mm_probe_finds;
+  int                 mm_probe_pass_from; /* where the second look of the next probe
+                                           * begins, when there are more streams than
+                                           * it takes (they take turns) */
   int                 mm_probe_scan_pending;
   int                 mm_probe_scan_fail; /* its scan failed while the probe looked */
   int                 mm_scan_resume;     /* its scan goes on: it is tuned anew and
@@ -685,6 +695,9 @@ struct mpegts_service
     uint16_t    pid;
     const void *stage;        /* decap_stage_t */
     char        address[48];  /* of the stream in the TS, as the stage opens it */
+    uint8_t     guess;        /* no stage told it: a stream of a scrambled
+                               * service that may be a TS (it gives way to
+                               * one a stage tells) */
   } s_announced[MPEGTS_SERVICE_ANNOUNCED];
   int      s_announced_count;
 
@@ -1160,6 +1173,8 @@ void mpegts_mux_unsubscribe_linked(mpegts_input_t *mi, service_t *t);
 void mpegts_mux_scan_done ( mpegts_mux_t *mm, const char *buf, int res );
 /* the input of a scan has its first lock: the time left for the tables */
 void mpegts_mux_scan_locked ( mpegts_mux_t *mm );
+/* the scan looks at its tables now (as its time were up) */
+void mpegts_mux_scan_check_now ( mpegts_mux_t *mm );
 
 /* whether the receiver of a mux locked while its last scan ran */
 #define MM_SCAN_LOCK_NONE  0   ///< not told: no scan yet, or nothing receives the mux itself
@@ -1341,6 +1356,8 @@ void mpegts_submux_done ( void );
 int  mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply );
 int  mpegts_probe_scan_result ( mpegts_mux_t *mm, int result );
 int  mpegts_probe_scanning ( mpegts_mux_t *mm );
+/* the MATYPE of a mux that is scanned was read (dvb_mux_t lm_matype) */
+void mpegts_probe_matype ( mpegts_mux_t *mm );
 void mpegts_probe_stop ( mpegts_mux_t *mm );
 void mpegts_probe_scan ( mpegts_mux_t *mm );
 /* the short hold of the mux after its probe (for the sub-muxes it found)
@@ -1376,6 +1393,7 @@ int  mpegts_submux_chain_check
 /* whether an address of the chain holds a key ("biss=") - not taken: the
  * CA client gives the keys, the service of the parent descrambles */
 int  mpegts_submux_chain_has_key ( const char *text );
+char *mpegts_submux_chain_no_key ( const char *text );
 /* whether the PMT of the service had the PID when it was read last (with
  * s_stream_mutex) */
 int  mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid );
@@ -1383,6 +1401,7 @@ int  mpegts_service_hbbtv_only ( const mpegts_service_t *ms );
 /* the service of the parent whose PMT lists the PIDs of the first stage of
  * the chain, 0: none (or more than one) */
 uint16_t mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text );
+uint16_t mpegts_submux_chain_new ( mpegts_mux_t *sub );
 
 /* the sub-mux of a mux with this chain, NULL none; a new one (the tuning of
  * the parent, the chain, the label) */

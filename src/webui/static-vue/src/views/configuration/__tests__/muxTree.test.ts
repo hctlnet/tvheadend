@@ -1461,6 +1461,14 @@ describe('compareText', () => {
     expect(sorted(['ISI 14', 'isi 2', 'ISI 3'])).toEqual(['isi 2', 'ISI 3', 'ISI 14'])
     expect(compareText('PID 2010', 'PID 2010')).toBe(0)
   })
+  it('a hexadecimal id by its value', () => {
+    expect(sorted(['SID 0x01FF', 'SID 0x0020', 'SID 0x0100'])).toEqual(['SID 0x0020', 'SID 0x0100', 'SID 0x01FF'])
+  })
+  it('one order of decimals and addresses side by side', () => {
+    const l = ['1.9.0', '1.10', '1.9']
+    expect(sorted(l)).toEqual(['1.10', '1.9', '1.9.0'])
+    expect(sorted([...l].reverse())).toEqual(['1.10', '1.9', '1.9.0'])
+  })
 })
 
 

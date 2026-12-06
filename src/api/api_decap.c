@@ -153,10 +153,8 @@ api_decap_submux_create
   } else {
     /* its PIDs through the service whose PMT lists them, as for a sub-mux a
      * scan found: descrambled where that is scrambled */
-    uint16_t sid = mpegts_submux_chain_service(mm, chain);
+    uint16_t sid = mpegts_submux_chain_new(sub);
     if (sid) {
-      sub->mm_sub_service = sid;
-      idnode_changed(&sub->mm_id);
       tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\" (by hand), carried in the service %d",
               mm->mm_nicename, chain, sid);
     } else {

@@ -37,6 +37,7 @@
 /* stages a probe follows below the mux (a TS ends it before) */
 #define PROBE_DEPTH_MAX    4
 #define PROBE_FINDS_MAX    256
+#define PROBE_PMTS_MAX     512   /* the program maps of a TS that are kept, each with its PID */
 #define PROBE_STAGES_MAX   32
 /* how long a probe looks, from the first data on: at least this long, this
  * long after the last new find (what is found is opened, and the stages
@@ -52,8 +53,10 @@
  * scrambled may come before), and at most */
 #define PROBE_TIME_SERVICE      20
 #define PROBE_TIME_SERVICE_MAX  40
-/* streams of services looked into at once */
-#define PROBE_PASSES_MAX   8
+/* streams of services looked into at once (one subscription per service,
+ * the streams of a service one after the other): a feed transponder has
+ * many services with a TS piped in a stream, each looked at through it */
+#define PROBE_PASSES_MAX   32
 #define PROBE_PASS_PIDS    8
 /* the queue of the subscription: a whole transponder for some seconds */
 #define PROBE_QUEUE_SIZE   (16 * 1024 * 1024)
@@ -164,6 +167,16 @@ struct mpegts_probe {
   uint64_t             pr_gs_plain;   /* ... of them those of a single plain TS */
   int                  pr_nfinds;
   probe_find_t        *pr_finds[PROBE_FINDS_MAX];
+  /* (pr_lock) the program map tables seen in the PIDs of a TS: where the
+   * map of which program is. For the services a PAT leaves out
+   * (probe_apply_pmts) */
+  int                  pr_pmt_find;   /* (set at the start) the network asks for it */
+  int                  pr_npmts;
+  struct {
+    uint16_t           pid;
+    uint16_t           sid;
+    uint8_t            done;    /* given to its service */
+  }                    pr_pmts[PROBE_PMTS_MAX];
   /* (pr_lock) the names a stage read for other streams of the mux
    * (DECAP_FOUND_NAME): where the stream is, what it is called */
   int                  pr_nnames;
@@ -518,6 +531,50 @@ probe_pass_packets ( mpegts_probe_t *pr, const uint8_t *data, size_t n, int pass
   }
 }
 
+/* the program map sections in the packets of a TS: one that begins a
+ * packet's payload and ends within it (a map of a few streams does), whole
+ * by its CRC, tells its program - kept with the PID it came in, once */
+static void
+probe_pmts ( mpegts_probe_t *pr, const uint8_t *data, size_t n )
+{
+  const uint8_t *k, *s;
+  size_t o, slen;
+  uint16_t pid, sid;
+  int i;
+
+  for (k = data; n >= 188 && pr->pr_npmts < PROBE_PMTS_MAX; k += 188, n -= 188) {
+    /* a payload that begins something, not scrambled, in a PID of no fixed
+     * table */
+    if (k[0] != 0x47 || (k[1] & 0xc0) != 0x40 || (k[3] & 0xd0) != 0x10)
+      continue;
+    pid = ((k[1] & 0x1f) << 8) | k[2];
+    if (pid < 0x20 || pid == 0x1fff)
+      continue;
+    o = 4 + ((k[3] & 0x20) ? 1 + (size_t)k[4] : 0);
+    if (o >= 188 || o + 1 + k[o] + 12 > 188)
+      continue;
+    s = k + o + 1 + k[o];
+    if (s[0] != DVB_PMT_BASE || (s[1] & 0xc0) != 0x80 || !(s[5] & 1))
+      continue;
+    slen = 3 + (((size_t)(s[1] & 0x0f) << 8) | s[2]);
+    if (slen < 16 || slen > (size_t)(k + 188 - s) || tvh_crc32(s, slen, 0xffffffff))
+      continue;
+    sid = (s[3] << 8) | s[4];
+    /* (only this thread adds: what is there is read without the lock) */
+    for (i = 0; i < pr->pr_npmts; i++)
+      if (pr->pr_pmts[i].pid == pid && pr->pr_pmts[i].sid == sid)
+        break;
+    if (i == pr->pr_npmts) {
+      tvh_mutex_lock(&pr->pr_lock);
+      pr->pr_pmts[i].pid = pid;
+      pr->pr_pmts[i].sid = sid;
+      pr->pr_pmts[i].done = 0;
+      pr->pr_npmts++;
+      tvh_mutex_unlock(&pr->pr_lock);
+    }
+  }
+}
+
 static void
 probe_packets ( mpegts_probe_t *pr, const uint8_t *data, size_t len )
 {
@@ -540,6 +597,8 @@ probe_packets ( mpegts_probe_t *pr, const uint8_t *data, size_t len )
   if (pr->pr_gs || pr->pr_iq) {
     pr->pr_frame_packets += mpegts_decap_source_packets(pr->pr_gs, pr->pr_iq, data, n);
   } else if (n) {
+    if (pr->pr_pmt_find)
+      probe_pmts(pr, data, n);
     u.data = data;
     u.len = n;
     probe_node_feed(pr->pr_root, &u);
@@ -851,6 +910,71 @@ probe_find_doubled ( const mpegts_probe_t *pr, int i )
   return 0;
 }
 
+/*
+ * A TS may name services in its SDT that its PAT leaves out, and send
+ * their program maps all the same (feeds to transmitters whose receivers
+ * are told the PID: 30W 11382 H, 57 radio services with their maps in the
+ * PID of their service id). A map says which program it is of, so the
+ * probe - it sees every PID - knows where the map of such a service is:
+ * the service gets that PID, and the scan reads the map as if the PAT had
+ * named it. Only with a PAT read whole that does not list the service, an
+ * SDT that does, and one PID alone with a map of that program. Looked at
+ * while the probe runs (the scan beside it may be done before the probe
+ * is) and when it ends.
+ */
+static void
+probe_apply_pmts ( mpegts_probe_t *pr )
+{
+  mpegts_mux_t *mm = pr->pr_mm;
+  mpegts_service_t *s;
+  int i, j, n = 0, save, npmts;
+
+  if (!pr->pr_pmt_find || !(mm->mm_own_tables & MM_OWN_PAT))
+    return;
+  tvh_mutex_lock(&pr->pr_lock);
+  npmts = pr->pr_npmts;
+  tvh_mutex_unlock(&pr->pr_lock);
+  for (i = 0; i < npmts; i++) {
+    if (pr->pr_pmts[i].done)
+      continue;
+    LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+      if (service_id16(s) == pr->pr_pmts[i].sid)
+        break;
+    if (s == NULL || (s->s_dvb_own_listed & (MM_OWN_PAT | MM_OWN_SDT)) != MM_OWN_SDT)
+      continue;
+    for (j = 0; j < npmts; j++)
+      if (j != i && pr->pr_pmts[j].sid == pr->pr_pmts[i].sid)
+        break;
+    if (j < npmts) {
+      if (j > i && !pr->pr_pmts[j].done)
+        tvhwarn(LS_DECAP, "%s - maps of the service %d, which the PAT does not list, are "
+                "in more than one PID (%d, %d): none is taken", pr->pr_name,
+                pr->pr_pmts[i].sid, pr->pr_pmts[i].pid, pr->pr_pmts[j].pid);
+      continue;
+    }
+    save = 0;
+    if (mpegts_service_find(mm, pr->pr_pmts[i].sid, pr->pr_pmts[i].pid, 0, &save) == NULL)
+      continue;
+    if (save) {
+      tvhinfo(LS_DECAP, "%s - the map of the service %d (%s), which the PAT does not list, "
+              "is in the PID %d", pr->pr_name, pr->pr_pmts[i].sid, s->s_dvb_svcname ?: "",
+              pr->pr_pmts[i].pid);
+      service_request_save((service_t *)s);
+    }
+    /* (read with the scan that runs, as the maps the PAT names) */
+    if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE && mm->mm_active)
+      mpegts_table_add(mm, DVB_PMT_BASE, DVB_PMT_MASK, dvb_pmt_callback,
+                       NULL, "pmt", LS_TBL_BASE,
+                       MT_CRC | MT_QUICKREQ | MT_ONESHOT | MT_SCANSUBS,
+                       pr->pr_pmts[i].pid, MPS_WEIGHT_PMT_SCAN);
+    pr->pr_pmts[i].done = 1;
+    n++;
+  }
+  if (n)
+    tvhinfo(LS_DECAP, "%s - %d services the PAT does not list have their maps: found by "
+            "the program each map is of", pr->pr_name, n);
+}
+
 /* what was found: sub-muxes made, found again, missed */
 static void
 probe_apply ( mpegts_probe_t *pr )
@@ -859,6 +983,7 @@ probe_apply ( mpegts_probe_t *pr )
   int made = 0;
   int i;
 
+  probe_apply_pmts(pr);
 #if ENABLE_SDR
   probe_apply_carriers(pr, 0);
 #endif
@@ -1084,8 +1209,6 @@ probe_free ( mpegts_probe_t *pr )
   free(pr);
 }
 
-/* the end of a probe: its probes close (and tell their last info lines),
- * what they found is kept with the mux and made sub-muxes */
 /*
  * The sub-muxes a probe makes or scans start after it, on the tuner of the
  * mux - which its probe let go of, and which stopped then when nothing else
@@ -1149,6 +1272,8 @@ mpegts_probe_hold_release ( mpegts_mux_t *mm )
   probe_hold_end(mm);
 }
 
+/* the end of a probe: its probes close (and tell their last info lines),
+ * what they found is kept with the mux and made sub-muxes */
 static void
 probe_end ( mpegts_probe_t *pr, const char *why )
 {
@@ -1352,7 +1477,10 @@ probe_finds_services ( mpegts_probe_t *pr )
   free(fp);
 }
 
-/* how many streams the second look takes up, 0: there is none */
+/* how many streams the second look takes up, 0: there is none. More
+ * streams to look at than one look takes (PROBE_PASSES_MAX): they take turns
+ * from probe to probe of the mux (mm_probe_pass_from) */
+#define PROBE_PASS_CANDIDATES (8 * PROBE_PASSES_MAX)
 static int
 probe_pass_start ( mpegts_probe_t *pr )
 {
@@ -1362,12 +1490,19 @@ probe_pass_start ( mpegts_probe_t *pr )
   struct {
     const decap_stage_t *stage;
     char                 address[sizeof(svc->s_announced[0].address)];
-  } an[MPEGTS_SERVICE_ANNOUNCED], seen[PROBE_PASSES_MAX];
-  int i, j, n, k = 0, started = 0;
+  } an[MPEGTS_SERVICE_ANNOUNCED];
+  struct {
+    mpegts_service_t    *svc;
+    const decap_stage_t *stage;
+    char                 address[sizeof(svc->s_announced[0].address)];
+  } *cand;
+  int i, j, n, k = 0, c = 0, started = 0, from, take;
 
   if (pr->pr_kind != DECAP_TS || pr->pr_npasses)
     return 0;
   probe_finds_services(pr);
+  if ((cand = malloc(PROBE_PASS_CANDIDATES * sizeof(*cand))) == NULL)
+    return 0;
   LIST_FOREACH(svc, &mm->mm_services, s_dvb_mux_link) {
     tvh_mutex_lock(&svc->s_stream_mutex);
     n = svc->s_announced_count;
@@ -1376,22 +1511,42 @@ probe_pass_start ( mpegts_probe_t *pr )
       strlcpy(an[i].address, svc->s_announced[i].address, sizeof(an[i].address));
     }
     tvh_mutex_unlock(&svc->s_stream_mutex);
-    for (i = 0; i < n && k < PROBE_PASSES_MAX; i++) {
+    for (i = 0; i < n && c < PROBE_PASS_CANDIDATES; i++) {
       if (probe_found_at(pr, an[i].stage, an[i].address, service_id16(svc)))
         continue;
       /* (a stream that two services announce is looked at once, through the
        * first one, as probe_found_at() gives it to the first: two passes
        * would get its packets twice, and their two finds of one chain would
        * each claim the sub-mux for their service) */
-      for (j = 0; j < k && (seen[j].stage != an[i].stage || strcmp(seen[j].address, an[i].address)); j++)
+      for (j = 0; j < c && (cand[j].stage != an[i].stage || strcmp(cand[j].address, an[i].address)); j++)
         ;
-      if (j < k)
+      if (j < c)
         continue;
-      made[k] = probe_pass_create(pr, svc, an[i].stage, an[i].address);
-      if (made[k])
-        seen[k++] = an[i];
+      cand[c].svc = svc;
+      cand[c].stage = an[i].stage;
+      strlcpy(cand[c].address, an[i].address, sizeof(cand[c].address));
+      c++;
     }
   }
+  /* the streams of this turn: PROBE_PASSES_MAX from mm_probe_pass_from on,
+   * round the end to the start - taken in the order of the services, so
+   * that the passes of one service stay next to each other */
+  from = c > PROBE_PASSES_MAX ? mm->mm_probe_pass_from % c : 0;
+  take = MIN(c, PROBE_PASSES_MAX);
+  for (i = 0; i < c && k < PROBE_PASSES_MAX; i++) {
+    if (c > PROBE_PASSES_MAX && (i - from + c) % c >= take)
+      continue;
+    made[k] = probe_pass_create(pr, cand[i].svc, cand[i].stage, cand[i].address);
+    if (made[k])
+      k++;
+  }
+  if (c > PROBE_PASSES_MAX) {
+    mm->mm_probe_pass_from = (from + take) % c;
+    tvhwarn(LS_DECAP, "%s - %d stream(s) to look at through a service, more than the %d of a "
+            "scan: the rest is looked at in the next scan of the mux", pr->pr_name, c,
+            PROBE_PASSES_MAX);
+  }
+  free(cand);
   if (k == 0)
     return 0;
   /* from here on the thread gets the packets of the services, and the times
@@ -1450,6 +1605,9 @@ probe_timer_cb ( void *aux )
     probe_end(pr, "the mux did not start");
     return;
   }
+  /* (the maps of services the PAT leaves out: while the scan still runs) */
+  if (pr->pr_apply)
+    probe_apply_pmts(pr);
   if (pr->pr_npasses) {
     /* the second look: until nothing new comes after a find, or none came */
     if (last ? now - last >= sec2mono(PROBE_TIME_AFTER) ||
@@ -1498,6 +1656,7 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
   strlcpy(pr->pr_name, mm->mm_nicename ?: "", sizeof(pr->pr_name));
   pr->pr_kind = mpegts_decap_mux_kind(mm);
   pr->pr_apply = apply;
+  pr->pr_pmt_find = apply && mm->mm_network->mn_pmt_find;
   /* the sub-muxes are scanned as the mux is, or by hand */
   if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE) {
     pr->pr_scan_weight = mm->mm_scan_weight ?: SUBSCRIPTION_PRIO_SCAN_INIT;
@@ -1680,6 +1839,32 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
       return 0;
     }
   return 1;
+}
+
+/*
+ * The MATYPE of a transponder that is scanned was read. A single input
+ * stream that is no TS (generic, GSE) has no TS packets and so no tables:
+ * the scan waits for them until its time is up - 35 s for a narrow
+ * carrier, whose lock is not even counted (the Neumo driver tells no
+ * VITERBI without packets) - and fails, and only then is the transponder
+ * tuned for its BBFrames (mpegts_probe_scan_result). That is known now: the
+ * scan looks at its tables at once, has none, and goes the same way. Not a
+ * stream that is a TS (of several input streams too: the one tuned is
+ * scanned as it is first), nor one whose frames took the MATYPE back.
+ */
+void
+mpegts_probe_matype ( mpegts_mux_t *mm )
+{
+  const dvb_mux_t *lm = (dvb_mux_t *)mm;
+
+  if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE || mm->mm_scan_init ||
+      !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) || lm->lm_matype < 0 ||
+      (lm->lm_matype >> 6) == 3 || lm->lm_frames_refuted ||
+      !probe_frames_wanted(mm, MM_SCAN_FAIL))
+    return;
+  tvhinfo(LS_DECAP, "%s - MATYPE 0x%02X: no TS, no tables to wait for", mm->mm_nicename,
+          lm->lm_matype & 0xff);
+  mpegts_mux_scan_check_now(mm);
 }
 
 typedef struct probe_retune {

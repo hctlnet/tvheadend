@@ -865,24 +865,6 @@ mpegts_submux_chain_check ( mpegts_mux_t *parent, const char *text, char *err, s
   return r;
 }
 
-/* whether an address of the chain holds a key ("biss=<key>", which a stage
- * descrambles a PID with outside tvheadend). Not taken in a chain: here the
- * CA client gives the keys and the service of the parent descrambles the
- * PIDs (a scrambled packet never reaches the first stage), and the chain is
- * kept in the configuration and told in the log as it is */
-int
-mpegts_submux_chain_has_key ( const char *text )
-{
-  const char *p = text;
-
-  while (p && (p = strstr(p, "biss=")) != NULL) {
-    if (p == text || p[-1] == ' ' || p[-1] == ';' || p[-1] == '\t')
-      return 1;
-    p += 5;
-  }
-  return 0;
-}
-
 /* the service of the parent whose PMT lists the PIDs the first stage of the
  * chain names - as a scan finds it for a sub-mux it found: its PIDs are
  * taken through that service then, descrambled where it is scrambled. 0:
@@ -904,6 +886,27 @@ mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text )
   if (n > 0)
     sid = mpegts_decap_service_of_pids(parent, pids, MIN(n, SUBMUX_IN_PIDS));
   submux_chain_free(&c);
+  return sid;
+}
+
+/* A sub-mux given its chain by hand - made through the API, or its chain
+ * changed: as a scan has it, its PIDs are taken through the service whose
+ * PMT lists them (0: as they are), the name the parent gave the old stream
+ * goes, and it is named anew. The service it is carried in */
+uint16_t
+mpegts_submux_chain_new ( mpegts_mux_t *sub )
+{
+  mpegts_mux_t *parent = mpegts_submux_parent(sub);
+  uint16_t sid;
+
+  lock_assert(&global_lock);
+  sid = parent && sub->mm_sub_chain ? mpegts_submux_chain_service(parent, sub->mm_sub_chain) : 0;
+  sub->mm_sub_service = sid;
+  free(sub->mm_sub_given);
+  sub->mm_sub_given = NULL;
+  mpegts_mux_update_nice_name(sub);
+  mpegts_mux_update_names(sub);
+  idnode_changed(&sub->mm_id);
   return sid;
 }
 
