@@ -770,27 +770,38 @@ static htsmsg_t *
 htsp_file_open(htsp_connection_t *htsp, const char *path, int fd, dvr_entry_t *de)
 {
   struct stat st;
+  /* path may be the file name of the recording: it is copied before
+   * global_lock goes, and the recording is looked up again after it */
+  char *p = tvh_strdup(path);
+  const uint32_t de_id = de ? idnode_get_short_uuid(&de->de_id) : 0;
 
   if (fd <= 0) {
     tvh_mutex_unlock(&global_lock);
-    fd = tvh_open(path, O_RDONLY, 0);
-    tvhdebug(LS_HTSP, "Opening file %s -- %s", path, fd < 0 ? strerror(errno) : "OK");
+    fd = tvh_open(p, O_RDONLY, 0);
+    tvhdebug(LS_HTSP, "Opening file %s -- %s", p, fd < 0 ? strerror(errno) : "OK");
     tvh_mutex_lock(&global_lock);
-    if(fd == -1)
+    if(fd == -1) {
+      free(p);
       return htsp_error(htsp, N_("Unable to open file"));
+    }
+    if (de_id && (de = dvr_entry_find_by_id(de_id)) == NULL) {
+      close(fd);
+      free(p);
+      return htsp_error(htsp, N_("DVR schedule does not exist"));
+    }
   }
 
   htsp_file_t *hf = tvh_calloc(1, sizeof(htsp_file_t));
   hf->hf_fd = fd;
   hf->hf_id = ++htsp->htsp_file_id;
-  hf->hf_path = tvh_strdup(path);
-  hf->hf_de_id = de ? idnode_get_short_uuid(&de->de_id) : 0;
+  hf->hf_path = p;
+  hf->hf_de_id = de_id;
 
   if (de) {
     const char *charset = de->de_config ? de->de_config->dvr_charset_id : NULL;
 
     hf->hf_subscription =
-      subscription_create_from_file("HTSP", charset, path,
+      subscription_create_from_file("HTSP", charset, p,
                                     htsp->htsp_peername,
                                     htsp->htsp_granted_access->aa_representative,
                                     htsp->htsp_clientname);
