@@ -675,6 +675,9 @@ void epggrab_done ( void )
   pthread_join(epggrab_data_tid, NULL);
 
   tvh_mutex_lock(&global_lock);
+  /* the table callbacks of the modules (with the global lock) look at it:
+   * none uses a module that goes now, while the lock is free for mod->done */
+  atomic_set(&epggrab_ota_running, 0);
   while ((mod = LIST_FIRST(&epggrab_modules)) != NULL) {
     idnode_save_check(&mod->idnode, 1);
     idnode_unlink(&mod->idnode);
