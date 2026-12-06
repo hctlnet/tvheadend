@@ -212,6 +212,26 @@ descrambler_data_key_check(th_descrambler_runtime_t *dr, uint8_t key, int len)
   return len;
 }
 
+#if ENABLE_DVBBUFFER
+/*
+ * The ring start of a service is over because its time ran out (no key
+ * came, or none was asked for): the queue goes back to its live size at
+ * once. It is cut only where a packet is queued, and a service no ECM was
+ * sent for, or one whose CA clients all failed, queues none any more - the
+ * backlog and the live packets collected for the start stayed until the
+ * service stopped
+ */
+static void
+descrambler_ring_end(th_descrambler_runtime_t *dr)
+{
+  const uint32_t keep = MAX(300, config.descrambler_buffer) * 188;
+
+  dr->dr_ring = 0;
+  if (dr->dr_queue_total > keep)
+    descrambler_data_cut(dr, dr->dr_queue_total - keep);
+}
+#endif
+
 /*
  * Fill a temporary buffer until the keys are known to make streaming faster
  */
@@ -1162,13 +1182,14 @@ descrambler_descramble ( service_t *t,
    * live-only behaviour (drop until the ECM is out, parity from a check of
    * the newest packets) would cut that start; live again once the backlog
    * is out of the queue */
-  /* (for as long as the backlog and the key's way take: without a key
-   * the queue would stay that big for as long as the service runs) */
+  /* (for as long as the key's way takes - the time the live start filters
+   * wait too, dvbbuffer_hold_time: without a key the queue would stay
+   * that big for as long as the service runs) */
   if (t->s_dvbbuffer_backlog && dr->dr_ring_until == 0) {
     dr->dr_ring = 1;
-    dr->dr_ring_until = mclk() + dvbbuffer_backlog_time();
+    dr->dr_ring_until = mclk() + dvbbuffer_hold_time();
   } else if (dr->dr_ring && mclk() >= dr->dr_ring_until) {
-    dr->dr_ring = 0;
+    descrambler_ring_end(dr);
   } else if (!t->s_dvbbuffer_backlog && dr->dr_queue_total == 0) {
     dr->dr_ring = 0;
     dr->dr_ring_until = 0;

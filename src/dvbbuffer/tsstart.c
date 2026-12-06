@@ -21,19 +21,20 @@
  *  Keyframes are found on the clear ES after the PES header (parameter sets
  *  + IDR/I slice, IRAP, I picture), the random access indicator otherwise.
  *  Without video (radio) the start is the newest audio PES.
- *  Real time: a pause of TSS_GAP between two chunks, or - at a rate where
- *  the chunks of ts_remux come closer than that - the PTS of the lead: it
- *  runs ahead of the clock while the backlog comes and keeps its distance
- *  once the stream is live.
+ *  Real time: a pause of DVBBUFFER_START_GAP between two chunks, or - at a
+ *  rate where the chunks of ts_remux come closer than that - the PTS of the
+ *  lead: it runs ahead of the clock while the backlog comes and keeps its
+ *  distance once the stream is live.
  */
 
 #include "dvbbuffer_private.h"
 #include "streaming.h"
 #include "packet.h"
 
-#define TSS_GAP         8000        /* us between two TS chunks: real time */
-#define TSS_MAXBYTES (24 << 20)     /* bytes: held at most this much */
-#define TSS_CUT      3000000        /* us after the start: audio still cut */
+#define TSS_MAXBYTES (24 << 20)     /* bytes: held at most this much (the backlog
+                                       of a clear service: a start point is looked
+                                       for in all of it; what is passed on without
+                                       one is DVBBUFFER_START_BURST at most) */
 #define TSS_ES_SCAN     4096        /* ES bytes checked for a keyframe */
 #define TSS_CHUNK        100        /* TS packets per message passed on */
 #define TSS_RETRY     100000        /* us: waiting for a keyframe, the hold is
@@ -55,6 +56,9 @@ typedef struct dvbbuffer_tsstart {
   int                 ts_armed;     /* holding since SMT_START */
   int                 ts_need_key;  /* released, but no keyframe yet */
   int                 ts_restart;   /* the streams restart while holding */
+  int64_t             ts_scr;       /* the lead comes scrambled, since then: no
+                                       start point to find, held until the backlog
+                                       pass is over */
   int64_t             ts_try;       /* last look for a keyframe (ts_need_key) */
   int64_t             ts_first, ts_last;
   int                 ts_lead_seen; /* TS of the lead PID came: gaps count from
@@ -100,13 +104,6 @@ static int
 tss_rai(const uint8_t *p)
 {
   return (p[3] & 0x20) && p[4] > 0 && (p[5] & 0x40);
-}
-
-static inline int64_t
-tss_ts_diff(int64_t a, int64_t b)
-{
-  int64_t d = (a - b) & PTS_MASK;
-  return d > PTS_MASK / 2 ? d - PTS_MASK - 1 : d;
 }
 
 /* PTS of the PES starting in this packet, -1 = none; *es = offset of the ES */
@@ -459,6 +456,30 @@ tss_flush(dvbbuffer_tsstart_t *ts, int deliver)
   ts->ts_qbytes = 0;
 }
 
+/* the hold is given up - no start point in it, or none to find: what is
+ * passed on as it is, is the newest of it, and no more than a consumer's
+ * queue takes. (All of it went on: up to 24 MiB at once into a queue of
+ * 6 MB, which kept the oldest part and dropped the rest without a word -
+ * a hole of seconds between an old start and the live stream) */
+static void
+tss_pass_newest(dvbbuffer_tsstart_t *ts)
+{
+  streaming_message_t *sm;
+  size_t n, cut = 0;
+
+  while (ts->ts_qbytes > DVBBUFFER_START_BURST && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
+    TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
+    n = pktbuf_len(sm->sm_data);
+    ts->ts_qbytes -= MIN(n, ts->ts_qbytes);
+    cut += n;
+    streaming_msg_free(sm);
+  }
+  if (cut)
+    tvhdebug(LS_DVBBUFFER, "live start (TS): the oldest %zu kB of the hold left out, "
+             "%zu kB passed", cut / 1024, ts->ts_qbytes / 1024);
+  tss_flush(ts, 1);
+}
+
 /* first PES at or after the cut on this audio/subtitle PID */
 static inline int
 tss_starts(dvbbuffer_tsstart_t *ts, const uint8_t *p)
@@ -468,7 +489,7 @@ tss_starts(dvbbuffer_tsstart_t *ts, const uint8_t *p)
   if (!tss_pusi(p))
     return 0;
   pts = tss_pes_pts(p, NULL);
-  return pts >= 0 && tss_ts_diff(pts, ts->ts_cut) >= 0;
+  return pts >= 0 && dvbbuffer_ts_diff(pts, ts->ts_cut) >= 0;
 }
 
 static inline void
@@ -498,15 +519,15 @@ tss_edge(const dvbbuffer_tsstart_t *ts, const tss_pkts_t *pk)
     if ((pts = tss_pes_pts(pk->p[i], NULL)) < 0)
       continue;
     if (pid == ts->ts_vpid) {
-      if (vtop < 0 || tss_ts_diff(pts, vtop) > 0)
+      if (vtop < 0 || dvbbuffer_ts_diff(pts, vtop) > 0)
         vtop = pts;
-    } else if (atop < 0 || tss_ts_diff(pts, atop) > 0) {
+    } else if (atop < 0 || dvbbuffer_ts_diff(pts, atop) > 0) {
       atop = pts;
     }
   }
   if (vtop < 0)
     return atop;
-  if (atop < 0 || tss_ts_diff(vtop, atop) < 0)
+  if (atop < 0 || dvbbuffer_ts_diff(vtop, atop) < 0)
     return vtop;
   return atop;
 }
@@ -532,7 +553,7 @@ tss_find_key(dvbbuffer_tsstart_t *ts, tss_pkts_t *pk, int64_t edge, int64_t *kpt
     }
     if (oldest < 0)
       oldest = i;
-    if (tss_ts_diff(edge, pts) >= lag) {
+    if (dvbbuffer_ts_diff(edge, pts) >= lag) {
       key = i;
       *kpts = pts;
     }
@@ -658,7 +679,7 @@ tss_release(dvbbuffer_tsstart_t *ts, int64_t now)
     return 0;
   }
   ts->ts_cut = kpts;
-  ts->ts_cut_until = now + TSS_CUT;
+  ts->ts_cut_until = now + DVBBUFFER_START_CUT;
   memset(ts->ts_started, 0, sizeof(ts->ts_started));
   if ((sent = tss_emit(ts, &pk, key, &ttx, notes, sizeof(notes))) < 0) {
     /* out of memory: as it is */
@@ -670,7 +691,7 @@ tss_release(dvbbuffer_tsstart_t *ts, int64_t now)
   tvhdebug(LS_DVBBUFFER, "live start (TS) at the %s %"PRId64" ms behind live: "
            "%d of %d packets passed (%d teletext)%s, held %"PRId64" ms",
            ts->ts_vpid >= 0 ? "keyframe" : "audio PES",
-           tss_ts_diff(edge, kpts) / 90, sent, pk.n, ttx, notes,
+           dvbbuffer_ts_diff(edge, kpts) / 90, sent, pk.n, ttx, notes,
            (now - ts->ts_first) / 1000);
   free(pk.p);
   tss_flush(ts, 0);
@@ -765,7 +786,7 @@ tss_lead_pts(pktbuf_t *pb, int pid)
 
   for (; p + 188 <= end; p += 188)
     if (tss_pid(p) == pid && tss_pusi(p) && (pts = tss_pes_pts(p, NULL)) >= 0 &&
-        (top < 0 || tss_ts_diff(pts, top) > 0))
+        (top < 0 || dvbbuffer_ts_diff(pts, top) > 0))
       top = pts;
   return top;
 }
@@ -784,9 +805,9 @@ tss_progress(dvbbuffer_tsstart_t *ts, pktbuf_t *pb, int64_t now)
     ts->ts_ahead = 0;
     return;
   }
-  if (tss_ts_diff(pts, ts->ts_pts_top) > 0)
+  if (dvbbuffer_ts_diff(pts, ts->ts_pts_top) > 0)
     ts->ts_pts_top = pts;
-  ahead = tss_ts_diff(ts->ts_pts_top, ts->ts_pts0) * 100 / 9 - (now - ts->ts_wall0);
+  ahead = dvbbuffer_ts_diff(ts->ts_pts_top, ts->ts_pts0) * 100 / 9 - (now - ts->ts_wall0);
   if (ahead > ts->ts_ahead + TSS_AHEAD_STEP) {
     ts->ts_ahead = ahead;
     ts->ts_ahead_at = now;
@@ -826,6 +847,7 @@ tss_arm(dvbbuffer_tsstart_t *ts, const streaming_start_t *ss)
   ts->ts_vtype = V_UNKNOWN;
   ts->ts_last = 0;
   ts->ts_lead_seen = 0;
+  ts->ts_scr = 0;
   ts->ts_pts0 = ts->ts_pts_top = -1;
   ts->ts_wall0 = ts->ts_ahead = ts->ts_ahead_at = 0;
   memset(ts->ts_kind, 0, sizeof(ts->ts_kind));
@@ -855,7 +877,8 @@ tss_arm(dvbbuffer_tsstart_t *ts, const streaming_start_t *ss)
       ts->ts_kind[ssc->es_pid] = K_SUB;
     }
   }
-  ts->ts_lead = ts->ts_vpid >= 0 ? ts->ts_vpid : audio;
+  ssc = dvbbuffer_start_lead(ss, 1);
+  ts->ts_lead = ssc ? ssc->es_pid : -1;
   ts->ts_apid = audio;
   ts->ts_armed = ts->ts_lead >= 0;
 }
@@ -874,12 +897,31 @@ tss_hold(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
   lead = tss_has_pid(sm->sm_data, ts->ts_lead);
   /* the service is passed on scrambled (a profile without descrambling):
    * the PES of the lead, PTS and keyframe are encrypted, there is no start
-   * to find - pass it on as it is now, not after the safety time */
-  if (lead && tss_scrambled(sm->sm_data, ts->ts_lead)) {
+   * to find - it is passed on as it is, not after the safety time: when
+   * its backlog is through. That comes chunk on chunk within some ten
+   * milliseconds; the first chunk after a gap is live, and so is what
+   * comes TSS_STEADY later. Of the backlog the newest goes on
+   * (tss_pass_newest), not all of it into the consumer's queue */
+  if (lead && !ts->ts_scr && tss_scrambled(sm->sm_data, ts->ts_lead)) {
     tvhdebug(LS_DVBBUFFER, "live start (TS): the lead PID %d comes scrambled, "
-             "%zu kB passed as they are", ts->ts_lead, ts->ts_qbytes / 1024);
-    tss_flush(ts, 1);
-    ts->ts_armed = ts->ts_need_key = 0;
+             "no start point to find", ts->ts_lead);
+    ts->ts_scr = now;
+  }
+  if (ts->ts_scr) {
+    if ((ts->ts_last && now - ts->ts_last >= DVBBUFFER_START_GAP) ||
+        now - ts->ts_scr >= TSS_STEADY) {
+      tss_pass_newest(ts);
+      ts->ts_armed = ts->ts_need_key = 0;
+      ts->ts_scr = 0;
+      return;
+    }
+    /* (held meanwhile: no more than will be passed) */
+    while (ts->ts_qbytes > DVBBUFFER_START_BURST && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
+      TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
+      ts->ts_qbytes -= MIN(pktbuf_len(sm->sm_data), ts->ts_qbytes);
+      streaming_msg_free(sm);
+    }
+    ts->ts_last = now;
     return;
   }
   if (lead == 2)
@@ -891,7 +933,8 @@ tss_hold(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
       ts->ts_try = now;
       tss_release(ts, now);
     }
-  } else if (ts->ts_lead_seen && (now - ts->ts_last >= TSS_GAP || tss_caught_up(ts, now)) &&
+  } else if (ts->ts_lead_seen &&
+             (now - ts->ts_last >= DVBBUFFER_START_GAP || tss_caught_up(ts, now)) &&
              !tss_release(ts, now)) {
     ts->ts_need_key = 1;
   }
@@ -900,9 +943,10 @@ tss_hold(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
   ts->ts_last = now;
   /* safety: something else than a backlog burst - pass it as it is */
   if (ts->ts_armed && (now - ts->ts_first > dvbbuffer_hold_time() || ts->ts_qbytes > TSS_MAXBYTES)) {
-    tvhdebug(LS_DVBBUFFER, "live start (TS): no start point after %"PRId64" ms, "
-             "%zu kB passed as they are", (now - ts->ts_first) / 1000, ts->ts_qbytes / 1024);
-    tss_flush(ts, 1);
+    tvhdebug(LS_DVBBUFFER, "live start (TS): no start point after %"PRId64" ms in "
+             "%zu kB, the newest passed as they are", (now - ts->ts_first) / 1000,
+             ts->ts_qbytes / 1024);
+    tss_pass_newest(ts);
     ts->ts_armed = ts->ts_need_key = 0;
   }
 }
@@ -939,9 +983,19 @@ tss_input(void *opaque, streaming_message_t *sm)
     }
     break;
   case SMT_START:
-    /* a restart while the backlog is held (see start.c): keep holding */
+    /* a restart while the backlog is held: keep holding - and say so, as
+     * start.c does (the start that follows says no backlog, and a consumer
+     * after this filter may have seen none before). A copy: the message
+     * may be shared with other subscriptions of the service */
     if (ts->ts_restart && ts->ts_armed && tss_has_lead(ts, sm->sm_data)) {
+      streaming_start_t *ss = sm->sm_data;
       ts->ts_restart = 0;
+      if (!ss->ss_dvbbuffer) {
+        ss = streaming_start_copy(ss);
+        ss->ss_dvbbuffer = 1;
+        streaming_start_unref(sm->sm_data);
+        sm->sm_data = ss;
+      }
       break;
     }
     ts->ts_restart = 0;

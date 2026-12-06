@@ -23,19 +23,16 @@
  *
  *  Real time: the backlog comes in one run of the input thread (backlog pass
  *  or the flush of the descrambler queue), its packets at most a few
- *  milliseconds apart; the first packet of any stream START_GAP after the
- *  previous one is live (live packets come with the chunks of the tuner,
- *  every few milliseconds - the next video frame only every 20-40 ms).
+ *  milliseconds apart; the first packet of any stream DVBBUFFER_START_GAP
+ *  after the previous one is live (live packets come with the chunks of the
+ *  tuner, every few milliseconds - the next video frame only every 20-40 ms).
  */
 
 #include "dvbbuffer_private.h"
 #include "streaming.h"
 #include "packet.h"
 
-#define START_GAP         8000      /* us between two packets: real time */
 #define START_MAX        30000      /* packets: held at most this many */
-#define START_CUT      3000000      /* us after the start: later packets older
-                                       than the start are still dropped */
 
 typedef struct dvbbuffer_start {
   streaming_target_t  ds_input;
@@ -55,18 +52,11 @@ typedef struct dvbbuffer_start {
   int64_t             ds_k_pts, ds_k_dts, ds_k_pcr; /* of the start packet */
   struct streaming_message_queue ds_q;
   int                 ds_qlen;
+  size_t              ds_qbytes;    /* of their payloads, as a queue counts them */
 } dvbbuffer_start_t;
 
 /* timestamps per component index: more components are not considered */
 #define START_COMPONENTS 256
-
-/* a - b of two 33 bit timestamps */
-static inline int64_t
-start_ts_diff(int64_t a, int64_t b)
-{
-  int64_t d = (a - b) & PTS_MASK;
-  return d > PTS_MASK / 2 ? d - PTS_MASK - 1 : d;
-}
 
 static inline int64_t
 start_pkt_ts(const th_pkt_t *pkt)
@@ -81,7 +71,7 @@ start_ttx_old(const dvbbuffer_start_t *ds, const th_pkt_t *pkt)
   int64_t ts = pkt->pkt_dts != PTS_UNSET ? pkt->pkt_dts : pkt->pkt_pts;
 
   return (pkt->pkt_type == SCT_TELETEXT || pkt->pkt_type == SCT_HBBTV) &&
-         (ts == PTS_UNSET || start_ts_diff(ts, ds->ds_k_dts) < 0);
+         (ts == PTS_UNSET || dvbbuffer_ts_diff(ts, ds->ds_k_dts) < 0);
 }
 
 /* a copy of the packet with the timestamps of the start: the PCR, teletext
@@ -107,6 +97,15 @@ start_retime(dvbbuffer_start_t *ds, streaming_message_t *sm, int pcr)
   return sm2;
 }
 
+/* the bytes of a held packet, as a streaming queue counts them */
+static inline size_t
+start_pkt_bytes(const streaming_message_t *sm)
+{
+  const th_pkt_t *pkt = sm->sm_data;
+
+  return pkt ? pktbuf_len(pkt->pkt_payload) : 0;
+}
+
 static void
 start_flush(dvbbuffer_start_t *ds, int deliver)
 {
@@ -120,14 +119,60 @@ start_flush(dvbbuffer_start_t *ds, int deliver)
       streaming_msg_free(sm);
   }
   ds->ds_qlen = 0;
+  ds->ds_qbytes = 0;
 }
 
-/* the lead stream: the first video component, else the first audio one */
+/* the hold is given up - no start point in it: what is passed on as it is,
+ * is the newest of it, and no more than a consumer's queue takes - the
+ * rule of the live start of TS (tsstart.c, tss_pass_newest). (All of it
+ * went on: a backlog with the live packets of the wait for a key, or a
+ * stream whose keyframes are more than the hold time apart, some times
+ * the room of the queue of an HTTP stream, which kept the oldest part
+ * and dropped the rest - an old start, a hole, then live) */
+static void
+start_pass_newest(dvbbuffer_start_t *ds)
+{
+  streaming_message_t *sm;
+  size_t n, cut = 0;
+  int dropped = 0;
+
+  while (ds->ds_qbytes > DVBBUFFER_START_BURST && (sm = TAILQ_FIRST(&ds->ds_q)) != NULL) {
+    TAILQ_REMOVE(&ds->ds_q, sm, sm_link);
+    n = start_pkt_bytes(sm);
+    ds->ds_qbytes -= MIN(n, ds->ds_qbytes);
+    ds->ds_qlen--;
+    cut += n;
+    dropped++;
+    streaming_msg_free(sm);
+  }
+  if (dropped)
+    tvhdebug(LS_DVBBUFFER, "live start: the oldest %d packets of the hold (%zu kB) left out, "
+             "%d (%zu kB) passed", dropped, cut / 1024, ds->ds_qlen, ds->ds_qbytes / 1024);
+  start_flush(ds, 1);
+}
+
+const streaming_start_component_t *
+dvbbuffer_start_lead(const streaming_start_t *ss, int pid)
+{
+  const streaming_start_component_t *ssc, *audio = NULL;
+  int i;
+
+  for (i = 0; i < ss->ss_num_components; i++) {
+    ssc = &ss->ss_components[i];
+    if (ssc->ssc_disabled || (pid && (ssc->es_pid <= 0 || ssc->es_pid >= 8192)))
+      continue;
+    if (SCT_ISVIDEO(ssc->es_type))
+      return ssc;
+    if (audio == NULL && SCT_ISAUDIO(ssc->es_type))
+      audio = ssc;
+  }
+  return audio;
+}
+
 static void
 start_arm(dvbbuffer_start_t *ds, const streaming_start_t *ss)
 {
   const streaming_start_component_t *ssc;
-  int i, audio = -1;
 
   start_flush(ds, 0);
   ds->ds_armed = ds->ds_need_key = 0;
@@ -139,21 +184,11 @@ start_arm(dvbbuffer_start_t *ds, const streaming_start_t *ss)
   /* only a start with the ring backlog (not a restart, not a cold mux) */
   if (!ds->ds_live || !ss->ss_dvbbuffer || !dvbbuffer_running || !dvbbuffer_conf.enabled)
     return;
-  for (i = 0; i < ss->ss_num_components; i++) {
-    ssc = &ss->ss_components[i];
-    if (ssc->ssc_disabled)
-      continue;
-    if (SCT_ISVIDEO(ssc->es_type)) {
-      ds->ds_lead = ssc->es_index;
-      ds->ds_lead_video = 1;
-      break;
-    }
-    if (audio < 0 && SCT_ISAUDIO(ssc->es_type))
-      audio = ssc->es_index;
-  }
-  if (ds->ds_lead < 0)
-    ds->ds_lead = audio;
-  ds->ds_armed = ds->ds_lead >= 0;
+  if ((ssc = dvbbuffer_start_lead(ss, 0)) == NULL)
+    return;
+  ds->ds_lead = ssc->es_index;
+  ds->ds_lead_video = SCT_ISVIDEO(ssc->es_type);
+  ds->ds_armed = 1;
 }
 
 /* live edge: up to where every audio and video stream is held - audio comes
@@ -175,11 +210,11 @@ start_edge(const dvbbuffer_start_t *ds)
     if (i < 0 || i >= START_COMPONENTS || !SCT_ISAV(pkt->pkt_type) ||
         (ts = start_pkt_ts(pkt)) == PTS_UNSET)
       continue;
-    if (top[i] == PTS_UNSET || start_ts_diff(ts, top[i]) > 0)
+    if (top[i] == PTS_UNSET || dvbbuffer_ts_diff(ts, top[i]) > 0)
       top[i] = ts;
   }
   for (i = 0; i < START_COMPONENTS; i++)
-    if (top[i] != PTS_UNSET && (edge == PTS_UNSET || start_ts_diff(top[i], edge) < 0))
+    if (top[i] != PTS_UNSET && (edge == PTS_UNSET || dvbbuffer_ts_diff(top[i], edge) < 0))
       edge = top[i];
   return edge;
 }
@@ -201,7 +236,7 @@ start_find_key(const dvbbuffer_start_t *ds, int64_t edge)
       continue;
     if (oldest == NULL)
       oldest = sm;
-    if (edge != PTS_UNSET && start_ts_diff(edge, ts) >= lag)
+    if (edge != PTS_UNSET && dvbbuffer_ts_diff(edge, ts) >= lag)
       key = sm;
   }
   return key ? key : oldest;
@@ -231,7 +266,7 @@ start_deliver(dvbbuffer_start_t *ds, streaming_message_t *key, int *ttx)
        * the AIT (no HbbTV); goes after the start, retimed to it like
        * teletext */
     } else if ((before && pkt->pkt_componentindex == ds->ds_lead && sm != key) ||
-               (ts != PTS_UNSET && start_ts_diff(ts, ds->ds_cut) < 0)) {
+               (ts != PTS_UNSET && dvbbuffer_ts_diff(ts, ds->ds_cut) < 0)) {
       streaming_msg_free(sm);
       continue;
     }
@@ -278,14 +313,15 @@ start_release(dvbbuffer_start_t *ds, int64_t now)
   ds->ds_k_pts = kpkt->pkt_pts;
   ds->ds_k_dts = kpkt->pkt_dts != PTS_UNSET ? kpkt->pkt_dts : kpkt->pkt_pts;
   ds->ds_k_pcr = kpkt->pkt_pcr;
-  ds->ds_cut_until = now + START_CUT;
+  ds->ds_cut_until = now + DVBBUFFER_START_CUT;
   sent = start_deliver(ds, key, &ttx);
   ds->ds_qlen = 0;
+  ds->ds_qbytes = 0;
   ds->ds_armed = ds->ds_need_key = 0;
   tvhdebug(LS_DVBBUFFER, "live start at the %s %"PRId64" ms behind live: %d of %d "
            "packets passed (%d teletext), held %"PRId64" ms",
            ds->ds_lead_video ? "keyframe" : "audio packet",
-           edge != PTS_UNSET ? start_ts_diff(edge, ds->ds_cut) / 90 : 0, sent, held, ttx,
+           edge != PTS_UNSET ? dvbbuffer_ts_diff(edge, ds->ds_cut) / 90 : 0, sent, held, ttx,
            (now - ds->ds_first) / 1000);
   return 1;
 }
@@ -307,7 +343,7 @@ start_live_packet(dvbbuffer_start_t *ds, streaming_message_t *sm)
   if (pkt->pkt_type == SCT_TELETEXT || pkt->pkt_type == SCT_HBBTV) {
     if (start_ttx_old(ds, pkt))
       sm = start_retime(ds, sm, 0);
-  } else if ((ts = start_pkt_ts(pkt)) != PTS_UNSET && start_ts_diff(ts, ds->ds_cut) < 0) {
+  } else if ((ts = start_pkt_ts(pkt)) != PTS_UNSET && dvbbuffer_ts_diff(ts, ds->ds_cut) < 0) {
     streaming_msg_free(sm);
     return;
   }
@@ -331,22 +367,25 @@ start_packet(dvbbuffer_start_t *ds, streaming_message_t *sm)
     ds->ds_first = now;
   TAILQ_INSERT_TAIL(&ds->ds_q, sm, sm_link);
   ds->ds_qlen++;
+  ds->ds_qbytes += start_pkt_bytes(sm);
 
   lead = pkt->pkt_componentindex == ds->ds_lead;
   if (ds->ds_need_key) {
     if (lead && (!ds->ds_lead_video || pkt->v.pkt_frametype == PKT_I_FRAME))
       start_release(ds, now);
-  } else if (ds->ds_lead_seen && now - ds->ds_last >= START_GAP && !start_release(ds, now)) {
+  } else if (ds->ds_lead_seen && now - ds->ds_last >= DVBBUFFER_START_GAP &&
+             !start_release(ds, now)) {
     ds->ds_need_key = 1;
   }
   if (lead)
     ds->ds_lead_seen = 1;
   ds->ds_last = now;
-  /* safety: something else than a backlog burst - pass it as it is */
+  /* safety: something else than a backlog burst - pass its newest as it is */
   if (ds->ds_armed && (now - ds->ds_first > dvbbuffer_hold_time() || ds->ds_qlen > START_MAX)) {
-    tvhdebug(LS_DVBBUFFER, "live start: no start point after %"PRId64" ms, "
-             "%d packets passed as they are", (now - ds->ds_first) / 1000, ds->ds_qlen);
-    start_flush(ds, 1);
+    tvhdebug(LS_DVBBUFFER, "live start: no start point after %"PRId64" ms in %d packets "
+             "(%zu kB), the newest passed as they are", (now - ds->ds_first) / 1000,
+             ds->ds_qlen, ds->ds_qbytes / 1024);
+    start_pass_newest(ds);
     ds->ds_armed = ds->ds_need_key = 0;
   }
 }

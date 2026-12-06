@@ -78,7 +78,6 @@ ring_commit(dvbbuffer_ring_t *r, uint32_t n, int64_t mono_us)
     return;
   e = &r->index[r->index_head];
   e->seq = r->head;
-  e->count = n;
   e->mono_us = mono_us;
   r->index_head = (r->index_head + 1) % r->index_size;
   if (r->index_count < r->index_size)

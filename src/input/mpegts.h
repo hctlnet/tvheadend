@@ -583,7 +583,17 @@ struct mpegts_mux
                                                      for the ring content */
   int                         mm_backlog_gen;     /* number of that pass */
   int                         mm_backlog_off;     /* > 0: new subscriptions
-                                                     join live (global_lock) */
+                                                     join live (global_lock;
+                                                     not for a deferred table,
+                                                     the input thread opens it
+                                                     without that lock) */
+  uint16_t                    mm_backlog_ecm[16]; /* fast table PIDs (CA
+                                                     client filters) given the
+                                                     ring content since the
+                                                     last service start */
+  int                         mm_backlog_necm;
+  char                       *mm_ecm_prefetch;    /* ECM PIDs kept in the
+                                                     CA cache (persisted) */
 #endif
   RB_HEAD(, mpegts_pid)       mm_pids;
   LIST_HEAD(, mpegts_pid_sub) mm_all_subs;

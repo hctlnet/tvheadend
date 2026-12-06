@@ -61,6 +61,8 @@ void dvbbuffer_mux_backlog(struct mpegts_mux *mm, dvbbuffer_span_t *sp,
 
 /* mux property "prebuffer" changed, global_lock held */
 void dvbbuffer_mux_prebuffer_notify(void *p, const char *lang);
+/* mux property "ecm_prefetch" changed, global_lock held */
+void dvbbuffer_mux_prefetch_notify(void *p, const char *lang);
 
 /* a mux or network was enabled or disabled, global_lock held */
 void dvbbuffer_mux_enabled_notify(void);
@@ -72,14 +74,26 @@ void dvbbuffer_service_used(struct mpegts_service *s, int delta);
    counts as a recently used mux too, global_lock held */
 void dvbbuffer_mux_scanned(struct mpegts_mux *mm, int flags);
 
-/* packets of one service's ring backlog at most (buffer_sec at 25 Mbit/s):
- * the descrambler queues that many until the first key, and those of 3 s
- * more (the live packets while the key is on its way) */
-uint32_t dvbbuffer_backlog_packets(void);
-/* ... and how long that is (monoclock): the backlog and the key's way */
-int64_t dvbbuffer_backlog_time(void);
-/* how long a live start holds a start from the ring at most (monoclock) */
+/* The size of a start from the ring, in one place. A live start that finds
+ * no start point passes on the newest DVBBUFFER_START_BURST bytes at most:
+ * of TS (tsstart.c) and of parsed packets (start.c, the other profiles); a
+ * consumer's queue has to take that and what its reader has not taken
+ * yet: DVBBUFFER_START_QUEUE. Without the live start (the profile option
+ * off) the whole backlog comes: dvbbuffer_backlog_bytes(), buffer_sec of a
+ * service at 25 Mbit/s. The HTTP streams size their queue by these
+ * (webui.c) */
+#define DVBBUFFER_START_BURST (4u << 20)
+#define DVBBUFFER_START_QUEUE (DVBBUFFER_START_BURST + (2u << 20))
+size_t dvbbuffer_backlog_bytes(void);
+
+/* how long a start from the ring waits for its first key (monoclock): a
+ * live start holds it that long at most, the descrambler keeps its queue
+ * big that long */
 int64_t dvbbuffer_hold_time(void);
+/* ... and the packets the descrambler queues meanwhile at most: the
+ * backlog of a scrambled service (6 s of it at most) and the live packets
+ * of that time, at 25 Mbit/s */
+uint32_t dvbbuffer_backlog_packets(void);
 
 /* live start in front of tsfix (profile chains): after a service start the
    client gets the stream from the newest keyframe at least start_lag_ms
@@ -101,7 +115,6 @@ static inline struct streaming_target *
 dvbbuffer_ts_start_create(struct streaming_target *output, int live) { return output; }
 static inline void dvbbuffer_ts_start_destroy(struct streaming_target *st) { }
 static inline uint32_t dvbbuffer_backlog_packets(void) { return 0; }
-static inline int64_t dvbbuffer_backlog_time(void) { return 0; }
 static inline int64_t dvbbuffer_hold_time(void) { return 0; }
 
 #endif

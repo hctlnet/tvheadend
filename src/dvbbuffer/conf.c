@@ -22,6 +22,25 @@ CLASS_DOC(dvbbuffer)
 #define DVBBUFFER_BUFFER_SEC_DEFAULT 3
 
 static void dvbbuffer_conf_slots_apply(void);
+static void dvbbuffer_conf_ecm_apply(void);
+
+/* without the blanks around it (a copy and paste): PO_TRIM of prop.c is
+ * not safe for blanks in front */
+static void
+dvbbuffer_conf_trim(char *s)
+{
+  char *p, *e;
+
+  if (s == NULL)
+    return;
+  for (p = s; *p && *p <= ' '; p++)
+    ;
+  e = p + strlen(p);
+  while (e > p && e[-1] <= ' ')
+    e--;
+  memmove(s, p, e - p);
+  s[e - p] = '\0';
+}
 
 static void
 dvbbuffer_conf_fixup(void)
@@ -49,35 +68,54 @@ dvbbuffer_conf_fixup(void)
     dvbbuffer_conf.lru_max = 16;
   if (dvbbuffer_conf.start_lag_ms > 60000)
     dvbbuffer_conf.start_lag_ms = 60000;
+  dvbbuffer_conf_trim(dvbbuffer_conf.camd35_host);
+  if (dvbbuffer_conf.camd35_port > 65535) {
+    tvherror(LS_DVBBUFFER, "ECM prefetch: camd35 port %u is no port, set to 0 (off)",
+             dvbbuffer_conf.camd35_port);
+    dvbbuffer_conf.camd35_port = 0;
+  }
 }
 
-/* the descrambler queue of a service started from the ring holds its
- * backlog and the live packets until the first key: room for these many
- * seconds of them (the round trip to the CA server, a slow card) */
+/* how long the first key of a service may take (the round trip to the CA
+ * server, a slow card) */
 #define DVBBUFFER_KEY_WAIT_SEC 3
 
-int64_t
-dvbbuffer_backlog_time(void)
-{
-  return dvbbuffer_running ? sec2mono(dvbbuffer_conf.buffer_sec + DVBBUFFER_KEY_WAIT_SEC) : 0;
-}
-
-/* how long a live start (start.c, tsstart.c) holds a start from the ring
- * at most: the key's way and a second for the burst after it. Counted from
- * the first held packet of any stream - a clear one (tables, teletext, AIT)
- * comes at once, the scrambled lead only with the first key */
+/* How long a start from the ring waits for its first key: the key's way
+ * and a second for the burst after it. One time for all who wait - the
+ * live start filters (start.c, tsstart.c) hold a start that long at most,
+ * counted from the first held packet of any stream (a clear one - tables,
+ * teletext, AIT - comes at once, the scrambled lead only with the first
+ * key); HTSP gives the burst room that long; the descrambler keeps its
+ * queue big that long. (The backlog itself takes no time: it comes in one
+ * pass. The descrambler waited buffer_sec longer, and a key that came
+ * after the filters had given up released backlog and live packets in a
+ * burst nothing cut any more) */
 int64_t
 dvbbuffer_hold_time(void)
 {
   return sec2mono(DVBBUFFER_KEY_WAIT_SEC + 1);
 }
 
+/* the whole backlog of a clear service at most (bytes): a start without
+ * the live start gets it in one go */
+size_t
+dvbbuffer_backlog_bytes(void)
+{
+  /* (25 Mbit/s is above any single service) */
+  return dvbbuffer_running ? (size_t)dvbbuffer_conf.buffer_sec * (25000000u / 8) : 0;
+}
+
+/* the packets the descrambler queues for a service started from the ring
+ * until its first key, at most: the backlog a scrambled service gets (not
+ * buffer_sec: DVBBUFFER_SCRAMBLED_MAX at most, dvbbuffer_mux_backlog) and
+ * the live packets of the time above */
 uint32_t
 dvbbuffer_backlog_packets(void)
 {
+  uint32_t secs = MIN(dvbbuffer_conf.buffer_sec, DVBBUFFER_SCRAMBLED_MAX / 1000000);
+
   /* 25 Mbit/s is above any single service; 1504 bits per packet */
-  return dvbbuffer_running ?
-         (dvbbuffer_conf.buffer_sec + DVBBUFFER_KEY_WAIT_SEC) * (25000000u / 1504) : 0;
+  return dvbbuffer_running ? (secs + DVBBUFFER_KEY_WAIT_SEC + 1) * (25000000u / 1504) : 0;
 }
 
 static void
@@ -86,8 +124,10 @@ dvbbuffer_conf_class_changed(idnode_t *self)
   dvbbuffer_conf_fixup();
   dvbbuffer_mux_conf_changed();
   dvbbuffer_conf_slots_apply();
+  dvbbuffer_conf_ecm_apply();
   /* buffer size / bitrate apply to muxes started from now on */
   dvbbuffer_warm_reconcile();
+  dvbbuffer_camd35_reconf();
 }
 
 /*
@@ -111,9 +151,10 @@ static char dvbbuffer_conf_slot_old[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
 static char dvbbuffer_conf_slot_new[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
 static uint32_t dvbbuffer_conf_slot_changed;    /* one bit per field */
 
-/* offered: not a sub-mux unpacked from its parent (its transponder is kept
- * warm, dvbbuffer_mux_prebuffer() says no to it), not a mux shown nowhere
- * (the windows of an SDR) - unless marked already, so it can be removed */
+/* offered: never a sub-mux unpacked from its parent, also when it is marked
+ * (its transponder is kept warm, dvbbuffer_mux_prebuffer() says no to it;
+ * its flag is removed at the mux). Not a mux shown nowhere (the windows of
+ * an SDR) - unless marked already, so it can be removed */
 static int
 dvbbuffer_conf_mux_offered(mpegts_mux_t *mm, const idclass_t *iptv)
 {
@@ -121,7 +162,7 @@ dvbbuffer_conf_mux_offered(mpegts_mux_t *mm, const idclass_t *iptv)
     return 0;
   if (mm->mm_prebuffer)
     return 1;
-  if (mm->mm_hidden || !dvbbuffer_mux_own(mm))
+  if (mm->mm_hidden)
     return 0;
   return iptv == NULL || !idnode_is_instance(&mm->mm_network->mn_id, iptv);
 }
@@ -145,13 +186,13 @@ dvbbuffer_conf_mux_name_cmp(const void *a, const void *b)
 }
 
 /* the fields as shown: the kept order of the marked muxes, then the
- * other marked muxes by name; returns the number of marked muxes */
-static int
-dvbbuffer_conf_slots_view(char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE])
+ * other marked muxes by name */
+static void
+dvbbuffer_conf_slots_view0(char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE])
 {
   mpegts_network_t *mn;
   mpegts_mux_t *mm, *rest[DVBBUFFER_MUX_SLOTS];
-  int i, j, n = 0, nrest = 0, count = 0;
+  int i, j, n = 0, nrest = 0;
 
   memset(view, 0, DVBBUFFER_MUX_SLOTS * UUID_HEX_SIZE);
   for (i = 0; i < DVBBUFFER_MUX_SLOTS; i++) {
@@ -168,7 +209,6 @@ dvbbuffer_conf_slots_view(char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE])
       char ubuf[UUID_HEX_SIZE];
       if (!mm->mm_prebuffer || !dvbbuffer_mux_own(mm))
         continue;
-      count++;
       idnode_uuid_as_str(&mm->mm_id, ubuf);
       for (i = 0; i < DVBBUFFER_MUX_SLOTS; i++)
         if (!strcmp(view[i], ubuf))
@@ -180,7 +220,37 @@ dvbbuffer_conf_slots_view(char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE])
   for (i = 0; i < DVBBUFFER_MUX_SLOTS && n < nrest; i++)
     if (view[i][0] == '\0')
       idnode_uuid_as_str(&rest[n++]->mm_id, view[i]);
-  return count;
+}
+
+/*
+ * The view is kept for a moment (global_lock): a load of the page asks for
+ * it some 140 times (get, options and list of the 32 fields), each a walk
+ * over all muxes of all networks. A change of a prebuffer flag or of the
+ * fields and a mux deleted drop it at once (dvbbuffer_conf_view_changed()),
+ * other changes (a mux renamed) show within a second.
+ */
+static char    dvbbuffer_conf_view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
+static int     dvbbuffer_conf_view_valid;
+static int64_t dvbbuffer_conf_view_at;
+
+void
+dvbbuffer_conf_view_changed(void)
+{
+  dvbbuffer_conf_view_valid = 0;
+}
+
+static void
+dvbbuffer_conf_slots_view(char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE])
+{
+  int64_t now = mclk();
+
+  lock_assert(&global_lock);
+  if (!dvbbuffer_conf_view_valid || now - dvbbuffer_conf_view_at >= sec2mono(1)) {
+    dvbbuffer_conf_slots_view0(dvbbuffer_conf_view);
+    dvbbuffer_conf_view_valid = 1;
+    dvbbuffer_conf_view_at = now;
+  }
+  memcpy(view, dvbbuffer_conf_view, sizeof(dvbbuffer_conf_view));
 }
 
 static const void *
@@ -269,6 +339,7 @@ dvbbuffer_conf_slots_apply(void)
     if (changed & (1u << i))
       dvbbuffer_conf_slot_mark(dvbbuffer_conf_slot_new[i], 1);
   memcpy(dvbbuffer_conf_slot, view, sizeof(dvbbuffer_conf_slot));
+  dvbbuffer_conf_view_changed();
 }
 
 #define DVBBUFFER_SLOT_FUNCS(i) \
@@ -284,6 +355,273 @@ DVBBUFFER_SLOT_FUNCS(6)  DVBBUFFER_SLOT_FUNCS(7)  DVBBUFFER_SLOT_FUNCS(8)
 DVBBUFFER_SLOT_FUNCS(9)  DVBBUFFER_SLOT_FUNCS(10) DVBBUFFER_SLOT_FUNCS(11)
 DVBBUFFER_SLOT_FUNCS(12) DVBBUFFER_SLOT_FUNCS(13) DVBBUFFER_SLOT_FUNCS(14)
 DVBBUFFER_SLOT_FUNCS(15)
+
+/*
+ * ECM prefetch per warm mux: one field below each warm mux, a choice of
+ * the CA PIDs of its services; the same as "ECM prefetch PIDs" at the mux
+ * (nothing stored here). The options are those of the mux shown when the
+ * page was loaded: after choosing another mux, save and reload.
+ */
+static char dvbbuffer_conf_ecm_view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
+static htsmsg_t *dvbbuffer_conf_ecm_new[DVBBUFFER_MUX_SLOTS];
+static int  dvbbuffer_conf_ecm_dirty;
+
+static mpegts_mux_t *
+dvbbuffer_conf_ecm_mux(int slot)
+{
+  char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
+
+  dvbbuffer_conf_slots_view(view);
+  return dvbbuffer_conf_slot_mux(view[slot]);
+}
+
+/* the PIDs of the mux property (those used) as a list of decimal strings */
+static htsmsg_t *
+dvbbuffer_conf_ecm_pids(const char *str)
+{
+  htsmsg_t *l = htsmsg_create_list();
+  uint16_t pids[DVBBUFFER_PREFETCH_MAX];
+  char buf[8];
+  int i, n, more;
+
+  n = dvbbuffer_ecm_pids_parse(str, pids, DVBBUFFER_PREFETCH_MAX, &more);
+  for (i = 0; i < n; i++) {
+    snprintf(buf, sizeof(buf), "%d", pids[i]);
+    htsmsg_add_str(l, NULL, buf);
+  }
+  return l;
+}
+
+/* add a PID to the list pids (n of them) once, up to DVBBUFFER_PREFETCH_MAX;
+ * 0 = no room for it */
+static int
+dvbbuffer_conf_ecm_add(uint16_t *pids, int *n, int pid)
+{
+  int i;
+
+  for (i = 0; i < *n; i++)
+    if (pids[i] == pid)
+      return 1;
+  if (*n >= DVBBUFFER_PREFETCH_MAX)
+    return 0;
+  pids[(*n)++] = pid;
+  return 1;
+}
+
+/* "a,b,c" of the PIDs (decimal), NULL = none */
+static char *
+dvbbuffer_conf_ecm_str(const uint16_t *pids, int n)
+{
+  char buf[DVBBUFFER_PREFETCH_MAX * 6 + 1];
+  size_t len = 0;
+  int i;
+
+  buf[0] = '\0';
+  for (i = 0; i < n; i++)
+    tvh_strlcatf(buf, sizeof(buf), len, "%s%d", i ? "," : "", pids[i]);
+  return n ? strdup(buf) : NULL;
+}
+
+static const void *
+dvbbuffer_conf_ecm_get(int slot)
+{
+  mpegts_mux_t *mm = dvbbuffer_conf_ecm_mux(slot);
+
+  return dvbbuffer_conf_ecm_pids(mm ? mm->mm_ecm_prefetch : NULL);
+}
+
+static int
+dvbbuffer_conf_ecm_set(int slot, const void *v)
+{
+  if (!dvbbuffer_conf_ecm_dirty) {
+    dvbbuffer_conf_slots_view(dvbbuffer_conf_ecm_view);
+    dvbbuffer_conf_ecm_dirty = 1;
+  }
+  htsmsg_destroy(dvbbuffer_conf_ecm_new[slot]);
+  dvbbuffer_conf_ecm_new[slot] = v ? htsmsg_copy((htsmsg_t *)v) : htsmsg_create_list();
+  return 1;
+}
+
+/* the CA PIDs of the services of the mux in this field, one entry per PID:
+ * "CAID 0D98, PID 2501: ORF2W HD, ORF2N HD, ...", sorted by CAID and PID
+ * (regional services usually share one ECM PID) */
+#define DVBBUFFER_ECM_ENUM_MAX 64
+
+typedef struct {
+  uint16_t pid;
+  uint16_t caid;     /* the first one, for the order */
+  char     caids[48];
+  char     names[200];
+} dvbbuffer_conf_ecm_entry_t;
+
+static int
+dvbbuffer_conf_ecm_entry_cmp(const void *a, const void *b)
+{
+  const dvbbuffer_conf_ecm_entry_t *x = a, *y = b;
+
+  if (x->caid != y->caid)
+    return x->caid < y->caid ? -1 : 1;
+  return (int)x->pid - (int)y->pid;
+}
+
+/* "a, b, c", ending with "..." when the next one does not fit */
+static void
+dvbbuffer_conf_ecm_append(char *buf, size_t size, const char *sep, const char *str)
+{
+  size_t len = strlen(buf), need = (len ? strlen(sep) : 0) + strlen(str);
+
+  if (len >= 3 && !strcmp(buf + len - 3, "..."))
+    return;
+  if (len + need + 4 < size)
+    snprintf(buf + len, size - len, "%s%s", len ? sep : "", str);
+  else if (len + 5 < size)
+    strcpy(buf + len, len ? ", ..." : "...");
+}
+
+static htsmsg_t *
+dvbbuffer_conf_ecm_enum(int slot)
+{
+  mpegts_mux_t *mm = dvbbuffer_conf_ecm_mux(slot);
+  mpegts_service_t *s;
+  elementary_stream_t *st;
+  caid_t *c;
+  dvbbuffer_conf_ecm_entry_t *e = NULL;
+  htsmsg_t *l = htsmsg_create_list();
+  int i, n = 0;
+  char key[8], val[300], buf[8];
+
+  if (mm == NULL)
+    return l;
+  e = calloc(DVBBUFFER_ECM_ENUM_MAX, sizeof(*e));
+  if (e == NULL)
+    return l;
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
+    tvh_mutex_lock(&s->s_stream_mutex);
+    TAILQ_FOREACH(st, &s->s_components.set_all, es_link) {
+      if (st->es_type != SCT_CA)
+        continue;
+      for (i = 0; i < n; i++)
+        if (e[i].pid == st->es_pid)
+          break;
+      if (i == n) {
+        if (n == DVBBUFFER_ECM_ENUM_MAX)
+          continue;
+        n++;
+        e[i].pid = st->es_pid;
+        e[i].caid = 0xffff;
+        LIST_FOREACH(c, &st->es_caids, link) {
+          if (e[i].caid == 0xffff)
+            e[i].caid = c->caid;
+          snprintf(buf, sizeof(buf), "%04X", c->caid);
+          dvbbuffer_conf_ecm_append(e[i].caids, sizeof(e[i].caids), "/", buf);
+        }
+      }
+      if (s->s_dvb_svcname)
+        dvbbuffer_conf_ecm_append(e[i].names, sizeof(e[i].names), ", ", s->s_dvb_svcname);
+    }
+    tvh_mutex_unlock(&s->s_stream_mutex);
+  }
+  qsort(e, n, sizeof(*e), dvbbuffer_conf_ecm_entry_cmp);
+  for (i = 0; i < n; i++) {
+    snprintf(key, sizeof(key), "%d", e[i].pid);
+    snprintf(val, sizeof(val), "CAID %s, PID %d: %s",
+             e[i].caids[0] ? e[i].caids : "?", e[i].pid, e[i].names[0] ? e[i].names : "?");
+    htsmsg_add_msg(l, NULL, htsmsg_create_key_val(key, val));
+  }
+  free(e);
+  return l;
+}
+
+static uint32_t
+dvbbuffer_conf_ecm_opts(int slot, uint32_t opts)
+{
+  opts = dvbbuffer_conf_slot_opts(slot, opts);
+  return dvbbuffer_conf_ecm_mux(slot) ? opts : opts | PO_HIDDEN | PO_NOUI;
+}
+
+/* the changed fields to the muxes, only where the field's mux is still
+ * the one shown (from dvbbuffer_conf_class_changed) */
+static void
+dvbbuffer_conf_ecm_apply(void)
+{
+  char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
+  mpegts_mux_t *mm;
+  htsmsg_field_t *f;
+  char *str;
+  int i;
+
+  if (!dvbbuffer_conf_ecm_dirty)
+    return;
+  dvbbuffer_conf_ecm_dirty = 0;
+  dvbbuffer_conf_slots_view(view);
+  for (i = 0; i < DVBBUFFER_MUX_SLOTS; i++) {
+    htsmsg_t *l = dvbbuffer_conf_ecm_new[i];
+    dvbbuffer_conf_ecm_new[i] = NULL;
+    if (l == NULL)
+      continue;
+    mm = dvbbuffer_conf_slot_mux(view[i]);
+    if (mm && !strcmp(view[i], dvbbuffer_conf_ecm_view[i])) {
+      /* the field offers the ECM PIDs of the services the mux has now: a
+       * PID set before that it does not offer stays; each PID once, up to
+       * the number the prefetch takes */
+      htsmsg_t *offered = dvbbuffer_conf_ecm_enum(i), *e;
+      htsmsg_field_t *f2;
+      uint16_t pids[DVBBUFFER_PREFETCH_MAX], old[DVBBUFFER_PREFETCH_MAX], p;
+      int n = 0, nold, k, more, room = 1;
+      char *cur;
+
+      HTSMSG_FOREACH(f, l) {
+        const char *pid = htsmsg_field_get_str(f);
+        if (dvbbuffer_ecm_pids_parse(pid, &p, 1, &more) == 1)
+          room &= dvbbuffer_conf_ecm_add(pids, &n, p);
+      }
+      nold = dvbbuffer_ecm_pids_parse(mm->mm_ecm_prefetch, old, DVBBUFFER_PREFETCH_MAX, &more);
+      for (k = 0; k < nold; k++) {
+        int known = 0;
+        HTSMSG_FOREACH(f2, offered)
+          if ((e = htsmsg_field_get_map(f2)) != NULL &&
+              atoi(htsmsg_get_str(e, "key") ?: "") == old[k])
+            known = 1;
+        if (!known)
+          room &= dvbbuffer_conf_ecm_add(pids, &n, old[k]);
+      }
+      htsmsg_destroy(offered);
+      if (!room)
+        tvhwarn(LS_DVBBUFFER, "%s: ECM prefetch: more than %d PIDs chosen, the first %d "
+                "are kept", mm->mm_nicename, DVBBUFFER_PREFETCH_MAX, DVBBUFFER_PREFETCH_MAX);
+      str = dvbbuffer_conf_ecm_str(pids, n);
+      /* the property as the prefetch reads it: written when that differs
+       * (a list written by hand stays as it is while it means the same) */
+      cur = dvbbuffer_conf_ecm_str(old, nold);
+      if (more || strcmp(str ?: "", cur ?: "")) {
+        free(mm->mm_ecm_prefetch);
+        mm->mm_ecm_prefetch = str;
+        str = NULL;
+        idnode_changed(&mm->mm_id);
+        dvbbuffer_mux_prefetch_notify(mm, NULL);
+      }
+      free(cur);
+      free(str);
+    }
+    htsmsg_destroy(l);
+  }
+}
+
+#define DVBBUFFER_ECM_FUNCS(i) \
+  static const void *dvbbuffer_conf_ecm_get_##i(void *o) \
+    { return dvbbuffer_conf_ecm_get(i); } \
+  static int dvbbuffer_conf_ecm_set_##i(void *o, const void *v) \
+    { return dvbbuffer_conf_ecm_set(i, v); } \
+  static uint32_t dvbbuffer_conf_ecm_opts_##i(void *o, uint32_t opts) \
+    { return dvbbuffer_conf_ecm_opts(i, opts); } \
+  static htsmsg_t *dvbbuffer_conf_ecm_enum_##i(void *o, const char *lang) \
+    { return dvbbuffer_conf_ecm_enum(i); }
+DVBBUFFER_ECM_FUNCS(0)  DVBBUFFER_ECM_FUNCS(1)  DVBBUFFER_ECM_FUNCS(2)
+DVBBUFFER_ECM_FUNCS(3)  DVBBUFFER_ECM_FUNCS(4)  DVBBUFFER_ECM_FUNCS(5)
+DVBBUFFER_ECM_FUNCS(6)  DVBBUFFER_ECM_FUNCS(7)  DVBBUFFER_ECM_FUNCS(8)
+DVBBUFFER_ECM_FUNCS(9)  DVBBUFFER_ECM_FUNCS(10) DVBBUFFER_ECM_FUNCS(11)
+DVBBUFFER_ECM_FUNCS(12) DVBBUFFER_ECM_FUNCS(13) DVBBUFFER_ECM_FUNCS(14)
+DVBBUFFER_ECM_FUNCS(15)
 
 static htsmsg_t *
 dvbbuffer_conf_class_muxes_enum(void *o, const char *lang)
@@ -330,12 +668,14 @@ dvbbuffer_conf_api_mux_list
       if (!dvbbuffer_conf_mux_offered(mm, iptv))
         continue;
       if (n == size) {
+        void *e2;
         size = size ? size * 2 : 256;
-        e = realloc(e, size * sizeof(*e));
-        if (e == NULL) {
+        if ((e2 = realloc(e, size * sizeof(*e))) == NULL) {
           tvh_mutex_unlock(&global_lock);
+          free(e);
           return ENOMEM;
         }
+        e = e2;
       }
       idnode_uuid_as_str(&mm->mm_id, e[n].key);
       len = snprintf(e[n].val, sizeof(e[n].val), "%s: ", nbuf);
@@ -367,6 +707,43 @@ dvbbuffer_conf_class_save(idnode_t *self, char *filename, size_t fsize)
   return m;
 }
 
+/* the 16 warm mux fields and the 16 ECM fields: one description each */
+static const char dvbbuffer_conf_slot_desc[] =
+  N_("A mux kept warm, the same as \"Prebuffer (instant zapping)\" at the "
+     "mux (Configuration -> DVB Inputs -> Muxes). There is one field per "
+     "warm mux (\"Maximum warm muxes\", save and reload for more). Muxes "
+     "of IPTV networks are listed only when marked there.");
+static const char dvbbuffer_conf_ecm_desc[] =
+  N_("The CA PIDs of that warm mux whose ECMs are sent to the camd35 "
+     "server, the same as \"ECM prefetch PIDs\" at the mux. After choosing "
+     "another warm mux, save and reload for its PIDs.");
+
+#define DVBBUFFER_SLOT_PROP(i, pid, pname) { \
+      .type     = PT_STR, \
+      .id       = pid, \
+      .name     = pname, \
+      .desc     = dvbbuffer_conf_slot_desc, \
+      .get      = dvbbuffer_conf_slot_get_##i, \
+      .set      = dvbbuffer_conf_slot_set_##i, \
+      .get_opts = dvbbuffer_conf_slot_opts_##i, \
+      .list     = dvbbuffer_conf_class_muxes_enum, \
+      .opts     = PO_NOSAVE, \
+      .group    = 1, \
+    }
+#define DVBBUFFER_ECM_PROP(i, pid, pname) { \
+      .type     = PT_STR, \
+      .islist   = 1, \
+      .id       = pid, \
+      .name     = pname, \
+      .desc     = dvbbuffer_conf_ecm_desc, \
+      .get      = dvbbuffer_conf_ecm_get_##i, \
+      .set      = dvbbuffer_conf_ecm_set_##i, \
+      .get_opts = dvbbuffer_conf_ecm_opts_##i, \
+      .list     = dvbbuffer_conf_ecm_enum_##i, \
+      .opts     = PO_NOSAVE | PO_ADVANCED, \
+      .group    = 4, \
+    }
+
 const idclass_t dvbbuffer_conf_class = {
   .ic_snode      = &dvbbuffer_conf.idnode,
   .ic_class      = "dvbbuffer",
@@ -380,6 +757,7 @@ const idclass_t dvbbuffer_conf_class = {
     { .name = N_("General"),                 .number = 1 },
     { .name = N_("Recently used muxes"),     .number = 2 },
     { .name = N_("Live start"),              .number = 3 },
+    { .name = N_("ECM prefetch (camd35)"),   .number = 4 },
     {}
   },
   .ic_properties = (const property_t[]){
@@ -441,262 +819,22 @@ const idclass_t dvbbuffer_conf_class = {
       .off    = offsetof(dvbbuffer_conf_t, warm_max),
       .group  = 1,
     },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_1",
-      .name     = N_("Warm mux 1"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_0,
-      .set      = dvbbuffer_conf_slot_set_0,
-      .get_opts = dvbbuffer_conf_slot_opts_0,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_2",
-      .name     = N_("Warm mux 2"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_1,
-      .set      = dvbbuffer_conf_slot_set_1,
-      .get_opts = dvbbuffer_conf_slot_opts_1,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_3",
-      .name     = N_("Warm mux 3"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_2,
-      .set      = dvbbuffer_conf_slot_set_2,
-      .get_opts = dvbbuffer_conf_slot_opts_2,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_4",
-      .name     = N_("Warm mux 4"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_3,
-      .set      = dvbbuffer_conf_slot_set_3,
-      .get_opts = dvbbuffer_conf_slot_opts_3,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_5",
-      .name     = N_("Warm mux 5"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_4,
-      .set      = dvbbuffer_conf_slot_set_4,
-      .get_opts = dvbbuffer_conf_slot_opts_4,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_6",
-      .name     = N_("Warm mux 6"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_5,
-      .set      = dvbbuffer_conf_slot_set_5,
-      .get_opts = dvbbuffer_conf_slot_opts_5,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_7",
-      .name     = N_("Warm mux 7"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_6,
-      .set      = dvbbuffer_conf_slot_set_6,
-      .get_opts = dvbbuffer_conf_slot_opts_6,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_8",
-      .name     = N_("Warm mux 8"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_7,
-      .set      = dvbbuffer_conf_slot_set_7,
-      .get_opts = dvbbuffer_conf_slot_opts_7,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_9",
-      .name     = N_("Warm mux 9"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_8,
-      .set      = dvbbuffer_conf_slot_set_8,
-      .get_opts = dvbbuffer_conf_slot_opts_8,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_10",
-      .name     = N_("Warm mux 10"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_9,
-      .set      = dvbbuffer_conf_slot_set_9,
-      .get_opts = dvbbuffer_conf_slot_opts_9,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_11",
-      .name     = N_("Warm mux 11"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_10,
-      .set      = dvbbuffer_conf_slot_set_10,
-      .get_opts = dvbbuffer_conf_slot_opts_10,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_12",
-      .name     = N_("Warm mux 12"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_11,
-      .set      = dvbbuffer_conf_slot_set_11,
-      .get_opts = dvbbuffer_conf_slot_opts_11,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_13",
-      .name     = N_("Warm mux 13"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_12,
-      .set      = dvbbuffer_conf_slot_set_12,
-      .get_opts = dvbbuffer_conf_slot_opts_12,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_14",
-      .name     = N_("Warm mux 14"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_13,
-      .set      = dvbbuffer_conf_slot_set_13,
-      .get_opts = dvbbuffer_conf_slot_opts_13,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_15",
-      .name     = N_("Warm mux 15"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_14,
-      .set      = dvbbuffer_conf_slot_set_14,
-      .get_opts = dvbbuffer_conf_slot_opts_14,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
-    {
-      .type     = PT_STR,
-      .id       = "prebuffer_mux_16",
-      .name     = N_("Warm mux 16"),
-      .desc     = N_("A mux kept warm, the same as \"Prebuffer (instant "
-                     "zapping)\" at the mux (Configuration -> DVB Inputs -> "
-                     "Muxes). There is one field per warm mux (\"Maximum warm "
-                     "muxes\", save and reload for more). Muxes of IPTV "
-                     "networks are listed only when marked there."),
-      .get      = dvbbuffer_conf_slot_get_15,
-      .set      = dvbbuffer_conf_slot_set_15,
-      .get_opts = dvbbuffer_conf_slot_opts_15,
-      .list     = dvbbuffer_conf_class_muxes_enum,
-      .opts     = PO_NOSAVE,
-      .group    = 1,
-    },
+    DVBBUFFER_SLOT_PROP(0, "prebuffer_mux_1", N_("Warm mux 1")),
+    DVBBUFFER_SLOT_PROP(1, "prebuffer_mux_2", N_("Warm mux 2")),
+    DVBBUFFER_SLOT_PROP(2, "prebuffer_mux_3", N_("Warm mux 3")),
+    DVBBUFFER_SLOT_PROP(3, "prebuffer_mux_4", N_("Warm mux 4")),
+    DVBBUFFER_SLOT_PROP(4, "prebuffer_mux_5", N_("Warm mux 5")),
+    DVBBUFFER_SLOT_PROP(5, "prebuffer_mux_6", N_("Warm mux 6")),
+    DVBBUFFER_SLOT_PROP(6, "prebuffer_mux_7", N_("Warm mux 7")),
+    DVBBUFFER_SLOT_PROP(7, "prebuffer_mux_8", N_("Warm mux 8")),
+    DVBBUFFER_SLOT_PROP(8, "prebuffer_mux_9", N_("Warm mux 9")),
+    DVBBUFFER_SLOT_PROP(9, "prebuffer_mux_10", N_("Warm mux 10")),
+    DVBBUFFER_SLOT_PROP(10, "prebuffer_mux_11", N_("Warm mux 11")),
+    DVBBUFFER_SLOT_PROP(11, "prebuffer_mux_12", N_("Warm mux 12")),
+    DVBBUFFER_SLOT_PROP(12, "prebuffer_mux_13", N_("Warm mux 13")),
+    DVBBUFFER_SLOT_PROP(13, "prebuffer_mux_14", N_("Warm mux 14")),
+    DVBBUFFER_SLOT_PROP(14, "prebuffer_mux_15", N_("Warm mux 15")),
+    DVBBUFFER_SLOT_PROP(15, "prebuffer_mux_16", N_("Warm mux 16")),
     {
       .type   = PT_U32,
       .id     = "lru_max",
@@ -736,6 +874,66 @@ const idclass_t dvbbuffer_conf_class = {
       .off    = offsetof(dvbbuffer_conf_t, start_lag_ms),
       .group  = 3,
     },
+    {
+      .type   = PT_BOOL,
+      .id     = "camd35_enabled",
+      .name   = N_("ECM prefetch (camd35)"),
+      .desc   = N_("Send the ECMs of the PIDs listed at the prebuffer muxes "
+                   "(\"ECM prefetch PIDs\") to this camd35 (UDP) server as "
+                   "they change, the answers are not used: the keys of these "
+                   "services are in the server's cache when they start."),
+      .off    = offsetof(dvbbuffer_conf_t, camd35_enabled),
+      .opts   = PO_ADVANCED,
+      .group  = 4,
+    },
+    {
+      .type   = PT_STR,
+      .id     = "camd35_host",
+      .name   = N_("camd35 host"),
+      .off    = offsetof(dvbbuffer_conf_t, camd35_host),
+      .opts   = PO_ADVANCED,
+      .group  = 4,
+    },
+    {
+      .type   = PT_U32,
+      .id     = "camd35_port",
+      .name   = N_("camd35 port (UDP)"),
+      .off    = offsetof(dvbbuffer_conf_t, camd35_port),
+      .opts   = PO_ADVANCED,
+      .group  = 4,
+    },
+    {
+      .type   = PT_STR,
+      .id     = "camd35_user",
+      .name   = N_("camd35 user"),
+      .off    = offsetof(dvbbuffer_conf_t, camd35_user),
+      .opts   = PO_ADVANCED,
+      .group  = 4,
+    },
+    {
+      .type   = PT_STR,
+      .id     = "camd35_pass",
+      .name   = N_("camd35 password"),
+      .off    = offsetof(dvbbuffer_conf_t, camd35_pass),
+      .opts   = PO_ADVANCED | PO_PASSWORD,
+      .group  = 4,
+    },
+    DVBBUFFER_ECM_PROP(0, "ecm_prefetch_1", N_("Warm mux 1: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(1, "ecm_prefetch_2", N_("Warm mux 2: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(2, "ecm_prefetch_3", N_("Warm mux 3: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(3, "ecm_prefetch_4", N_("Warm mux 4: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(4, "ecm_prefetch_5", N_("Warm mux 5: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(5, "ecm_prefetch_6", N_("Warm mux 6: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(6, "ecm_prefetch_7", N_("Warm mux 7: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(7, "ecm_prefetch_8", N_("Warm mux 8: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(8, "ecm_prefetch_9", N_("Warm mux 9: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(9, "ecm_prefetch_10", N_("Warm mux 10: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(10, "ecm_prefetch_11", N_("Warm mux 11: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(11, "ecm_prefetch_12", N_("Warm mux 12: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(12, "ecm_prefetch_13", N_("Warm mux 13: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(13, "ecm_prefetch_14", N_("Warm mux 14: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(14, "ecm_prefetch_15", N_("Warm mux 15: ECM prefetch")),
+    DVBBUFFER_ECM_PROP(15, "ecm_prefetch_16", N_("Warm mux 16: ECM prefetch")),
     {}
   }
 };
@@ -770,4 +968,13 @@ dvbbuffer_conf_init(void)
   dvbbuffer_conf_fixup();
 
   api_register_all(ah);
+}
+
+void
+dvbbuffer_conf_done(void)
+{
+  free(dvbbuffer_conf.camd35_host);
+  free(dvbbuffer_conf.camd35_user);
+  free(dvbbuffer_conf.camd35_pass);
+  dvbbuffer_conf.camd35_host = dvbbuffer_conf.camd35_user = dvbbuffer_conf.camd35_pass = NULL;
 }

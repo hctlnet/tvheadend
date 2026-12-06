@@ -353,6 +353,11 @@ typedef struct service {
                                with it until the service runs (a PMT that
                                differs from the saved one builds the start
                                anew before) */
+  int s_dvbbuffer_live;     /* past its start (its ring content pass is done,
+                               or it had none): a PID opened for it later
+                               gets the ring content of that PID only, the
+                               service is not started from the ring again
+                               (mi_output_lock) */
 #endif
 
   // Live status

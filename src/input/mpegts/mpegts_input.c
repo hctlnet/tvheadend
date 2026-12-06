@@ -535,18 +535,48 @@ mpegts_input_backlog_mark(mpegts_mux_t *mm, const mpegts_pid_sub_t *mps)
   }
   if (mps->mps_type & (MPS_TABLE | MPS_FTABLE))
     ((mpegts_table_t *)mps->mps_owner)->mt_backlog = mm->mm_backlog_gen;
-  else if (mps->mps_type & MPS_SERVICE)
+  else if ((mps->mps_type & MPS_SERVICE) && !((service_t *)mps->mps_owner)->s_dvbbuffer_live) {
+    /* (a new PID of a running service - the EMM PIDs after the CAT, an
+     * ECM PID of a DDCI CAM - gets the ring content of its own PID; the
+     * service is not started from the ring again: its raw stream would
+     * get its tables of the last seconds again) */
     ((service_t *)mps->mps_owner)->s_dvbbuffer_backlog =
       ((service_t *)mps->mps_owner)->s_dvbbuffer_start = 1;
+    mm->mm_backlog_necm = 0;    /* a start: its CA filters get the ring again */
+  }
+}
+
+/*
+ * A fast table (a CA client's ECM/EMM filter) gets the ring content once per
+ * PID after a service start: the CA client may switch between the ECM PIDs
+ * of a service it cannot descramble and open the same filters again and
+ * again - with the ring each time, it gets seconds of ECMs at once, answers
+ * them from its cache and switches on within its round trip (a loop of
+ * whole-ring passes and ECMs to the CA server, ~20 per second measured);
+ * live, it waits for the next ECM. 1 = this PID had it (or no room): live
+ */
+static int
+mpegts_input_backlog_ecm_again(mpegts_mux_t *mm, int pid)
+{
+  int i;
+
+  for (i = 0; i < mm->mm_backlog_necm; i++)
+    if (mm->mm_backlog_ecm[i] == pid)
+      return 1;
+  if (mm->mm_backlog_necm >= (int)ARRAY_SIZE(mm->mm_backlog_ecm))
+    return 1;
+  mm->mm_backlog_ecm[mm->mm_backlog_necm++] = pid;
+  return 0;
 }
 #else
 #define mpegts_input_backlog_mark(mm, mps) ((void)0)
 #endif
 
-mpegts_pid_t *
-mpegts_input_open_pid
+/* live: the subscription gets no ring content (see below) */
+static mpegts_pid_t *
+mpegts_input_open_pid0
   ( mpegts_input_t *mi, mpegts_mux_t *mm, int pid, int type, int weight,
-    void *owner, int reopen )
+    void *owner, int reopen, int live )
 {
   mpegts_pid_t *mp;
   mpegts_pid_sub_t *mps, *mps2;
@@ -574,9 +604,12 @@ mpegts_input_open_pid
      * PIDs (SAT>IP pids=..., /stream/mux?pids=..., the probe): its chain
      * has no live start, the backlog would come in one burst into a queue
      * made for live; and the new PIDs and PMT monitor of a running service
-     * (mm_backlog_off): it is live, the ring holds the PMT before the change */
-    if (pid != MPEGTS_FULLMUX_PID && !(type & MPS_RAW) && !mm->mm_backlog_off &&
-        dvbbuffer_mux_backlog_ready(mm))
+     * (live, from mm_backlog_off): it is live, the ring holds the PMT before
+     * the change; a CA filter opened again on its PID since the service
+     * start: live */
+    if (pid != MPEGTS_FULLMUX_PID && !(type & MPS_RAW) && !live &&
+        dvbbuffer_mux_backlog_ready(mm) &&
+        !((type & MPS_FTABLE) && mpegts_input_backlog_ecm_again(mm, pid)))
       mps->mps_backlog = 1;
 #endif
     if (pid == MPEGTS_FULLMUX_PID || pid == MPEGTS_TABLES_PID) {
@@ -618,6 +651,20 @@ mpegts_input_open_pid
     }
   }
   return mp;
+}
+
+/* (global_lock: mm_backlog_off is set for what is opened under it) */
+mpegts_pid_t *
+mpegts_input_open_pid
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int pid, int type, int weight,
+    void *owner, int reopen )
+{
+#if ENABLE_DVBBUFFER
+  int live = mm->mm_backlog_off > 0;
+#else
+  int live = 0;
+#endif
+  return mpegts_input_open_pid0(mi, mm, pid, type, weight, owner, reopen, live);
 }
 
 int
@@ -960,6 +1007,11 @@ mpegts_input_open_service
   }
 
 no_pids:
+#if ENABLE_DVBBUFFER
+  /* no ring content for it: live from its start */
+  if (init && !((service_t *)s)->s_dvbbuffer_backlog)
+    ((service_t *)s)->s_dvbbuffer_live = 1;
+#endif
   tvh_mutex_unlock(&s->s_stream_mutex);
   tvh_mutex_unlock(&mi->mi_output_lock);
 
@@ -1002,6 +1054,7 @@ mpegts_input_close_service ( mpegts_input_t *mi, mpegts_service_t *s )
   }
 #if ENABLE_DVBBUFFER
   ((service_t *)s)->s_dvbbuffer_backlog = ((service_t *)s)->s_dvbbuffer_start = 0;
+  ((service_t *)s)->s_dvbbuffer_live = 0;
 #endif
   /* Close PID */
   tvh_mutex_lock(&s->s_stream_mutex);
@@ -1495,7 +1548,11 @@ mpegts_input_table_waiting ( mpegts_input_t *mi, mpegts_mux_t *mm )
       if (!mt->mt_subscribed) {
         mt->mt_subscribed = 1;
         tvh_mutex_unlock(&mm->mm_tables_lock);
-        mpegts_input_open_pid(mi, mm, mt->mt_pid, mpegts_table_type(mt), mt->mt_weight, mt, 0);
+        /* (this thread holds no global_lock: mm_backlog_off is not for it,
+         * a service opened live under global_lock now does not make a
+         * deferred table of another one live - e.g. the ECM filter of a
+         * CA client, which gets the ring content) */
+        mpegts_input_open_pid0(mi, mm, mt->mt_pid, mpegts_table_type(mt), mt->mt_weight, mt, 0, 0);
       } else {
         tvh_mutex_unlock(&mm->mm_tables_lock);
       }
@@ -1892,8 +1949,10 @@ mpegts_input_backlog_done(mpegts_mux_t *mm)
   RB_FOREACH(mp, &mm->mm_pids, mp_link)
     RB_FOREACH(mps, &mp->mp_subs, mps_link)
       subs += mpegts_input_backlog_unmark(mps);
-  LIST_FOREACH(s, &mm->mm_transports, s_active_link)
+  LIST_FOREACH(s, &mm->mm_transports, s_active_link) {
     s->s_dvbbuffer_backlog = 0;
+    s->s_dvbbuffer_live = 1;
+  }
   mm->mm_backlog_pending = 0;
   return subs;
 }

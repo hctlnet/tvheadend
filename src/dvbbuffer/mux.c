@@ -386,6 +386,8 @@ dvbbuffer_mux_attach(mpegts_mux_t *mm)
   atomic_add(&dvbbuffer_mux_rings, 1);
   dvbbuffer_mux_pmt_sync(mm);
 
+  dvbbuffer_prefetch_start(mm);
+
   tvhlog(dm->dm_lru ? LOG_DEBUG : LOG_INFO, LS_DVBBUFFER,
          "%s: ring buffer started (%u s, %u kbit/s%s)%s",
          dm->dm_name, dvbbuffer_conf.buffer_sec, kbps,
@@ -427,6 +429,7 @@ dvbbuffer_mux_detach(mpegts_mux_t *mm)
   atomic_dec(&dvbbuffer_mux_rings, 1);
   tvhlog(dm->dm_lru ? LOG_DEBUG : LOG_INFO, LS_DVBBUFFER,
          "%s: ring buffer stopped", dm->dm_name);
+  dvbbuffer_prefetch_stop(dm);
   dvbbuffer_mux_pmt_stop(dm);
   dvbbuffer_mux_free(dm);
 }
@@ -486,9 +489,9 @@ dvbbuffer_mux_backlog_ready(mpegts_mux_t *mm)
  * it, a second one goes unnoticed (the queued packets carry about the same
  * time) and the period after it would get the old key of its parity. Below
  * the shortest crypto period of pay TV (7 s, e.g. HD+ and Sky) the backlog
- * holds one key change at most.
+ * holds one key change at most. (dvbbuffer_private.h: the descrambler's
+ * queue is sized by it)
  */
-#define DVBBUFFER_SCRAMBLED_MAX 6000000
 
 void
 dvbbuffer_mux_backlog(mpegts_mux_t *mm, dvbbuffer_span_t *sp, const uint8_t *capids)
@@ -549,6 +552,46 @@ dvbbuffer_mux_span_pids(mpegts_mux_t *mm, dvbbuffer_span_t *sp, const uint8_t *p
   return (int)n * 188;
 }
 
+int
+dvbbuffer_ecm_pids_parse(const char *s, uint16_t *pids, int max, int *more)
+{
+  const char *p;
+  char *end;
+  long v;
+  int n = 0, i, base;
+
+  *more = 0;
+  while (s && *s) {
+    while (*s == ' ' || *s == ',' || *s == ';')
+      s++;
+    if (!*s)
+      break;
+    /* not strtol() base 0: a leading 0 is no octal number here */
+    p = s;
+    base = 10;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+      p += 2;
+      base = 16;
+    }
+    v = strtol(p, &end, base);
+    if (end == p)
+      break;
+    s = end;
+    if (v <= 0 || v >= 0x1fff)
+      continue;
+    for (i = 0; i < n && pids[i] != v; i++)
+      ;
+    if (i < n)
+      continue;
+    if (n == max) {
+      *more = 1;
+      break;
+    }
+    pids[n++] = v;
+  }
+  return n;
+}
+
 /*
  * The mux property "prebuffer" changed
  */
@@ -557,6 +600,7 @@ dvbbuffer_mux_prebuffer_notify(void *p, const char *lang)
 {
   mpegts_mux_t *mm = p;
 
+  dvbbuffer_conf_view_changed();
   if (!dvbbuffer_running)
     return;
   if (dvbbuffer_mux_wanted(mm))
@@ -564,6 +608,20 @@ dvbbuffer_mux_prebuffer_notify(void *p, const char *lang)
   else
     dvbbuffer_mux_detach(mm);
   dvbbuffer_warm_reconcile();
+}
+
+/*
+ * The mux property "ecm_prefetch" changed: the tables follow
+ */
+void
+dvbbuffer_mux_prefetch_notify(void *p, const char *lang)
+{
+  mpegts_mux_t *mm = p;
+
+  if (!dvbbuffer_running || mm->mm_dvbbuffer == NULL)
+    return;
+  dvbbuffer_prefetch_stop(mm->mm_dvbbuffer);
+  dvbbuffer_prefetch_start(mm);
 }
 
 /*
@@ -600,6 +658,7 @@ dvbbuffer_mux_delete_cb(mpegts_mux_t *mm, void *p)
 {
   dvbbuffer_mux_detach(mm);
   dvbbuffer_warm_mux_delete(mm);
+  dvbbuffer_conf_view_changed();
 }
 
 void

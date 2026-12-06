@@ -30,8 +30,7 @@ static inline int ring_meta_pusi(ring_meta_t m) { return (m & RING_PUSI) != 0; }
  * ------------------------------------------------------------------------- */
 
 typedef struct ring_index {
-  uint64_t seq;        /* first seq of the chunk */
-  uint32_t count;
+  uint64_t seq;        /* first seq of the chunk (it ends where the next begins) */
   int64_t  mono_us;
 } ring_index_t;
 
