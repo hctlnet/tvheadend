@@ -498,7 +498,10 @@ capmt_pid_flush_adapter(capmt_t *capmt, int adapter)
   mux = mmi ? mmi->mmi_mux : NULL;
   for (i = 0; i < MAX_PIDS; i++) {
     o = &ca->ca_pids[i];
-    if ((pid = o->pid) > 0) {
+    pid = o->pid;
+    if (pid == PID_UNUSED || pid == PID_BLOCKED)
+      continue;
+    if (pid > 0) {
       o->pid = PID_BLOCKED;
       o->pid_refs = 0;
       /* ECM pids were opened with the fast table flag (capmt_pid_add),
