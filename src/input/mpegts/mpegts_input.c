@@ -409,16 +409,20 @@ mpegts_input_get_weight ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int w
   const th_subscription_t *ths;
   int w = 0, count = 0;
 
-  /* Service subs */
+  /* Service subs: clients add to the weight by their number, background
+   * work (EPG grabs, scans, keep) by its weight alone - however many
+   * sub-muxes of the transponder it holds, each with its own subscription
+   * on it: a scan displaces an EPG grab */
   tvh_mutex_lock(&mi->mi_output_lock);
   LIST_FOREACH(mmi, &mi->mi_mux_active, mmi_active_link)
     LIST_FOREACH(s, &mmi->mmi_mux->mm_transports, s_active_link)
       LIST_FOREACH(ths, &s->s_subscriptions, ths_service_link) {
         w = MAX(w, ths->ths_weight);
-        count++;
+        if (ths->ths_weight >= SUBSCRIPTION_PRIO_MIN)
+          count++;
       }
   tvh_mutex_unlock(&mi->mi_output_lock);
-  return w > 0 ? w + count - 1 : 0;
+  return w > 0 ? w + (count > 0 ? count - 1 : 0) : 0;
 }
 
 int
