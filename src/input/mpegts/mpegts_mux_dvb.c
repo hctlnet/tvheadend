@@ -478,6 +478,31 @@ dvb_mux_dvbs_class_matype_get ( void *o )
   return &prop_sbuf_ptr;
 }
 
+/* tuned for its BBFrames: what is shown and saved is what holds - not what
+ * a scan tries until the frames confirmed it (lm_frames_trial) */
+static const void *
+dvb_mux_dvbs_class_frames_get ( void *o )
+{
+  static int frames;
+  const dvb_mux_t *lm = o;
+
+  frames = lm->lm_frames && !lm->lm_frames_trial;
+  return &frames;
+}
+
+static int
+dvb_mux_dvbs_class_frames_set ( void *o, const void *v )
+{
+  dvb_mux_t *lm = o;
+  const int frames = !!*(const int *)v;
+
+  if (frames == (lm->lm_frames && !lm->lm_frames_trial))
+    return 0;
+  lm->lm_frames = frames;
+  lm->lm_frames_trial = 0;
+  return 1;
+}
+
 static const void *
 dvb_mux_dvbs_class_orbital_get ( void *o )
 {
@@ -589,7 +614,8 @@ const idclass_t dvb_mux_dvbs_class =
                      "of a multistream transponder, GSE, a transport "
                      "stream in generic frames). Needs a tuner whose "
                      "driver puts them out."),
-      .off      = offsetof(dvb_mux_t, lm_frames),
+      .get      = dvb_mux_dvbs_class_frames_get,
+      .set      = dvb_mux_dvbs_class_frames_set,
       .opts     = PO_EXPERT
     },
     {
@@ -1234,14 +1260,64 @@ const idclass_t dvb_mux_sdr_class =
       .type     = PT_U32,
       .id       = "frequency",
       .name     = N_("Frequency (Hz)"),
-      .desc     = N_("The frequency in the middle of the window (in Hertz): "
-                     "the radio delivers the megahertz to each side of it."),
+      .desc     = N_("The frequency of the carrier (in Hertz): of an FM or "
+                     "AM station, the middle of a DAB block. What is "
+                     "there a scan finds out."),
       .off      = offsetof(dvb_mux_t, lm_tuning.dmc_fe_freq),
       .set      = dvb_mux_dvbt_class_frequency_set,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_window",
+      .name     = N_("Window"),
+      .desc     = N_("A window of the spectrum the radio is tuned to: made "
+                     "for the carriers in it, not shown."),
+      .off      = offsetof(dvb_mux_t, lm_sdr_window),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT | PO_NOUI,
     },
     {}
   }
 };
+
+/* **************************************************************************
+ * SDR networks: carriers and windows
+ * *************************************************************************/
+
+uint32_t
+dvb_mux_sdr_chain_freq ( const char *chain, uint32_t centre )
+{
+  const char *a, *end;
+  char *e;
+  unsigned long khz;
+
+  /* the address of the first stage: what follows its name, up to the next
+   * stage; "khz=<n>" is at its start */
+  if (chain == NULL)
+    return centre;
+  chain += strspn(chain, " ");
+  a = chain + strcspn(chain, " /");
+  a += strspn(a, " ");
+  end = strchr(chain, '/');
+  if (strncmp(a, "khz=", 4) || (end && a > end))
+    return centre;
+  khz = strtoul(a + 4, &e, 10);
+  if (e == a + 4 || khz == 0 || khz > 4000000)
+    return centre;
+  return (uint32_t)khz * 1000;
+}
+
+mpegts_mux_t *
+dvb_mux_sdr_scan_through ( mpegts_mux_t *mm )
+{
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  mpegts_mux_t *window;
+
+  if (!idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class) || lm->lm_sdr_window ||
+      mpegts_mux_is_submux(mm) || mm->mm_sub_parent == NULL)
+    return NULL;
+  window = mpegts_mux_find(mm->mm_sub_parent);
+  return window && window != mm && window->mm_hidden ? window : NULL;
+}
 
 /* **************************************************************************
  * Class methods
@@ -1274,6 +1350,9 @@ dvb_mux_display_name ( mpegts_mux_t *mm, char *buf, size_t len )
 
   if (lm->lm_tuning.dmc_fe_type == DVB_TYPE_CABLECARD)
     snprintf(buf, len, "%u", lm->lm_tuning.u.dmc_fe_cablecard.vchannel);
+  else if (ln->ln_type == DVB_TYPE_SDR && freq < 30000000 && !lm->lm_sdr_window)
+    /* long, medium and short wave are told in kHz */
+    snprintf(buf, len, "%ukHz", (freq + 500) / 1000);
   else {
     if (ln->ln_type == DVB_TYPE_S) {
       const char *s = dvb_pol2str(lm->lm_tuning.u.dmc_fe_qpsk.polarisation);
@@ -1295,6 +1374,9 @@ dvb_mux_display_name ( mpegts_mux_t *mm, char *buf, size_t len )
       snprintf(buf, len, "%d.%s%s", freq, buf2, extra);
     else
       snprintf(buf, len, "%d%s", freq, extra);
+    /* (the window of a radio, by its middle: no carrier) */
+    if (ln->ln_type == DVB_TYPE_SDR && lm->lm_sdr_window && strlen(buf) + 8 < len)
+      strcat(buf, " window");
   }
 }
 
@@ -1394,6 +1476,9 @@ dvb_mux_create0
   if (dmc)
     memcpy(&lm->lm_tuning, dmc, sizeof(dvb_mux_conf_t));
   lm->lm_tuning.dmc_fe_type = ln->ln_type;
+
+  /* a window a radio is tuned to is shown nowhere */
+  mm->mm_hidden = ln->ln_type == DVB_TYPE_SDR && lm->lm_sdr_window;
 
   /* Callbacks */
   lm->mm_delete           = dvb_mux_delete;

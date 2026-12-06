@@ -395,6 +395,19 @@ sdr_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
   return 5;
 }
 
+/* a radio is tuned to a window of the spectrum; a carrier is received in
+ * one, by its chain (the sub-mux input) - and one whose kind is not known
+ * yet by nothing */
+static int
+sdr_frontend_is_enabled
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
+{
+  if (mm && idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class) &&
+      !((dvb_mux_t *)mm)->lm_sdr_window)
+    return MI_IS_ENABLED_NEVER;
+  return mpegts_input_is_enabled(mi, mm, flags, weight);
+}
+
 static idnode_set_t *
 sdr_frontend_network_list ( mpegts_input_t *mi )
 {
@@ -624,6 +637,7 @@ sdr_frontend_create ( sdr_device_t *sd, htsmsg_t *conf )
   }
 
   sf->mi_get_grace    = sdr_frontend_get_grace;
+  sf->mi_is_enabled   = sdr_frontend_is_enabled;
   sf->mi_start_mux    = sdr_frontend_start_mux;
   sf->mi_stop_mux     = sdr_frontend_stop_mux;
   sf->mi_network_list = sdr_frontend_network_list;

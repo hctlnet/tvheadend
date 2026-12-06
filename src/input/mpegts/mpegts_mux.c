@@ -393,6 +393,13 @@ mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
 }
 
 void
+mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len )
+{
+  if (len)
+    *buf = '\0';
+}
+
+void
 mpegts_submux_create_instance ( mpegts_mux_t *mm )
 {
 }
@@ -400,15 +407,16 @@ mpegts_submux_create_instance ( mpegts_mux_t *mm )
 
 /* the name of a mux: what its class makes of its tuning; of a sub-mux the
  * name of that (the tuning of its transponder), what the sub-muxes it is in
- * are called, the outermost first, and what it is called itself ("12606V
- * ISI 5 T2MI 4096") */
+ * are called, the outermost first, and what it is called itself - each as
+ * the tree shows it, after the levels it lies below ("10717V ISI 171 Riks",
+ * "11478.9H Oui FM") */
 #define MPEGTS_MUX_NAME_DEPTH 8
 
 static void
 mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
 {
   mpegts_mux_t *path[MPEGTS_MUX_NAME_DEPTH];
-  mpegts_mux_t *m;
+  mpegts_mux_t *m, *parent;
   size_t n;
   int i = 0;
 
@@ -416,14 +424,26 @@ mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
     mm->mm_display_name(mm, buf, len);
   else
     *buf = '\0';
-  for (m = mm; m && mpegts_mux_is_submux(m) && i < MPEGTS_MUX_NAME_DEPTH;
-       m = m->mm_sub_parent ? mpegts_mux_find(m->mm_sub_parent) : NULL)
+  for (m = mm; m && mpegts_mux_is_submux(m) && i < MPEGTS_MUX_NAME_DEPTH; m = parent) {
+    parent = m->mm_sub_parent ? mpegts_mux_find(m->mm_sub_parent) : NULL;
+    /* (what a radio receives in one of its windows is a carrier at its own
+     * frequency: that is its name - the window is no mux anyone sees) */
+    if (parent && parent->mm_hidden)
+      break;
     path[i++] = m;
+  }
   while (i-- > 0) {
     n = strlen(buf);
     if (n + 2 >= len)
       break;
     buf[n++] = ' ';
+    mpegts_submux_level(path[i], buf + n, len - n);
+    if (buf[n] != '\0') {
+      n += strlen(buf + n);
+      if (n + 2 >= len)
+        break;
+      buf[n++] = ' ';
+    }
     mpegts_submux_label(path[i], buf + n, len - n);
   }
 }
@@ -518,6 +538,31 @@ scan_result_tab[] = {
  { N_("OK (partial)"), MM_SCAN_PARTIAL },
  { N_("IGNORE"),       MM_SCAN_IGNORE },
 };
+
+/* the parent of a sub-mux: not the mux itself, nor one of its own sub-muxes
+ * - the walks up to the root would never end. (An unknown uuid is taken:
+ * at the start the parent may come later) */
+static int
+mpegts_mux_class_parent_set ( void *o, const void *v )
+{
+  mpegts_mux_t *mm = o, *p;
+  const char *s = v && *(const char *)v ? v : NULL;
+  int depth;
+
+  if (strcmp(s ?: "", mm->mm_sub_parent ?: "") == 0)
+    return 0;
+  for (p = s ? mpegts_mux_find(s) : NULL, depth = 0; p && depth < 64; depth++) {
+    if (p == mm) {
+      tvherror(LS_MPEGTS, "%s - the parent %s is the mux itself or in it, not taken",
+               mm->mm_nicename ?: "mux", s);
+      return 0;
+    }
+    p = p->mm_sub_parent ? mpegts_mux_find(p->mm_sub_parent) : NULL;
+  }
+  free(mm->mm_sub_parent);
+  mm->mm_sub_parent = s ? strdup(s) : NULL;
+  return 1;
+}
 
 int
 mpegts_mux_class_scan_state_set ( void *o, const void *p )
@@ -690,6 +735,7 @@ const idclass_t mpegts_mux_class =
                      "sub-mux is not tuned itself: it is unpacked from "
                      "the stream of its parent by its chain of stages."),
       .off      = offsetof(mpegts_mux_t, mm_sub_parent),
+      .set      = mpegts_mux_class_parent_set,
       .opts     = PO_EXPERT,
     },
     {
@@ -719,10 +765,11 @@ const idclass_t mpegts_mux_class =
       .type     = PT_STR,
       .id       = "label",
       .name     = N_("Label"),
-      .desc     = N_("What the stage that ends the chain of a sub-mux "
-                     "calls what it found: the name of a DAB ensemble, an "
-                     "input stream. It is part of the name of the sub-mux; "
-                     "a scan sets it."),
+      .desc     = N_("What the stages of the chain of a sub-mux call "
+                     "what was found: a PID, an input stream, the name of "
+                     "a DAB ensemble - one for each stage, with a tab "
+                     "between. It is part of the name of the sub-mux; a "
+                     "scan sets it."),
       .off      = offsetof(mpegts_mux_t, mm_sub_label),
       .opts     = PO_EXPERT,
     },
@@ -731,9 +778,11 @@ const idclass_t mpegts_mux_class =
       .type     = PT_STR,
       .id       = "sub_name",
       .name     = N_("Sub-mux name"),
-      .desc     = N_("What follows the name of the parent in the name of "
-                     "a sub-mux: its label, else the address of the last "
-                     "stage of its chain, else the title of that stage."),
+      .desc     = N_("What a sub-mux is called below its parent: the "
+                     "name of the service it is carried in (and its own "
+                     "name after it), else its label, else the address of "
+                     "the last stage of its chain, else the title of that "
+                     "stage."),
       .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT,
       .get      = mpegts_mux_class_get_sub_name,
     },
@@ -1025,6 +1074,9 @@ mpegts_mux_do_stop ( mpegts_mux_t *mm, int delconf )
 
   /* Cancel scan */
   mpegts_network_scan_queue_del(mm);
+
+  /* Its sub-muxes on the sub-mux input subscribe to it: they stop first */
+  mpegts_submux_stop_children(mm);
 
   /* Remove instances */
   while ((mmi = LIST_FIRST(&mm->mm_instances))) {
@@ -1467,6 +1519,9 @@ mpegts_mux_scan_timeout ( void *aux )
     tvhinfo(LS_MPEGTS, "%s - scan waits: its parent mux has no tuner", mm->mm_nicename);
     mpegts_probe_stop(mm);
     mpegts_network_scan_mux_cancel(mm, 1);
+    return;
+  case 3:
+    mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, sec2mono(1));
     return;
   default:
     break;

@@ -151,6 +151,8 @@ struct mpegts_probe {
   int64_t              pr_start2;
   uint64_t             pr_packets2;
   uint64_t             pr_frame_packets; /* (thread) those that held BBFrames or samples */
+  uint64_t             pr_gs_frames;  /* (thread) the BBFrames with a valid header */
+  uint64_t             pr_gs_plain;   /* ... of them those of a single plain TS */
   int                  pr_nfinds;
   probe_find_t        *pr_finds[PROBE_FINDS_MAX];
 };
@@ -159,6 +161,7 @@ static void probe_node_feed ( probe_node_t *n, const decap_unit_t *u );
 static void probe_found ( void *opaque, const decap_found_t *f );
 static void probe_timer_cb ( void *aux );
 static void probe_end ( mpegts_probe_t *pr, const char *why );
+static int probe_frames_verdict ( mpegts_probe_t *pr );
 
 /* **************************************************************************
  * The probes
@@ -367,7 +370,13 @@ static void
 probe_source_out ( void *opaque, const decap_unit_t *u )
 {
   mpegts_probe_t *pr = opaque;
+  int plain;
 
+  /* (what the frames themselves tell they are: probe_frames_verdict) */
+  if (pr->pr_kind == DECAP_GS && (plain = decap_gs_frame_plain_ts(u->data, u->len)) >= 0) {
+    pr->pr_gs_frames++;
+    pr->pr_gs_plain += plain;
+  }
   if (pr->pr_root)
     probe_node_feed(pr->pr_root, u);
 }
@@ -481,26 +490,29 @@ probe_thread ( void *aux )
  * The sub-muxes of what was found
  * *************************************************************************/
 
-/* what a sub-mux is called after its parent: the labels of the finds that
- * lead to its TS, one after the other - "T2MI 4096", "ISI 171 <ensemble>";
- * a find without one (a single stream) adds nothing */
+/* the labels of the finds that lead to a TS, one for each stage of its
+ * chain, a tab between ("PID 301\tMetropolitain 2", "T2MI 4096\t"; "": none
+ * of them has one) - what its sub-mux is called is made of them
+ * (mpegts_submux_label) */
 static void
 probe_find_name ( const probe_find_t *pf, char *buf, size_t len )
 {
   const probe_find_t *path[PROBE_DEPTH_MAX + 1];
   size_t o = 0;
+  int any = 0;
   int n = 0;
+  int k;
 
   for ( ; pf && n < (int)ARRAY_SIZE(path); pf = pf->pf_parent)
     path[n++] = pf;
   buf[0] = '\0';
-  while (n-- > 0) {
-    if (path[n]->pf_label == NULL || path[n]->pf_label[0] == '\0' || o + 2 >= len)
-      continue;
-    o += snprintf(buf + o, len - o, "%s%s", o ? " " : "", path[n]->pf_label);
-    if (o >= len)
-      o = len - 1;
+  for (k = n; k-- > 0 && o + 1 < len; ) {
+    if (path[k]->pf_label && path[k]->pf_label[0])
+      any = 1;
+    o += snprintf(buf + o, len - o, "%s%s", k == n - 1 ? "" : "\t", path[k]->pf_label ?: "");
   }
+  if (!any || o >= len)
+    buf[0] = '\0';
 }
 
 /* the sub-mux of a TS that was found: made, or found again (its label, if
@@ -522,6 +534,7 @@ probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
   mpegts_mux_t *sub = mpegts_submux_find(pr->pr_mm, pf->pf_chain);
   const uint16_t sid = probe_find_sid(pf);
   char name[256];
+  char was[256];
   int made = 0;
 
   probe_find_name(pf, name, sizeof(name));
@@ -532,12 +545,10 @@ probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
       return 0;
     }
     made = 1;
-    tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\"%s%s", pr->pr_name, pf->pf_chain,
-            name[0] ? ", " : "", name);
+    tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\"", pr->pr_name, pf->pf_chain);
   } else if (name[0] && strcmp(sub->mm_sub_label ?: "", name)) {
     free(sub->mm_sub_label);
     sub->mm_sub_label = strdup(name);
-    mpegts_mux_update_names(sub);
     idnode_changed(&sub->mm_id);
   }
   /* in a stream a service of the mux has: its PIDs are taken through it */
@@ -545,6 +556,16 @@ probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
     tvhinfo(LS_DECAP, "%s - the sub-mux \"%s\" is carried in the service %d", pr->pr_name,
             pf->pf_chain, sid);
     sub->mm_sub_service = sid;
+    idnode_changed(&sub->mm_id);
+  }
+  /* (it is called by its labels and by that service: anew when one is new,
+   * or the service has another name now) */
+  snprintf(was, sizeof(was), "%s", sub->mm_nicename ?: "");
+  mpegts_mux_update_nice_name(sub);
+  if (strcmp(was, sub->mm_nicename ?: "")) {
+    tvhinfo(LS_DECAP, "%s - its sub-mux \"%s\" is called %s", pr->pr_name, pf->pf_chain,
+            sub->mm_nicename);
+    mpegts_mux_update_names(sub);
     idnode_changed(&sub->mm_id);
   }
   if (sub->mm_enabled == MM_ENABLE)
@@ -576,7 +597,7 @@ probe_apply_missed ( mpegts_probe_t *pr )
 
   idnode_uuid_as_str(&mm->mm_id, ubuf);
   LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link) {
-    if (!sub->mm_sub_parent || strcmp(sub->mm_sub_parent, ubuf) || !sub->mm_sub_chain ||
+    if (!sub->mm_sub_parent || strcmp(sub->mm_sub_parent, ubuf) || !mpegts_mux_is_submux(sub) ||
         sub->mm_enabled != MM_ENABLE || probe_found_chain(pr, sub->mm_sub_chain))
       continue;
     tvhinfo(LS_DECAP, "%s - the sub-mux \"%s\" was not found: it is scanned", pr->pr_name,
@@ -584,6 +605,67 @@ probe_apply_missed ( mpegts_probe_t *pr )
     mpegts_network_scan_queue_add(sub, pr->pr_scan_weight, pr->pr_scan_flags, 5);
   }
 }
+
+#if ENABLE_SDR
+/* The window of a radio: a carrier of its network that was made by hand is a
+ * frequency alone, with the window as its parent and no chain yet
+ * (dvb_mux_sdr_scan_through). What the probe found at its frequency is what
+ * it is: it takes that chain, and is then a sub-mux as any carrier found
+ * here. after: those the probe found nothing for - their scan failed. */
+static void
+probe_apply_carriers ( mpegts_probe_t *pr, int after )
+{
+  mpegts_mux_t *mm = pr->pr_mm;
+  uint32_t centre;
+  const probe_find_t *pf;
+  mpegts_mux_t *sub;
+  int i;
+
+  /* (a dvb_mux only then: an IPTV mux has no lm_tuning) */
+  if (!mm->mm_hidden || !idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class))
+    return;
+  centre = ((dvb_mux_t *)mm)->lm_tuning.dmc_fe_freq;
+  LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link) {
+    if (dvb_mux_sdr_scan_through(sub) != mm)
+      continue;
+    if (after) {
+      tvhinfo(LS_DECAP, "%s - nothing found at the carrier %s", pr->pr_name, sub->mm_nicename);
+      sub->mm_scan_tried = gclk();
+      sub->mm_scan_result = MM_SCAN_FAIL;
+      idnode_changed(&sub->mm_id);
+      continue;
+    }
+    for (i = 0; i < pr->pr_nfinds; i++) {
+      pf = pr->pr_finds[i];
+      if (pf->pf_stage->out != DECAP_TS || pf->pf_told || pf->pf_wrap ||
+          dvb_mux_sdr_chain_freq(pf->pf_chain, centre) != ((dvb_mux_t *)sub)->lm_tuning.dmc_fe_freq ||
+          mpegts_submux_find(mm, pf->pf_chain) != NULL)
+        continue;
+      tvhinfo(LS_DECAP, "%s - the carrier %s is \"%s\"", pr->pr_name, sub->mm_nicename, pf->pf_chain);
+      free(sub->mm_sub_chain);
+      sub->mm_sub_chain = strdup(pf->pf_chain);
+      mpegts_mux_update_names(sub);
+      idnode_changed(&sub->mm_id);
+      break;
+    }
+  }
+}
+#endif
+
+#if ENABLE_SDR
+/* a find in the window of a radio that is at a frequency of another window */
+static int
+probe_carrier_elsewhere ( const mpegts_probe_t *pr, const probe_find_t *pf )
+{
+  mpegts_mux_t *mm = pr->pr_mm;
+  uint32_t centre;
+
+  if (!mm->mm_hidden || !idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class))
+    return 0;
+  centre = ((dvb_mux_t *)mm)->lm_tuning.dmc_fe_freq;
+  return dvb_network_sdr_centre(dvb_mux_sdr_chain_freq(pf->pf_chain, centre)) != centre;
+}
+#endif
 
 /* what was found: sub-muxes made, found again, missed; how many TS */
 static int
@@ -593,6 +675,9 @@ probe_apply ( mpegts_probe_t *pr )
   int made = 0;
   int i;
 
+#if ENABLE_SDR
+  probe_apply_carriers(pr, 0);
+#endif
   for (i = 0; i < pr->pr_nfinds; i++) {
     /* (what a stage only tells - nothing here unpacks it - makes no sub-mux:
      * it stays a line of the finds; nor does a TS that only wraps what is
@@ -600,10 +685,19 @@ probe_apply ( mpegts_probe_t *pr )
     if (pr->pr_finds[i]->pf_stage->out != DECAP_TS || pr->pr_finds[i]->pf_told ||
         pr->pr_finds[i]->pf_wrap)
       continue;
+#if ENABLE_SDR
+    /* (a carrier seen at the edge of the window of a radio is of the window
+     * next to it: found and made there) */
+    if (probe_carrier_elsewhere(pr, pr->pr_finds[i]))
+      continue;
+#endif
     found++;
     made += probe_apply_find(pr, pr->pr_finds[i]);
   }
   probe_apply_missed(pr);
+#if ENABLE_SDR
+  probe_apply_carriers(pr, 1);
+#endif
   tvhdebug(LS_DECAP, "%s - probed: %d finds, %d sub-muxes, %d of them new", pr->pr_name,
            pr->pr_nfinds, found, made);
   return found;
@@ -753,6 +847,9 @@ probe_free ( mpegts_probe_t *pr )
     tvh_mutex_unlock(&pr->pr_sq.sq_mutex);
     pthread_join(pr->pr_thread, NULL);
   }
+  if (pr->pr_sq.sq_dropped)
+    tvhdebug(LS_DECAP, "%s - %zu message(s) dropped: the queue of the probe was full",
+             pr->pr_name, pr->pr_sq.sq_dropped);
   streaming_queue_deinit(&pr->pr_sq);
   if (pr->pr_root) {
     probe_node_close(pr->pr_root);
@@ -832,17 +929,25 @@ probe_end ( mpegts_probe_t *pr, const char *why )
       tvhdebug(LS_DECAP, "%s -     %s", pr->pr_name, pf->pf_info);
   }
   htsmsg_destroy(mm->mm_probe_finds);
-  mm->mm_probe_finds = probe_finds_msg(pr);
-  idnode_changed(&mm->mm_id);
-  if (pr->pr_apply) {
-    if (!pr->pr_failed) {
-      probe_apply(pr);
-      probe_drop_services(pr);
-    }
-    probe_result(pr, pr->pr_failed ? 0 : pr->pr_nfinds);
-  }
-  else
+  if (probe_frames_verdict(pr)) {
+    /* tuned as a TS again and scanned so: what was found in its frames is
+     * nothing to keep, its services stay, its result comes from that scan */
+    mm->mm_probe_finds = NULL;
     mm->mm_probe_scan_fail = 0;
+    idnode_changed(&mm->mm_id);
+  } else {
+    mm->mm_probe_finds = probe_finds_msg(pr);
+    idnode_changed(&mm->mm_id);
+    if (pr->pr_apply) {
+      if (!pr->pr_failed) {
+        probe_apply(pr);
+        probe_drop_services(pr);
+      }
+      probe_result(pr, pr->pr_failed ? 0 : pr->pr_nfinds);
+    }
+    else
+      mm->mm_probe_scan_fail = 0;
+  }
   if (pr->pr_root) {
     free(pr->pr_root);
     pr->pr_root = NULL;
@@ -893,6 +998,8 @@ probe_pass_create ( mpegts_probe_t *pr, mpegts_service_t *svc, const decap_stage
     return NULL;
   pp = calloc(1, sizeof(*pp));
   n = st->in_pids(address, pp->pp_pids, PROBE_PASS_PIDS);
+  /* (a stage gives max PIDs at most) */
+  n = MIN(n, PROBE_PASS_PIDS);
   if (n <= 0) {
     free(pp);
     return NULL;
@@ -938,18 +1045,24 @@ probe_finds_services ( mpegts_probe_t *pr )
   } *fp;
   probe_find_t *pf;
   uint16_t sid;
-  int i, k = 0;
+  int i, k = 0, n;
 
-  if (pr->pr_kind != DECAP_TS || pr->pr_nfinds == 0)
+  if (pr->pr_kind != DECAP_TS)
     return;
-  fp = calloc(pr->pr_nfinds, sizeof(*fp));
+  /* the thread may still add finds: as many as there are at most */
+  fp = calloc(PROBE_FINDS_MAX, sizeof(*fp));
+  if (fp == NULL)
+    return;
   tvh_mutex_lock(&pr->pr_lock);
-  for (i = 0; i < pr->pr_nfinds; i++) {
+  n = MIN(pr->pr_nfinds, PROBE_FINDS_MAX);
+  for (i = 0; i < n; i++) {
     pf = pr->pr_finds[i];
     if (pf->pf_node != pr->pr_root || pf->pf_sid || !DECAP_STAGE_HAS(pf->pf_stage, in_pids))
       continue;
     fp[k].n = pf->pf_stage->in_pids(pf->pf_address, fp[k].pids, PROBE_FIND_PIDS);
-    if (fp[k].n > 0 && fp[k].n <= PROBE_FIND_PIDS)
+    /* (a stage gives max PIDs at most) */
+    fp[k].n = MIN(fp[k].n, PROBE_FIND_PIDS);
+    if (fp[k].n > 0)
       fp[k++].pf = pf;
   }
   tvh_mutex_unlock(&pr->pr_lock);
@@ -1105,7 +1218,7 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
   mm->mm_probe_scan_fail = 0;
   pr->pr_start = mclk();
   tvh_mutex_init(&pr->pr_lock, NULL);
-  streaming_queue_init(&pr->pr_sq, 0, PROBE_QUEUE_SIZE);
+  streaming_queue_init_ctrl(&pr->pr_sq, 0, PROBE_QUEUE_SIZE);
   if (pr->pr_kind == DECAP_GS)
     pr->pr_gs = decap_gs_source_create(probe_source_out, pr);
   if (pr->pr_kind == DECAP_IQ)
@@ -1174,13 +1287,48 @@ probe_scan_cb ( void *aux )
   mm->mm_probe_scan_pending = 0;
   if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
     return;
-  mpegts_probe_start(mm, mm->mm_scan_weight, 1);
+  /* (where the network finds no sub-muxes only for the verdict on its
+   * frames: nothing is made) */
+  if (mpegts_probe_start(mm, mm->mm_scan_weight, mm->mm_network->mn_submux_find) !=
+      SM_CODE_NO_FREE_ADAPTER)
+    return;
+  /* the tuner of the scan is still being set up (a rotor command, a switch
+   * that takes its time) and lets nothing join: again, as long as the scan
+   * runs */
+  mm->mm_probe_scan_pending = 1;
+  mtimer_arm_rel(&mm->mm_probe_scan_timer, probe_scan_cb, mm, ms2mono(500));
+}
+
+/* a transponder tuned for its BBFrames on trial: its probe decides */
+static int
+probe_frames_on_trial ( mpegts_mux_t *mm )
+{
+  return idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
+         ((dvb_mux_t *)mm)->lm_frames_trial != 0;
+}
+
+/* a stage takes what a mux of this kind gives (none: an SDR window without
+ * the plugin of its demodulators, a TS without plugins) */
+static int
+probe_has_stages ( decap_kind_t kind )
+{
+  const decap_stage_t *const *s;
+
+  for (s = decap_stages(); *s; s++)
+    if ((*s)->in == kind)
+      return 1;
+  return 0;
 }
 
 void
 mpegts_probe_scan ( mpegts_mux_t *mm )
 {
-  if (!mm->mm_network->mn_submux_find || mm->mm_probe || mm->mm_probe_scan_pending)
+  if ((!mm->mm_network->mn_submux_find && !probe_frames_on_trial(mm)) ||
+      mm->mm_probe || mm->mm_probe_scan_pending)
+    return;
+  /* (a probe with no stage would only hold the input; one of frames on
+   * trial gives its verdict with none too) */
+  if (!probe_frames_on_trial(mm) && !probe_has_stages(probe_kind(mm)))
     return;
   mm->mm_probe_scan_pending = 1;
   mtimer_arm_rel(&mm->mm_probe_scan_timer, probe_scan_cb, mm, ms2mono(500));
@@ -1258,6 +1406,63 @@ probe_retune_cb ( void *aux, int disarmed )
 }
 
 /*
+ * A transponder that a scan tuned for its BBFrames on the MATYPE its tuner
+ * told, now that its frames were looked at. The tuner reads the MATYPE once,
+ * as it locks, and may read it before a frame came (seen: 0x00 for a narrow
+ * carrier whose frames say 0xF2); every frame has it in its header. Frames
+ * that tell something a tuner does not give as a TS - input streams, GSE, a
+ * generic stream - confirm it: kept, and saved from now on. Frames of a
+ * single transport stream, or none at all: it is taken back - tuned as a TS
+ * again and scanned so, without a look at the MATYPE of the tuner this
+ * time; its services and what was made of it stay as they are.
+ * Returns 1 when it was taken back.
+ */
+#define PROBE_VERDICT_FRAMES 8  /* the frames that tell what the transponder is */
+
+static int
+probe_frames_verdict ( mpegts_probe_t *pr )
+{
+  mpegts_mux_t *mm = pr->pr_mm;
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  probe_retune_t *rt;
+
+  int matype;
+
+  /* (the probe of its frames: one that looked at it as a TS says nothing) */
+  if (pr->pr_kind != DECAP_GS || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) ||
+      !lm->lm_frames_trial)
+    return 0;
+  /* (a probe that could not look - its subscription did not start, or
+   * was overridden - tells nothing: the trial waits for the next one) */
+  if (pr->pr_failed)
+    return 0;
+  matype = lm->lm_frames_trial & 0xff;
+  lm->lm_frames_trial = 0;
+  /* (most of them, as the probes of the stages take it: a frame that is
+   * none may pass the CRC of its header) */
+  if (pr->pr_gs_frames >= PROBE_VERDICT_FRAMES && pr->pr_gs_plain * 2 <= pr->pr_gs_frames) {
+    tvhinfo(LS_DECAP, "%s - its BBFrames confirm it (%"PRIu64" frames, %"PRIu64" of a single TS)",
+            pr->pr_name, pr->pr_gs_frames, pr->pr_gs_plain);
+    return 0;
+  }
+  if (pr->pr_gs_frames >= PROBE_VERDICT_FRAMES)
+    tvhwarn(LS_DECAP, "%s - MATYPE 0x%02X of the tuner, but its BBFrames are those of a single TS "
+            "(%"PRIu64" of %"PRIu64"): tuned as a TS again",
+            pr->pr_name, matype, pr->pr_gs_plain, pr->pr_gs_frames);
+  else
+    tvhinfo(LS_DECAP, "%s - no BBFrames to confirm MATYPE 0x%02X of the tuner (%"PRIu64" frames): "
+            "tuned as a TS again", pr->pr_name, matype, pr->pr_gs_frames);
+  lm->lm_frames = 0;
+  lm->lm_frames_refuted = 1;
+  rt = calloc(1, sizeof(*rt));
+  idnode_uuid_as_str(&mm->mm_id, rt->uuid);
+  rt->weight = pr->pr_scan_weight ?: SUBSCRIPTION_PRIO_SCAN_INIT;
+  rt->flags = pr->pr_scan_flags ?: SUBSCRIPTION_INITSCAN;
+  tasklet_arm_alloc(probe_retune_cb, rt);
+  return 1;
+}
+
+/*
  * The end of the scan of a mux. A transponder whose MATYPE tells input
  * streams, or a stream that is no TS, is tuned for its BBFrames from now on
  * and scanned again: its result comes from that scan. One whose tables
@@ -1269,13 +1474,27 @@ int
 mpegts_probe_scan_result ( mpegts_mux_t *mm, int result )
 {
   probe_retune_t *rt;
+  int refuted = 0;
 
-  if (probe_frames_wanted(mm, result)) {
+  /* (its frames took it back, this is the scan after that: not again) */
+  if (!mpegts_mux_is_submux(mm) && idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class)) {
+    refuted = ((dvb_mux_t *)mm)->lm_frames_refuted;
+    /* (used up by a scan that ended - one that was only stopped, as the
+     * scan of the frames is for the new tune, comes here with no result) */
+    if (result != MM_SCAN_NONE)
+      ((dvb_mux_t *)mm)->lm_frames_refuted = 0;
+  }
+  if (!refuted && probe_frames_wanted(mm, result)) {
     dvb_mux_t *lm = (dvb_mux_t *)mm;
-    tvhinfo(LS_DECAP, "%s - MATYPE 0x%02X, %s: tuned for its BBFrames from now on",
+    tvhinfo(LS_DECAP, "%s - MATYPE 0x%02X, %s: tuned for its BBFrames, to see what they tell",
             mm->mm_nicename, lm->lm_matype,
             !(lm->lm_matype & 0x20) ? "several input streams" : "a single stream that is no TS");
     lm->lm_frames = 1;
+    /* on trial until the probe of the frames saw them (in a network that
+     * finds no sub-muxes a probe looks for this alone - a MATYPE the driver
+     * read wrong would else be kept for good): the MATYPE that started it
+     * is kept for its report */
+    lm->lm_frames_trial = 0x100 | (lm->lm_matype & 0xff);
     idnode_changed(&mm->mm_id);
     /* what the probe looks at is the TS of the tuner */
     mtimer_disarm(&mm->mm_probe_scan_timer);

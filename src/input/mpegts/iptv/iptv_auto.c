@@ -225,6 +225,9 @@ skip_url:
 
   LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
     im = (iptv_mux_t *)mm;
+    /* (a sub-mux is no entry of the playlist) */
+    if (mpegts_mux_is_submux(mm))
+      continue;
     if (strcmp(im->mm_iptv_url_cmpid ?: (im->mm_iptv_url ?: ""), url2) == 0) {
       im->im_delete_flag = 0;
       change = 0;
@@ -412,8 +415,9 @@ iptv_auto_network_process(void *aux, const char *last_url,
       http_arg_set(&ignore_args, argv[i], NULL);
   }
 
+  /* the muxes of the playlist; the sub-muxes in them come and go with them */
   LIST_FOREACH(mm, &in->mn_muxes, mm_network_link)
-    ((iptv_mux_t *)mm)->im_delete_flag = 1;
+    ((iptv_mux_t *)mm)->im_delete_flag = !mpegts_mux_is_submux(mm);
 
   while (*data && *data <= ' ') data++;
 

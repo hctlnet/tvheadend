@@ -449,6 +449,9 @@ struct mpegts_mux
   tvhlog_limit_t          mm_tsid_loglimit;
   int64_t                 mm_start_monoclock;
   time_t                  mm_created;
+  /* a mux tvheadend made for itself and shows nowhere: the window of the
+   * spectrum a radio is tuned to for the carriers in it (set by its class) */
+  int                     mm_hidden;
 
   int                     mm_update_pids_flag;
   mtimer_t                mm_update_pids_timer;
@@ -1230,6 +1233,9 @@ static inline int mpegts_mux_is_submux ( const mpegts_mux_t *mm )
  * else the address of the last stage of its chain, else the title of that
  * stage; "" for no sub-mux */
 void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
+void mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len );
+int mpegts_submux_carried_label ( const char *carrier, const char *label, const char *address,
+                                  char *buf, size_t len );
 
 void mpegts_submux_init ( void );
 void mpegts_submux_done ( void );
@@ -1279,10 +1285,36 @@ int  mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int d
  * of its transponder or directly (1 for other muxes) */
 int  mpegts_submux_isi_reachable ( mpegts_mux_t *mm );
 int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
+/* the sub-muxes of parent that run on the sub-mux input stop (parent is
+ * deleted or stops for good) */
+void mpegts_submux_stop_children ( mpegts_mux_t *parent );
+mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm ) { return NULL; }
+static inline void mpegts_submux_stop_children ( mpegts_mux_t *parent ) { }
+static inline mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm ) { return mm; }
 #endif
+
+/* The property "Find sub-muxes" of a network class: on (dflt 1) where
+ * sub-muxes come from (satellite and terrestrial carriers, SDR windows),
+ * off for the others - in each class itself, a property of a base class
+ * has one default for all */
+#define MPEGTS_NETWORK_PROP_SUBMUX_FIND(dflt) \
+    { \
+      .type     = PT_BOOL, \
+      .id       = "submux_find", \
+      .name     = N_("Find sub-muxes"), \
+      .desc     = N_("A scan of a mux looks for what is carried in it - " \
+                     "the input streams of a multistream transponder, the " \
+                     "TS or DAB ensemble in the datagrams of a PID, the " \
+                     "stations of a window of a radio - and makes a " \
+                     "sub-mux of each. It takes the tuner some seconds " \
+                     "longer."), \
+      .off      = offsetof(mpegts_network_t, mn_submux_find), \
+      .opts     = PO_ADVANCED, \
+      .def.i    = dflt \
+    }
 
 mpegts_service_t *mpegts_service_create0
   ( mpegts_service_t *ms, const idclass_t *class, const char *uuid,

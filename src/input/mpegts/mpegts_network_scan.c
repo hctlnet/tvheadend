@@ -103,6 +103,43 @@ mpegts_network_scan_outranks ( mpegts_mux_t *mm )
   return r;
 }
 
+#if ENABLE_DECAP
+/* Whether the scan of a sub-mux has to wait for the scan of the mux it is
+ * in. A sub-mux that is known needs nothing of that scan - but the service
+ * it is carried in: it takes its stream through it, and a stage may hand
+ * the name of that service to what it starts. Where that service is not
+ * there (the services of its parent were deleted), or has no name yet, the
+ * scan of its parent brings it: while that waits in a queue that is served
+ * no later than its own, or runs, the sub-mux stays where it is, and the end
+ * of that scan runs the queues again. (A service that never gets a name is
+ * waited for as long as that scan takes, no longer.) */
+static int
+mpegts_network_scan_parent_first ( const mpegts_mux_t *mm )
+{
+  mpegts_mux_t *parent;
+  const mpegts_service_t *svc;
+
+  if (!mpegts_mux_is_submux(mm) || mm->mm_sub_parent == NULL || mm->mm_sub_service == 0)
+    return 0;
+  if ((parent = mpegts_mux_find(mm->mm_sub_parent)) == NULL || parent == mm)
+    return 0;
+  if (parent->mm_scan_state != MM_SCAN_STATE_ACTIVE &&
+      parent->mm_scan_state != MM_SCAN_STATE_PEND &&
+      !(mm->mm_scan_state == MM_SCAN_STATE_IPEND && parent->mm_scan_state == MM_SCAN_STATE_IPEND))
+    return 0;
+  svc = mpegts_service_find(parent, mm->mm_sub_service, 0, 0, NULL);
+  if (svc == NULL)
+    return 1;
+  if (svc->s_dvb_svcname && svc->s_dvb_svcname[0])
+    return 0;
+  /* (for a name only while the parent was not scanned with success: the
+   * idle scan queues the parent again at the end of its scan, and a
+   * service the SDT never names - data PIDs often have none - kept the
+   * sub-mux waiting for good) */
+  return !MM_SCAN_CHECK_OK(parent);
+}
+#endif
+
 static int
 mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
 {
@@ -111,6 +148,34 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   assert(state == MM_SCAN_STATE_PEND ||
          state == MM_SCAN_STATE_IPEND ||
          state == MM_SCAN_STATE_ACTIVE);
+
+  /* started meanwhile (the start of another mux of the queue started it: a
+   * linked tuner, a sub-mux and its parent): its scan runs, its timeout
+   * is set */
+  if (state == MM_SCAN_STATE_ACTIVE)
+    return 0;
+
+#if ENABLE_DECAP
+  /* a transponder no tuner hears as BBFrames, whose input streams tuners
+   * pick themselves: they are scanned in its place (when it was queued
+   * they may not have been there - made at once from the NIT -, or the
+   * network had no inputs yet - at the start) */
+  if (!mm->mm_active &&
+      mpegts_submux_scan_streams(mm, mm->mm_scan_weight ?: SUBSCRIPTION_PRIO_SCAN_INIT,
+                                 mm->mm_scan_flags, 0)) {
+    mpegts_network_scan_queue_del0(mm);
+    mm->mm_scan_state  = MM_SCAN_STATE_IDLE;
+    mm->mm_scan_weight = 0;
+    mpegts_network_scan_notify(mm);
+    return 0;
+  }
+  /* (the service it is carried in is not there yet: the scan of its parent
+   * brings it) */
+  if (state != MM_SCAN_STATE_ACTIVE && mpegts_network_scan_parent_first(mm)) {
+    tvhtrace(LS_MPEGTS, "%s - scan waits for the service it is carried in", mm->mm_nicename);
+    return 0;
+  }
+#endif
 
   /* Don't try to subscribe already tuned muxes - but one that only work of
    * less weight than the scan holds (an EPG grab, a keep): the scan joins it
@@ -177,7 +242,8 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
 #if ENABLE_DECAP
 failed:
 #endif
-  TAILQ_REMOVE(q, mm, mm_scan_link);
+  /* (out of the queue of its state, which q may not be any more) */
+  mpegts_network_scan_queue_del0(mm);
   if (mm->mm_scan_result != MM_SCAN_FAIL) {
     mm->mm_scan_result = MM_SCAN_FAIL;
     idnode_changed(&mm->mm_id);
@@ -198,10 +264,15 @@ mpegts_network_scan_timer_cb ( void *p )
   mpegts_mux_t *mm, *nxt = NULL;
 
   /* Process standard Q */
+  /* (a start may take the next mux of the queue along - a linked tuner, a
+   * sub-mux and its parent: when it left the queue, the walk starts over;
+   * each time one mux less is left) */
   for (mm = TAILQ_FIRST(&mn->mn_scan_pend); mm != NULL; mm = nxt) {
     nxt = TAILQ_NEXT(mm, mm_scan_link);
     if (mpegts_network_scan_do_mux(&mn->mn_scan_pend, mm))
       break;
+    if (nxt && nxt->mm_scan_state != MM_SCAN_STATE_PEND)
+      nxt = TAILQ_FIRST(&mn->mn_scan_pend);
   }
 
   /* Process idle Q */
@@ -209,6 +280,8 @@ mpegts_network_scan_timer_cb ( void *p )
     nxt = TAILQ_NEXT(mm, mm_scan_link);
     if (mpegts_network_scan_do_mux(&mn->mn_scan_ipend, mm))
       break;
+    if (nxt && nxt->mm_scan_state != MM_SCAN_STATE_IPEND)
+      nxt = TAILQ_FIRST(&mn->mn_scan_ipend);
   }
 
   /* Re-arm timer. Really this is just a safety measure as we'd normally
@@ -543,6 +616,9 @@ mpegts_network_scan_queue_add
 {
   int requeue = 0;
   mpegts_network_t *mn = mm->mm_network;
+#if ENABLE_SDR
+  mpegts_mux_t *through;
+#endif
 
   if (!mm->mm_is_enabled(mm)) return;
 
@@ -552,6 +628,14 @@ mpegts_network_scan_queue_add
   /* a transponder no tuner hears as BBFrames: its input streams instead */
   if (mpegts_submux_scan_streams(mm, weight, flags, delay))
     return;
+#endif
+#if ENABLE_SDR
+  /* a carrier of a radio whose kind is not known (a frequency alone): what
+   * is there, the probe of its window finds */
+  if ((through = dvb_mux_sdr_scan_through(mm)) != NULL) {
+    mpegts_network_scan_queue_add(through, weight, flags, delay);
+    return;
+  }
 #endif
 
   if (weight > mm->mm_scan_weight) {

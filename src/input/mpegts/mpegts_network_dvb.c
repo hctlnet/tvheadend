@@ -255,6 +255,7 @@ const idclass_t dvb_network_dvbt_class =
   .ic_class      = "dvb_network_dvbt",
   .ic_caption    = N_("DVB-T Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(1),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -278,6 +279,7 @@ const idclass_t dvb_network_dvbc_class =
   .ic_class      = "dvb_network_dvbc",
   .ic_caption    = N_("DVB-C Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -301,6 +303,7 @@ const idclass_t dvb_network_dvbs_class =
   .ic_class      = "dvb_network_dvbs",
   .ic_caption    = N_("DVB-S Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(1),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -334,6 +337,7 @@ const idclass_t dvb_network_atsc_t_class =
   .ic_class      = "dvb_network_atsc_t",
   .ic_caption    = N_("ATSC-T Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -357,6 +361,7 @@ const idclass_t dvb_network_atsc_c_class =
   .ic_class      = "dvb_network_atsc_c",
   .ic_caption    = N_("ATSC-C Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -380,6 +385,7 @@ const idclass_t dvb_network_cablecard_class =
   .ic_class      = "dvb_network_cablecard",
   .ic_caption    = N_("CableCARD Network"),
   .ic_properties = (const property_t[]){
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {}
   }
 };
@@ -390,6 +396,7 @@ const idclass_t dvb_network_isdb_t_class =
   .ic_class      = "dvb_network_isdb_t",
   .ic_caption    = N_("ISDB-T Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -413,6 +420,7 @@ const idclass_t dvb_network_isdb_c_class =
   .ic_class      = "dvb_network_isdb_c",
   .ic_caption    = N_("ISDB-C Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -436,6 +444,7 @@ const idclass_t dvb_network_isdb_s_class =
   .ic_class      = "dvb_network_isdb_s",
   .ic_caption    = N_("ISDB-S Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -459,6 +468,7 @@ const idclass_t dvb_network_dtmb_class =
   .ic_class      = "dvb_network_dtmb",
   .ic_caption    = N_("DTMB Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -482,6 +492,7 @@ const idclass_t dvb_network_dab_class =
   .ic_class      = "dvb_network_dab",
   .ic_caption    = N_("DAB Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -508,6 +519,36 @@ const idclass_t dvb_network_sdr_class =
   .ic_class      = "dvb_network_sdr",
   .ic_caption    = N_("SDR Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(1),
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_fm",
+      .name     = N_("Search FM"),
+      .desc     = N_("A scan of the network looks for stations in the FM "
+                     "band, 87.5 to 108 MHz."),
+      .off      = offsetof(dvb_network_t, ln_sdr_fm),
+      .def.i    = 1,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_dab",
+      .name     = N_("Search DAB"),
+      .desc     = N_("A scan of the network looks for ensembles in the DAB "
+                     "blocks of band III, 5A to 13F."),
+      .off      = offsetof(dvb_network_t, ln_sdr_dab),
+      .def.i    = 1,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_am",
+      .name     = N_("Search AM"),
+      .desc     = N_("A scan of the network looks for AM stations on long, "
+                     "medium and short wave, up to 26 MHz (a radio that "
+                     "samples its antenna directly, and an antenna for "
+                     "these waves)."),
+      .off      = offsetof(dvb_network_t, ln_sdr_am),
+      .def.i    = 0,
+    },
     {}
   }
 };
@@ -1193,6 +1234,166 @@ dvb_network_create_service
   return s;
 }
 
+/* **************************************************************************
+ * SDR networks: the windows of the spectrum a radio is tuned to
+ * *************************************************************************/
+
+#if ENABLE_SDR
+/* A radio delivers two megahertz at once. The bands are gone through in
+ * windows 1.6 MHz apart (the edges of a window are left out), and a carrier
+ * is received in the window of that grid it lies in - so the carriers a scan
+ * found in one window are received together. A DAB block is received in the
+ * middle of its window. */
+#define SDR_WINDOW_STEP 1600000
+#define SDR_FM_FIRST    88300000    /* 87.5 to 108 MHz: 13 windows */
+#define SDR_FM_WINDOWS  13
+#define SDR_AM_FIRST    1000000     /* 0.2 to 25.8 MHz: 16 windows */
+#define SDR_AM_WINDOWS  16
+#define SDR_DAB_FROM    170000000
+
+/* the middles of the DAB blocks of band III, 5A to 13F, in kHz */
+static const uint32_t sdr_dab_blocks[] = {
+  174928, 176640, 178352, 180064, 181936, 183648, 185360, 187072, 188928, 190640,
+  192352, 194064, 195936, 197648, 199360, 201072, 202928, 204640, 206352, 208064,
+  209936, 211648, 213360, 215072, 216928, 218640, 220352, 222064, 223936, 225648,
+  227360, 229072, 230784, 232496, 234208, 235776, 237488, 239200,
+};
+
+/* within this of the middle of a DAB block a frequency is that block: a
+ * carrier made by hand a little off it gets no window of its own, which
+ * would cover the block again and find its ensemble twice (the blocks are
+ * 1.568 MHz apart at least) */
+#define SDR_DAB_SNAP    780000
+
+uint32_t
+dvb_network_sdr_centre ( uint32_t freq )
+{
+  int64_t first, k;
+  size_t i;
+
+  if (freq >= SDR_DAB_FROM) {
+    for (i = 0; i < ARRAY_SIZE(sdr_dab_blocks); i++)
+      if (llabs((int64_t)freq - (int64_t)sdr_dab_blocks[i] * 1000) < SDR_DAB_SNAP)
+        return sdr_dab_blocks[i] * 1000;
+    return freq;
+  }
+  first = freq >= 30000000 ? SDR_FM_FIRST : SDR_AM_FIRST;
+  k = ((int64_t)freq - first + (freq >= first ? SDR_WINDOW_STEP / 2 : -SDR_WINDOW_STEP / 2)) /
+      SDR_WINDOW_STEP;
+  if (first + k * SDR_WINDOW_STEP < SDR_AM_FIRST)
+    k = (SDR_AM_FIRST - first) / SDR_WINDOW_STEP;
+  return (uint32_t)(first + k * SDR_WINDOW_STEP);
+}
+
+mpegts_mux_t *
+dvb_network_sdr_window ( dvb_network_t *ln, uint32_t freq, int create )
+{
+  const uint32_t centre = dvb_network_sdr_centre(freq);
+  mpegts_mux_t *mm;
+  dvb_mux_t *lm;
+  htsmsg_t *conf;
+
+  LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link) {
+    lm = (dvb_mux_t *)mm;
+    if (lm->lm_sdr_window && lm->lm_tuning.dmc_fe_freq == centre)
+      return mm;
+  }
+  if (!create)
+    return NULL;
+  conf = htsmsg_create_map();
+  htsmsg_add_u32(conf, "frequency", centre);
+  htsmsg_add_bool(conf, "sdr_window", 1);
+  htsmsg_add_s32(conf, "epg", MM_EPG_DISABLE);
+  lm = dvb_mux_create0(ln, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE, NULL, NULL, conf);
+  htsmsg_destroy(conf);
+  if (lm == NULL)
+    return NULL;
+  /* (new, it is scanned at once: its probe finds the carriers in it) */
+  mm = mpegts_mux_post_create((mpegts_mux_t *)lm);
+  idnode_changed(&mm->mm_id);
+  return mm;
+}
+
+/* a scan of the network: the windows of its bands (made where they are not
+ * there yet) and its carriers - a window finds what is in it, a carrier that
+ * is not found any more is tried itself */
+/* whether a window centre is one of a band that is not searched (a window
+ * of no band - for a carrier made by hand - is not) */
+static int
+dvb_network_sdr_band_off ( dvb_network_t *ln, uint32_t centre )
+{
+  size_t i;
+
+  for (i = 0; !ln->ln_sdr_fm && i < SDR_FM_WINDOWS; i++)
+    if (dvb_network_sdr_centre(SDR_FM_FIRST + i * SDR_WINDOW_STEP) == centre)
+      return 1;
+  for (i = 0; !ln->ln_sdr_dab && i < ARRAY_SIZE(sdr_dab_blocks); i++)
+    if (dvb_network_sdr_centre(sdr_dab_blocks[i] * 1000) == centre)
+      return 1;
+  for (i = 0; !ln->ln_sdr_am && i < SDR_AM_WINDOWS; i++)
+    if (dvb_network_sdr_centre(SDR_AM_FIRST + i * SDR_WINDOW_STEP) == centre)
+      return 1;
+  return 0;
+}
+
+static void
+dvb_network_sdr_scan ( mpegts_network_t *mn )
+{
+  dvb_network_t *ln = (dvb_network_t *)mn;
+  mpegts_mux_t *mm, *root;
+  dvb_mux_t *lm;
+  size_t i;
+
+  for (i = 0; ln->ln_sdr_fm && i < SDR_FM_WINDOWS; i++)
+    dvb_network_sdr_window(ln, SDR_FM_FIRST + i * SDR_WINDOW_STEP, 1);
+  for (i = 0; ln->ln_sdr_dab && i < ARRAY_SIZE(sdr_dab_blocks); i++)
+    dvb_network_sdr_window(ln, sdr_dab_blocks[i] * 1000, 1);
+  for (i = 0; ln->ln_sdr_am && i < SDR_AM_WINDOWS; i++)
+    dvb_network_sdr_window(ln, SDR_AM_FIRST + i * SDR_WINDOW_STEP, 1);
+  /* not the windows of a band switched off since they were made, nor what
+   * is in them (they are hidden: the user cannot stop them otherwise) */
+  LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
+    root = mpegts_submux_root(mm);
+    lm = (dvb_mux_t *)root;
+    if (idnode_is_instance(&root->mm_id, &dvb_mux_sdr_class) && lm->lm_sdr_window &&
+        dvb_network_sdr_band_off(ln, lm->lm_tuning.dmc_fe_freq))
+      continue;
+    mpegts_mux_scan_state_set(mm, MM_SCAN_STATE_PEND);
+  }
+}
+
+/* a mux made in an SDR network by hand is a carrier: a frequency, and
+ * nothing said of what is there. Its window is its parent already (the
+ * carriers of a window are its sub-muxes), its chain comes when the probe of
+ * the window finds something at its frequency */
+static void
+dvb_network_sdr_carrier ( dvb_network_t *ln, dvb_mux_t *lm )
+{
+  mpegts_mux_t *mm = (mpegts_mux_t *)lm;
+  mpegts_mux_t *window;
+  char ubuf[UUID_HEX_SIZE];
+
+  if (lm->lm_sdr_window || mpegts_mux_is_submux(mm) ||
+      (mm->mm_sub_parent && mm->mm_sub_parent[0]) || lm->lm_tuning.dmc_fe_freq == 0)
+    return;
+  /* a DAB carrier is its block: at its middle, as its window and the chain
+   * the probe of the window finds there */
+  if (lm->lm_tuning.dmc_fe_freq >= SDR_DAB_FROM &&
+      dvb_network_sdr_centre(lm->lm_tuning.dmc_fe_freq) != lm->lm_tuning.dmc_fe_freq) {
+    tvhinfo(LS_MPEGTS, "%s - a DAB carrier at %u kHz is taken as its block at %u kHz",
+            mm->mm_nicename, lm->lm_tuning.dmc_fe_freq / 1000,
+            dvb_network_sdr_centre(lm->lm_tuning.dmc_fe_freq) / 1000);
+    lm->lm_tuning.dmc_fe_freq = dvb_network_sdr_centre(lm->lm_tuning.dmc_fe_freq);
+    mpegts_mux_update_nice_name(mm);
+  }
+  window = dvb_network_sdr_window(ln, lm->lm_tuning.dmc_fe_freq, 1);
+  if (window == NULL)
+    return;
+  free(mm->mm_sub_parent);
+  mm->mm_sub_parent = strdup(idnode_uuid_as_str(&window->mm_id, ubuf));
+}
+#endif
+
 static mpegts_mux_t *
 dvb_network_mux_create2
   ( mpegts_network_t *mn, htsmsg_t *conf )
@@ -1201,6 +1402,10 @@ dvb_network_mux_create2
   dvb_mux_t *mm;
   mm = dvb_mux_create0(ln, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE,
                        NULL, NULL, conf);
+#if ENABLE_SDR
+  if (mm && ln->ln_type == DVB_TYPE_SDR)
+    dvb_network_sdr_carrier(ln, mm);
+#endif
   return mpegts_mux_post_create((mpegts_mux_t *)mm);
 }
 
@@ -1224,6 +1429,8 @@ dvb_network_create0
   ln = tvh_calloc(1, sizeof(dvb_network_t));
   ln->ln_type = dvb_fe_type_by_network_class(idc);
   assert(ln->ln_type != DVB_TYPE_NONE);
+  /* (of an SDR network: the bands a scan looks through, unless it says) */
+  ln->ln_sdr_fm = ln->ln_sdr_dab = 1;
 
   /* Create */
   if (!(ln = (dvb_network_t*)mpegts_network_create0((void*)ln,
@@ -1236,6 +1443,10 @@ dvb_network_create0
   ln->mn_config_save    = dvb_network_config_save;
   ln->mn_mux_class      = dvb_network_mux_class;
   ln->mn_mux_create2    = dvb_network_mux_create2;
+#if ENABLE_SDR
+  if (ln->ln_type == DVB_TYPE_SDR)
+    ln->mn_scan         = dvb_network_sdr_scan;
+#endif
 
   /* No config */
   if (!conf)

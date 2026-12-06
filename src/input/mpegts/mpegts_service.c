@@ -722,6 +722,12 @@ mpegts_service_channel_number ( service_t *s )
   return r;
 }
 
+/*
+ * A service of a sub-mux whose stream does not name it (no SDT: a radio
+ * station RDS names not) is called as its sub-mux is, with its service id
+ * when other services of the sub-mux have no name either. Not saved as its
+ * service name: the SDT name is taken when one comes.
+ */
 static const char *
 mpegts_service_channel_name ( service_t *s )
 {

@@ -247,6 +247,8 @@ api_mpegts_mux_grid
     if (hide && !mn->mn_enabled) continue;
     LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
       if (hide == 2 && !mm->mm_is_enabled(mm)) continue;
+      /* (the windows a radio is tuned to for its carriers) */
+      if (mm->mm_hidden) continue;
       idnode_set_add(ins, (idnode_t*)mm, &conf->filter, perm->aa_lang_ui);
     }
   }

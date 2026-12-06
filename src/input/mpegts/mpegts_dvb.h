@@ -30,6 +30,14 @@ typedef struct dvb_network
   dvb_fe_type_t ln_type;
 
   /*
+   * A network of software defined radios: the bands a scan of the network
+   * looks through for carriers
+   */
+  int           ln_sdr_fm;
+  int           ln_sdr_dab;
+  int           ln_sdr_am;
+
+  /*
    * A PAT or SDT with transport stream ID 0 is a real one for every mux of
    * the network (as the option of a mux)
    */
@@ -62,6 +70,27 @@ typedef struct dvb_mux
    * A scan decides by it whether the transponder is tuned for its BBFrames
    */
   int            lm_matype;
+
+  /*
+   * A scan tuned the transponder for its BBFrames on that MATYPE and its
+   * frames were not looked at yet (lm_frames_trial: 0x100 | that MATYPE):
+   * the tuner reads the MATYPE once, as it locks, and may read what is not
+   * there yet. The frames confirm it - then it is kept and saved - or take
+   * it back.
+   * lm_frames_refuted: they took it back; the scan that follows does not
+   * go by the MATYPE of the tuner
+   */
+  int            lm_frames_trial;
+  int            lm_frames_refuted;
+
+  /*
+   * A mux of an SDR network is a carrier - an FM or AM station at its
+   * frequency, a DAB block - or, this set, a window of the spectrum: what a
+   * radio is tuned to and delivers the samples of. The carriers in a window
+   * are its sub-muxes; the windows are made as they are needed and shown
+   * nowhere (mm_hidden)
+   */
+  int            lm_sdr_window;
 
   /*
    * Frequencies for Mapping
@@ -150,5 +179,24 @@ dvb_mux_t *dvb_mux_create0
 /* an input stream tuned directly: the tuning of its transponder now, with
  * its own stream id (nothing for other muxes) */
 void dvb_mux_isi_follow ( mpegts_mux_t *mm );
+
+/*
+ * SDR networks: the muxes are the carriers; the windows of the spectrum a
+ * radio is tuned to for them are muxes too, hidden ones
+ */
+/* the middle of the window a carrier at freq (Hz) is received in: a carrier
+ * is of one window, also where the probe of the window next to it sees it
+ * at its edge */
+uint32_t dvb_network_sdr_centre ( uint32_t freq );
+/* ... and that window: found, or made (create) */
+mpegts_mux_t *dvb_network_sdr_window ( dvb_network_t *ln, uint32_t freq, int create );
+/* a carrier whose kind is not known yet - made by hand, a frequency alone,
+ * no chain: nothing tunes it, the probe of its window says what is there.
+ * That window, to be scanned in its place; NULL for any other mux */
+mpegts_mux_t *dvb_mux_sdr_scan_through ( mpegts_mux_t *mm );
+/* the frequency of what a chain receives in a window with its middle at
+ * centre: where its first stage says ("khz=<n>" in its address), else the
+ * middle */
+uint32_t dvb_mux_sdr_chain_freq ( const char *chain, uint32_t centre );
 
 #endif /* __TVH_MPEGTS_DVB_H__ */

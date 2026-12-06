@@ -360,6 +360,7 @@ struct streaming_queue {
 
   size_t      sq_maxsize;  /* Max queue size (bytes) */
   size_t      sq_size;     /* Actual queue size (bytes) - only data */
+  size_t      sq_dropped;  /* messages dropped over sq_maxsize (_init_ctrl) */
 
   struct streaming_message_queue sq_queue;
 
@@ -432,6 +433,10 @@ void streaming_target_init(streaming_target_t *st,
 			   int reject_filter);
 
 void streaming_queue_init
+  (streaming_queue_t *sq, int reject_filter, size_t maxsize);
+/* the same, but over maxsize only packets and repeated status messages are
+ * dropped (counted in sq_dropped), control messages always queued */
+void streaming_queue_init_ctrl
   (streaming_queue_t *sq, int reject_filter, size_t maxsize);
 
 void streaming_queue_clear(struct streaming_message_queue *q);
