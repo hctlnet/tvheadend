@@ -20,6 +20,7 @@
 #include "tvheadend.h"
 #include "streaming.h"
 #include "globalheaders.h"
+#include "service.h"
 
 typedef struct globalheaders {
   streaming_target_t gh_input;
@@ -31,6 +32,11 @@ typedef struct globalheaders {
   streaming_start_t *gh_ss;
 
   int gh_passthru;
+
+  int64_t gh_early;     /* start without audio/video after this long (0 = never) */
+  int64_t gh_start_time;
+  int gh_av_held;       /* audio/video packets in gh_holdq */
+  int gh_status;        /* of the last SMT_SERVICE_STATUS (TSS_*) */
 
 } globalheaders_t;
 
@@ -273,7 +279,46 @@ static void
 gh_start(globalheaders_t *gh, streaming_message_t *sm)
 {
   gh->gh_ss = streaming_start_copy(sm->sm_data);
+  gh->gh_start_time = mclk();
+  gh->gh_av_held = 0;
   streaming_msg_free(sm);
+}
+
+/**
+ * Early start due: no audio/video came within gh_early after the start
+ */
+static inline int
+gh_early_due(globalheaders_t *gh)
+{
+  /* for a service that cannot be descrambled (no key yet, no
+   * descrambler): a clear one holds its audio and video in tsfix until
+   * the first I-frame, which may take longer than gh_early */
+  return gh->gh_early && gh->gh_ss && !gh->gh_av_held &&
+         (gh->gh_status & (TSS_NO_ACCESS | TSS_NO_DESCRAMBLER)) &&
+         mclk() - gh->gh_start_time >= gh->gh_early;
+}
+
+/**
+ * Send the start and the held packets, then pass everything on
+ */
+static void
+gh_release(globalheaders_t *gh)
+{
+  streaming_message_t *sm;
+  th_pkt_t *pkt;
+
+  sm = streaming_msg_create_data(SMT_START,
+				 streaming_start_copy(gh->gh_ss));
+  streaming_target_deliver2(gh->gh_output, sm);
+
+  while((pkt = pktref_get_first(&gh->gh_holdq)) != NULL) {
+    if (pkt->pkt_payload) {
+      sm = streaming_msg_create_pkt(pkt);
+      streaming_target_deliver2(gh->gh_output, sm);
+    }
+    pkt_ref_dec(pkt);
+  }
+  gh->gh_passthru = 1;
 }
 
 
@@ -308,26 +353,22 @@ gh_hold(globalheaders_t *gh, streaming_message_t *sm)
 
     streaming_msg_free(sm);
 
-    if(!gh_is_audiovideo(ssc->es_type))
+    if(!gh_is_audiovideo(ssc->es_type)) {
+      /* no audio/video at all yet (scrambled, no key): the other streams
+       * (AIT, teletext) start anyway when the subscriber asked for it */
+      if(gh_early_due(gh)) {
+        tvhdebug(LS_GLOBALHEADERS, "gh start without audio/video");
+        gh_release(gh);
+      }
       break;
+    }
+    gh->gh_av_held++;
 
     if(!headers_complete(gh))
       break;
 
-    // Send our modified start
-    sm = streaming_msg_create_data(SMT_START,
-				   streaming_start_copy(gh->gh_ss));
-    streaming_target_deliver2(gh->gh_output, sm);
-
-    // Send all pending packets
-    while((pkt = pktref_get_first(&gh->gh_holdq)) != NULL) {
-      if (pkt->pkt_payload) {
-        sm = streaming_msg_create_pkt(pkt);
-        streaming_target_deliver2(gh->gh_output, sm);
-      }
-      pkt_ref_dec(pkt);
-    }
-    gh->gh_passthru = 1;
+    // Send our modified start and all pending packets
+    gh_release(gh);
     break;
 
   case SMT_START:
@@ -341,10 +382,18 @@ gh_hold(globalheaders_t *gh, streaming_message_t *sm)
     streaming_msg_free(sm);
     break;
 
-  case SMT_GRACE:
-  case SMT_EXIT:
   case SMT_SERVICE_STATUS:
   case SMT_SIGNAL_STATUS:
+    if (sm->sm_type == SMT_SERVICE_STATUS)
+      gh->gh_status = sm->sm_code;
+    /* they come every second: the early start also when no packet does */
+    if(gh_early_due(gh)) {
+      tvhdebug(LS_GLOBALHEADERS, "gh start without audio/video (status)");
+      gh_release(gh);
+    }
+    // FALLTHRU
+  case SMT_GRACE:
+  case SMT_EXIT:
   case SMT_DESCRAMBLE_INFO:
   case SMT_NOSTART:
   case SMT_NOSTART_WARN:
@@ -374,13 +423,20 @@ gh_pass(globalheaders_t *gh, streaming_message_t *sm)
     gh_start(gh, sm);
     break;
 
+  case SMT_SERVICE_STATUS:
+    /* (the last status in every mode: the next start asks it, gh_early_due
+     * - the service tells it only when it changes, not at a restart of its
+     * streams) */
+    gh->gh_status = sm->sm_code;
+    streaming_target_deliver2(gh->gh_output, sm);
+    break;
+
   case SMT_STOP:
     gh->gh_passthru = 0;
     gh_flush(gh);
     // FALLTHRU
   case SMT_GRACE:
   case SMT_EXIT:
-  case SMT_SERVICE_STATUS:
   case SMT_SIGNAL_STATUS:
   case SMT_DESCRAMBLE_INFO:
   case SMT_NOSTART:
@@ -444,6 +500,17 @@ globalheaders_create(streaming_target_t *output)
   gh->gh_output = output;
   streaming_target_init(&gh->gh_input, &globalheaders_input_ops, gh, 0);
   return &gh->gh_input;
+}
+
+
+/**
+ *
+ */
+void
+globalheaders_early_start(streaming_target_t *pad, int ms)
+{
+  globalheaders_t *gh = (globalheaders_t *)pad;
+  gh->gh_early = ms > 0 ? ms2mono(ms) : 0;
 }
 
 
