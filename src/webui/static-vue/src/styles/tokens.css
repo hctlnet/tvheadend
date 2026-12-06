@@ -33,6 +33,9 @@
 
   /* Light — default theme */
   --tvh-primary: #2563eb;
+  /* the ring and the bar of what has the keyboard focus (used by the
+   * components since long, defined only now): the primary colour */
+  --tvh-focus: var(--tvh-primary);
   --tvh-bg-page: #f8fafc;
   --tvh-bg-surface: #ffffff;
   --tvh-border: #e2e8f0;
@@ -152,6 +155,7 @@
    */
 
   --tvh-primary: #60a5fa;
+  --tvh-focus: var(--tvh-primary);
   --tvh-bg-page: #0f141a;
   --tvh-bg-surface: #171d25;
   --tvh-border: #29313b;
@@ -213,6 +217,7 @@
   --tvh-row-height: 45px;
 
   --tvh-primary: #4d9aff;
+  --tvh-focus: var(--tvh-primary);
   --tvh-bg-page: #000000;
   --tvh-bg-surface: #1a1a1a;
   --tvh-border: #ffffff;

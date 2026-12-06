@@ -5,8 +5,9 @@
  * DvbInputsLayout — the L3 tab strip under Configuration → DVB Inputs.
  * Verifies the per-tab gates, which mirror ExtJS:
  *   - `tvadapters` capability gates ONLY the TV adapters tab
- *     (tvheadend.js:1154). Networks / Muxes / Services are input-type-
- *     agnostic (IPTV uses them too) and stay visible regardless.
+ *     (tvheadend.js:1154). Tree / Networks / Muxes / Services are
+ *     input-type-agnostic (IPTV uses them too) and stay visible
+ *     regardless.
  *   - Mux Schedulers is Expert-only (mpegts.js:429).
  *
  * PageTabs is stubbed so we inspect its `tabs` prop directly.
@@ -61,6 +62,7 @@ describe('DvbInputsLayout — L3 tab gates', () => {
   it('hides TV adapters without the tvadapters capability, keeps the rest', () => {
     const l = labels(mountWith({ level: 'expert', capabilities: [] }))
     expect(l).not.toContain('TV adapters')
+    expect(l).toContain('Tree')
     expect(l).toContain('Networks')
     expect(l).toContain('Muxes')
     expect(l).toContain('Services')
@@ -72,10 +74,16 @@ describe('DvbInputsLayout — L3 tab gates', () => {
     ).toContain('TV adapters')
   })
 
-  /* === Networks / Muxes / Services are never gated === */
-  it('keeps Networks/Muxes/Services at any level, with or without capability', () => {
+  /* === Tree / Networks / Muxes / Services are never gated === */
+  it('keeps Tree/Networks/Muxes/Services at any level, with or without capability', () => {
     const l = labels(mountWith({ level: 'basic', capabilities: [] }))
-    expect(l).toEqual(expect.arrayContaining(['Networks', 'Muxes', 'Services']))
+    expect(l).toEqual(['Tree', 'Networks', 'Muxes', 'Services'])
+  })
+
+  it('has the tree before the three lists, between the adapters and the schedulers', () => {
+    expect(labels(mountWith({ level: 'expert', capabilities: ['tvadapters'] }))).toEqual([
+      'TV adapters', 'Tree', 'Networks', 'Muxes', 'Services', 'Mux Schedulers',
+    ])
   })
 
   /* === Mux Schedulers is Expert-only === */
