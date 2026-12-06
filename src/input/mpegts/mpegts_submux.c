@@ -107,6 +107,7 @@ struct mpegts_submux {
   int64_t                sm_delivers_since; /* atomic */
   int64_t                sm_out_since;      /* atomic */
   decap_host_t           sm_host;          /* what its stages are given: the host, and what it knows of this sub-mux */
+  tvh_uuid_t             sm_mux_uuid;      /* the sub-mux: for what its last stage has beside its stream */
   /* how a stage of the chain receives - one that demodulates what a radio
    * delivers: the thread asks it twice a second, the monitor shows what it
    * said the way a tuner's values are shown */
@@ -1103,6 +1104,15 @@ submux_host_info ( void *ctx, const char *key, char *buf, size_t len )
   return 1;
 }
 
+/* (the thread that feeds the stages) */
+static void
+submux_side ( void *opaque, const decap_side_t *side )
+{
+  const mpegts_submux_t *sm = opaque;
+
+  mpegts_logo_side(&sm->sm_mux_uuid, side);
+}
+
 /* the stages of the chain of mm, opened, from an input of this kind;
  * 0, else the log says what is wrong with the chain */
 static int
@@ -1149,6 +1159,12 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
       sm->sm_signal_link = i;
     if (DECAP_STAGE_HAS(l->sl_stage, stats))
       sm->sm_stats_any = 1;
+  }
+  /* what the last stage has beside its stream: the logos of the services
+   * of the TS it makes */
+  if (n > 0 && DECAP_STAGE_HAS(sm->sm_links[n - 1].sl_stage, side)) {
+    sm->sm_mux_uuid = mm->mm_id.in_uuid;
+    sm->sm_links[n - 1].sl_stage->side(sm->sm_links[n - 1].sl_inst, submux_side, sm);
   }
   return 0;
 }

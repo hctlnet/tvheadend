@@ -700,6 +700,7 @@ struct mpegts_service
   time_t   s_dvb_created;
   time_t   s_dvb_last_seen;
   time_t   s_dvb_check_seen;
+  char    *s_stream_logo;                   // the file of the station logo its stream sent (mpegts_logo.c)
 
   /*
    * EIT/EPG control
@@ -1345,10 +1346,15 @@ mpegts_mux_t *mpegts_submux_child
   for ((sub) = mpegts_submux_child((parent), NULL); (sub) != NULL; \
        (sub) = mpegts_submux_child((parent), (sub)))
 
+#if ENABLE_DECAP
+/* station logos a stream sends (mpegts_logo.c): the logo of a service as
+ * the icon of its channels (NULL: none, or not to be used); the file of a
+ * service that is deleted with its configuration */
+const char *mpegts_logo_service_icon ( mpegts_service_t *ms );
+void mpegts_logo_service_delete ( mpegts_service_t *ms );
 /* an input stream of a multistream transponder: a sub-mux of the transponder
  * with the chain "bbf-ts stream=<n>" - also tuned directly, by a tuner that
  * picks the stream itself. Its stream, -1 for another mux */
-#if ENABLE_DECAP
 int  mpegts_submux_isi ( const mpegts_mux_t *mm );
 /* the service of its parent a sub-mux is carried in, NULL: none, or it is
  * not there */

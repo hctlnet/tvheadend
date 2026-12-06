@@ -399,6 +399,17 @@ const idclass_t mpegts_service_class =
       .off      = offsetof(mpegts_service_t, s_dvb_forcecaid),
       .opts     = PO_EXPERT | PO_HEXA,
     },
+#if ENABLE_DECAP
+    {
+      .type     = PT_STR,
+      .id       = "stream_logo",
+      .name     = N_("Station logo from the stream"),
+      .desc     = N_("The file of the station logo the stream sent for "
+                     "this service."),
+      .off      = offsetof(mpegts_service_t, s_stream_logo),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
+    },
+#endif
     {
       .type     = PT_INT,
       .id       = "pts_shift",
@@ -808,6 +819,12 @@ mpegts_picon_mux_isvalid(dvb_mux_t *mux, int orbital_position)
 static const char *
 mpegts_service_channel_icon ( service_t *s )
 {
+#if ENABLE_DECAP
+  /* the logo its stream sent */
+  const char *logo = mpegts_logo_service_icon((mpegts_service_t *)s);
+  if (logo)
+    return logo;
+#endif
   /* DVB? */
 #if ENABLE_MPEGTS_DVB
   mpegts_service_t *ms = (mpegts_service_t*)s;
@@ -940,6 +957,7 @@ mpegts_service_unref ( service_t *t )
   free(ms->s_dvb_provider);
   free(ms->s_dvb_cridauth);
   free(ms->s_dvb_charset);
+  free(ms->s_stream_logo);
   free(ms->s_pmt_streams);
 }
 
@@ -951,6 +969,11 @@ mpegts_service_delete ( service_t *t, int delconf )
 
   if (mm)
     idnode_changed(&mm->mm_id);
+
+#if ENABLE_DECAP
+  if (delconf)
+    mpegts_logo_service_delete(ms);
+#endif
 
   /* Free memory */
   if (t->s_type == STYPE_STD)

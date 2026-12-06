@@ -94,4 +94,8 @@ void mpegts_decap_pmt_stream
  * is unpacked from them is carried in it), 0: none, or more than one */
 uint16_t mpegts_decap_service_of_pids ( mpegts_mux_t *mm, const uint16_t *pids, int n );
 
+/* station logos a stream sends (mpegts_logo.c): what the last stage of a
+ * sub-mux has beside its stream, from the thread that feeds it */
+void mpegts_logo_side ( const tvh_uuid_t *mux, const decap_side_t *side );
+
 #endif /* __TVH_MPEGTS_DECAP_H__ */

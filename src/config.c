@@ -2117,6 +2117,7 @@ config_boot
   config.local_ip = tvh_strdup("");
   config.local_port = 0;
   config.page_size_ui = 50;
+  config.stream_logo = STREAM_LOGO_UNSET;
 
   /* Generate default */
   if (!path)
@@ -2460,6 +2461,19 @@ config_class_piconscheme_list ( void *o, const char *lang )
   };
   return strtab2htsmsg(tab, 1, lang);
 }
+
+#if ENABLE_DECAP
+static htsmsg_t *
+config_class_stream_logo_list ( void *o, const char *lang )
+{
+  static const struct strtab tab[] = {
+    { N_("Don't update"),        STREAM_LOGO_OFF },
+    { N_("Update when not set"), STREAM_LOGO_UNSET },
+    { N_("Always update"),       STREAM_LOGO_ALWAYS },
+  };
+  return strtab2htsmsg(tab, 1, lang);
+}
+#endif
 
 static htsmsg_t *
 config_class_http_auth_list ( void *o, const char *lang )
@@ -2875,6 +2889,21 @@ const idclass_t config_class = {
       .opts   = PO_ADVANCED | PO_DOC_NLIST,
       .group  = 4,
     },
+#if ENABLE_DECAP
+    {
+      .type   = PT_INT,
+      .id     = "stream_logo",
+      .name   = N_("Station logos from the stream"),
+      .desc   = N_("Some streams send the logos of their stations (a "
+                   "DAB ensemble, a DVB-NIP stream). Use them as channel "
+                   "icons: never, for channels that have no icon, or "
+                   "always (a logo replaces the icon a channel has)."),
+      .list   = config_class_stream_logo_list,
+      .off    = offsetof(config_t, stream_logo),
+      .opts   = PO_ADVANCED,
+      .group  = 4,
+    },
+#endif
     {
       .type   = PT_STR,
       .id     = "http_server_name",

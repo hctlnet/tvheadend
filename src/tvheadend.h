@@ -111,6 +111,11 @@ extern int tvheadend_htsp_port;
 #define PICON_STANDARD   0
 #define PICON_ISVCTYPE   1
 
+/* station logos a stream sends as channel icons (config.stream_logo) */
+#define STREAM_LOGO_OFF     0
+#define STREAM_LOGO_UNSET   1   /* for channels that have no icon */
+#define STREAM_LOGO_ALWAYS  2
+
 /*
  * timer support functions
  */
