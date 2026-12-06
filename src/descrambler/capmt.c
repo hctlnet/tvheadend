@@ -689,8 +689,18 @@ capmt_write_msg(capmt_t *capmt, int adapter, int sid, const uint8_t *buf, size_t
       caclient_set_status((caclient_t *)capmt,
                           fd >= 0 ? CACLIENT_STATUS_CONNECTED :
                                     CACLIENT_STATUS_READY);
-      if (fd >= 0)
+      if (fd >= 0) {
         capmt_notify_server(capmt, NULL, 1);
+        /* a new connection of the network protocol: its greeting is at the
+         * head of the queue (capmt_connect) and the list of the services
+         * behind it. The message this was called for - taken off the queue
+         * before - is of the connection that is gone: ECM data for a
+         * filter set there, a CA PMT the list replaces. It does not go
+         * out, least of all before the greeting (the server would read it
+         * with the protocol version of no greeting) */
+        if (capmt_oscam_netproto(capmt))
+          return 0;
+      }
     }
   } else {  // standard old capmt mode
     i = 0;
@@ -749,6 +759,8 @@ capmt_queue_msg
    const uint8_t *buf, size_t len, int flags)
 {
   capmt_message_t *msg, *msg2;
+
+  lock_assert(&capmt->capmt_mutex);
 
   if (flags & CAPMT_MSG_CLEAR) {
     for (msg = TAILQ_FIRST(&capmt->capmt_writeq); msg; msg = msg2) {
@@ -1014,8 +1026,11 @@ capmt_send_client_info(capmt_t *capmt)
     len = sizeof(buf) - 7 - 1;
   buf[6] = len;
 
+  /* (from capmt_connect(), which runs without the lock) */
+  tvh_mutex_lock(&capmt->capmt_mutex);
   capmt_queue_msg(capmt, 0, 0, (uint8_t *)&buf, len + 7,
                   CAPMT_MSG_FAST|CAPMT_MSG_NODUP|CAPMT_MSG_HELLO);
+  tvh_mutex_unlock(&capmt->capmt_mutex);
 }
 
 static void
@@ -1166,10 +1181,12 @@ end:
 static void
 capmt_notify_server(capmt_t *capmt, capmt_service_t *ct, int force)
 {
-  /* flush out the greeting */
-  if (capmt_oscam_netproto(capmt))
-    capmt_flush_queue(capmt, 0);
-
+  /* (the queue goes out from the capmt thread only, which each queued
+   * message wakes: the greeting first, it is at the head - also on a
+   * connection made anew while a message was written, capmt_write_msg.
+   * Written from here, under global_lock, a dead socket was connected
+   * anew with a 2 s timeout, and two threads wrote the queue in an order
+   * of their own) */
   tvh_mutex_lock(&capmt->capmt_mutex);
   if (capmt_oscam_new(capmt)) {
     if (!LIST_EMPTY(&capmt->capmt_services))
