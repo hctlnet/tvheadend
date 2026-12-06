@@ -133,6 +133,9 @@ struct linuxdvb_frontend
   int                       lfe_status2;
   int                       lfe_ioctls;
   int                       lfe_nodata;
+  int                       lfe_nodata_hold;    /* Neumo: the tuner has no lock (it searches anew): the
+                                                 * input thread expects no data and waits for the first
+                                                 * of them again from its next lock */
   int64_t                   lfe_search_failed;  /* Neumo: mclk() since the search has not locked */
   int                       lfe_search_status;  /* the status seen then */
   int                       lfe_search_fails;   /* Neumo: searches that ended without the carrier */
@@ -158,6 +161,7 @@ struct linuxdvb_frontend
   uint32_t                  lfe_sig_multiplier;
   uint32_t                  lfe_snr_multiplier;
   uint32_t                  lfe_grace_period;
+  uint32_t                  lfe_narrow_grace;   /* Neumo: seconds a scan of a narrow carrier gets on top */
 
   /*
    * Neumo DVB driver support

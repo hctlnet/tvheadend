@@ -567,6 +567,19 @@ mpegts_mux_class_scan_result_enum ( void *p, const char *lang )
   return strtab2htsmsg(scan_result_tab, 1, lang);
 }
 
+static struct strtab
+scan_lock_tab[] = {
+  { N_("NONE"), MM_SCAN_LOCK_NONE },
+  { N_("NO"),   MM_SCAN_LOCK_NO   },
+  { N_("YES"),  MM_SCAN_LOCK_YES  },
+};
+
+static htsmsg_t *
+mpegts_mux_class_scan_lock_enum ( void *p, const char *lang )
+{
+  return strtab2htsmsg(scan_lock_tab, 1, lang);
+}
+
 static void
 mpegts_mux_class_enabled_notify ( void *p, const char *lang )
 {
@@ -928,6 +941,64 @@ const idclass_t mpegts_mux_class =
       .desc     = N_("When the mux was successfully scanned."),
       .off      = offsetof(mpegts_mux_t, mm_scan_last_seen),
       .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_TIME,
+      .id       = "scan_tried",
+      .name     = N_("Last tried"),
+      .desc     = N_("When a scan of the mux last ran to its end, "
+                     "with whatever result."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_tried),
+      .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_lock",
+      .name     = N_("Lock at scan"),
+      .desc     = N_("Whether what receives the mux - a tuner, or a stage "
+                     "that demodulates - locked on its signal while the "
+                     "last scan ran. None for a mux nothing receives by "
+                     "itself."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_lock),
+      .opts     = PO_ADVANCED | PO_RDONLY | PO_DOC_NLIST,
+      .list     = mpegts_mux_class_scan_lock_enum,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_signal",
+      .name     = N_("Signal strength at scan"),
+      .desc     = N_("The mean signal strength while the last scan ran, "
+                     "in the unit its scale tells."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_signal),
+      .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_signal_scale",
+      .name     = N_("Scale of the signal strength at scan"),
+      .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
+                     "of a dBm."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_signal_scale),
+      .opts     = PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_snr",
+      .name     = N_("SNR at scan"),
+      .desc     = N_("The mean signal to noise ratio while the last scan "
+                     "ran and the signal was locked on, in the unit its "
+                     "scale tells."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_snr),
+      .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_snr_scale",
+      .name     = N_("Scale of the SNR at scan"),
+      .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
+                     "of a dB."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_snr_scale),
+      .opts     = PO_EXPERT | PO_HIDDEN | PO_RDONLY,
     },
     {}
   }

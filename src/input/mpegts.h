@@ -465,6 +465,28 @@ struct mpegts_mux
 
   time_t                   mm_scan_first;   ///< Time for the first successful scan
   time_t                   mm_scan_last_seen; ///< Time for the last successful scan
+  time_t                   mm_scan_tried;   ///< Time a scan last ran to its end, with whatever result
+
+  /* How the mux was received while its last scan ran: what its receiver - a
+   * tuner, or a stage that demodulates - told of it then, the means over
+   * the scan. Kept to tell a weak carrier from a wrong one later. Nothing
+   * for a mux no receiver tells of itself (a sub-mux that is only unpacked) */
+  int                      mm_scan_lock;          ///< MM_SCAN_LOCK_*
+  int                      mm_scan_signal;        ///< Mean signal strength, by its scale
+  int                      mm_scan_signal_scale;  ///< signal_status_scale_t
+  int                      mm_scan_snr;           ///< Mean SNR while locked, by its scale
+  int                      mm_scan_snr_scale;     ///< signal_status_scale_t
+  /* ... and the samples of the scan that runs, for these means */
+  struct {
+    int     told;       ///< a receiver told of the mux at all
+    int     locked;     ///< ... and had a lock, in a sample at least
+    int64_t signal_sum;
+    int     signal_n;
+    int     signal_scale;
+    int64_t snr_sum;
+    int     snr_n;
+    int     snr_scale;
+  } mm_scan_rx;
 
   mpegts_mux_scan_result_t mm_scan_result;  ///< Result of last scan
   int                      mm_scan_weight;  ///< Scan priority
@@ -1049,6 +1071,18 @@ th_subscription_t *mpegts_mux_find_subscription_by_name(mpegts_mux_t *mm, const 
 void mpegts_mux_unsubscribe_linked(mpegts_input_t *mi, service_t *t);
 
 void mpegts_mux_scan_done ( mpegts_mux_t *mm, const char *buf, int res );
+
+/* whether the receiver of a mux locked while its last scan ran */
+#define MM_SCAN_LOCK_NONE  0   ///< not told: no scan yet, or nothing receives the mux itself
+#define MM_SCAN_LOCK_NO    1
+#define MM_SCAN_LOCK_YES   2
+
+/* a receiver tells how it receives the mux now (the scales: signal_status_scale_t,
+ * unknown for a value it has not); kept while a scan of the mux runs */
+void mpegts_mux_scan_signal
+  ( mpegts_mux_t *mm, int lock, int signal, int signal_scale, int snr, int snr_scale );
+/* the scan is over: the means of what was told */
+void mpegts_mux_scan_signal_done ( mpegts_mux_t *mm );
 
 void mpegts_mux_bouquet_rescan ( const char *src, const char *extra );
 

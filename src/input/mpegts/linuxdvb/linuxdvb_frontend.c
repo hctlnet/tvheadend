@@ -410,6 +410,22 @@ const idclass_t linuxdvb_frontend_dvbs_class =
       .list     = linuxdvb_frontend_dvbs_class_master_enum,
       .off      = offsetof(linuxdvb_frontend_t, lfe_master),
     },
+#if ENABLE_LINUXDVB_NEUMO
+    {
+      .type     = PT_U32,
+      .id       = "narrow_grace",
+      .name     = N_("Extra scan time for narrow carriers (seconds)"),
+      .desc     = N_("A scan of a carrier below 2.5 MBd waits this many "
+                     "seconds longer for the tuner and the tables: the "
+                     "search of such a carrier may take the tuner 10 s "
+                     "and more (a driver of the Neumo kind), and 25 s "
+                     "leave room for a second one. The slave tuners of "
+                     "this tuner use its value."),
+      .opts     = PO_ADVANCED,
+      .def.u32  = 25,
+      .off      = offsetof(linuxdvb_frontend_t, lfe_narrow_grace),
+    },
+#endif
     {
       .id       = "networks",
       .type     = PT_NONE,
@@ -667,6 +683,21 @@ linuxdvb_frontend_get_priority ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags
   return r;
 }
 
+#if ENABLE_LINUXDVB_NEUMO
+/* a carrier a tuner searches long for, and whose data fill the buffers of
+ * a driver slowly: below 2.5 MBd */
+static int
+linuxdvb_frontend_narrow ( mpegts_mux_t *mm )
+{
+  uint32_t sr;
+
+  if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return 0;
+  sr = ((dvb_mux_t *)mm)->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
+  return sr > 0 && sr < 2500000;
+}
+#endif
+
 static int
 linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
 {
@@ -681,13 +712,12 @@ linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
   else
     r = lfe->lfe_satconf ? linuxdvb_satconf_get_grace(lfe->lfe_satconf, mm) : lfe->lfe_grace_period;
 #if ENABLE_LINUXDVB_NEUMO
-  /* a narrow carrier often needs more than one search, each takes 3-5 s
-   * (see linuxdvb_frontend_search_again) */
-  if (mm && lfe->lfe_neumo_supported && lfe->lfe_type == DVB_TYPE_S) {
-    uint32_t sr = ((dvb_mux_t *)mm)->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
-    if (sr > 0 && sr < 2500000)
-      r += 10;
-  }
+  /* a narrow carrier may need a long search, or more than one (see
+   * linuxdvb_frontend_search_again): its scan gets the time set for that
+   * at the tuner - a slave has the value of its master */
+  if (mm && lfe->lfe_neumo_supported && lfe->lfe_type == DVB_TYPE_S &&
+      linuxdvb_frontend_narrow(mm))
+    r += (lfe2 ?: lfe)->lfe_narrow_grace;
 #endif
   return r;
 }
@@ -1858,6 +1888,9 @@ linuxdvb_frontend_monitor ( void *aux )
   streaming_message_t sm;
   service_t *s;
   int logit = 0, retune, e;
+#if ENABLE_LINUXDVB_NEUMO
+  int again;
+#endif
   uint32_t period = MINMAX(lfe->lfe_status_period, 250, 8000);
 #if DVB_VER_ATLEAST(5,10)
   struct dtv_property fe_properties[6];
@@ -1936,6 +1969,27 @@ linuxdvb_frontend_monitor ( void *aux )
   lfe->lfe_status2 = lfe->lfe_status;
   lfe->lfe_status = fe_status;
 
+#if ENABLE_LINUXDVB_NEUMO
+  /* A tuner that had its lock and has none now searches anew - tuned again
+   * here, or by itself -, and such a search may take longer than the input
+   * thread waits for data (up to 15 s for a narrow carrier): no data is no
+   * reason to tune again then, it ended every search before it found the
+   * carrier. The thread expects none (lfe_nodata_hold); a search that
+   * ends without a lock is followed by a new one as before the first lock. */
+  again = 0;
+  lfe->lfe_nodata_hold = 0;
+  if (lfe->lfe_locked && lfe->lfe_neumo_supported && lfe->lfe_type == DVB_TYPE_S &&
+      lfe->lfe_freq > 0) {
+    again = linuxdvb_frontend_search_again(lfe, fe_status);
+    if (status != SIGNAL_GOOD) {
+      lfe->lfe_nodata_hold = 1;
+      lfe->lfe_nodata = 0;
+    } else {
+      again = 0;
+    }
+  }
+#endif
+
   /* Retune check - we lost signal or no data were received */
   if (retune || lfe->lfe_nodata) {
     lfe->lfe_nodata = 0;
@@ -1946,9 +2000,23 @@ linuxdvb_frontend_monitor ( void *aux )
       lfe->lfe_locked = 1;
     }
   }
+#if ENABLE_LINUXDVB_NEUMO
+  else if (again) {
+    tvhdebug(LS_LINUXDVB, "%s - no lock any more (%s), searching again", buf,
+             (fe_status & FE_TIMEDOUT) ? "no carrier" : "no packets");
+    linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
+    mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
+    lfe->lfe_locked = 1;
+  }
+#endif
 
   /* Get current mux */
   mm = mmi->mmi_mux;
+
+  /* a scan of the mux runs: whether the tuner has a lock now is one thing the
+   * scan keeps (its level and its SNR follow below, once they are read) */
+  mpegts_mux_scan_signal(mm, status == SIGNAL_GOOD, 0, SIGNAL_STATUS_SCALE_UNKNOWN,
+                         0, SIGNAL_STATUS_SCALE_UNKNOWN);
 
   /* Waiting for lock */
   if (!lfe->lfe_locked) {
@@ -2025,7 +2093,9 @@ linuxdvb_frontend_monitor ( void *aux )
 
 
 #if ENABLE_LINUXDVB_NEUMO
-  if (lfe->lfe_locked && lfe->lfe_matype_tries > 0)
+  /* (not while the tuner searches anew: the driver answers this query only
+   * when the search has ended, and the timer thread would wait for it) */
+  if (lfe->lfe_locked && status == SIGNAL_GOOD && lfe->lfe_matype_tries > 0)
     linuxdvb_frontend_matype(lfe, mm);
 #endif
 
@@ -2200,6 +2270,11 @@ linuxdvb_frontend_monitor ( void *aux )
     }
   }
 
+  /* ... and how the mux is received, for the means of a scan of it */
+  mpegts_mux_scan_signal(mm, status == SIGNAL_GOOD,
+                         mmi->tii_stats.signal, mmi->tii_stats.signal_scale,
+                         mmi->tii_stats.snr, mmi->tii_stats.snr_scale);
+
   /* Send message */
   sigstat.status_text  = signal2str(status);
   sigstat.snr          = mmi->tii_stats.snr;
@@ -2367,7 +2442,9 @@ linuxdvb_frontend_input_thread ( void *aux )
   linuxdvb_pid_t pids[128];
   mpegts_apids_t tuned;
   sbuf_t sb;
-  int i, dvr = -1, nfds, nodata = 4;
+  /* the polls (150 ms each) without data before a new tune is asked for:
+   * 4 for the first data after the lock, 50 once data came */
+  int i, dvr = -1, nfds, nodata = 4, first = 4;
 
   mpegts_pid_init(&tuned);
   for (i = 0; i < ARRAY_SIZE(pids); i++) {
@@ -2379,6 +2456,15 @@ linuxdvb_frontend_input_thread ( void *aux )
   tvh_mutex_lock(&lfe->lfe_dvr_lock);
   lfe->mi_display_name((mpegts_input_t*)lfe, name, sizeof(name));
   mmi = LIST_FIRST(&lfe->mi_mux_active);
+#if ENABLE_LINUXDVB_NEUMO
+  /* A narrow carrier fills the buffers of the driver slowly: the first data
+   * of a carrier of 667 kBd came more than 750 ms after the lock in one tune
+   * of five - and the new tune asked for began a search of up to 15 s. It
+   * gets as long as data may stay away later */
+  if (mmi && lfe->lfe_neumo_supported && lfe->lfe_type == DVB_TYPE_S &&
+      linuxdvb_frontend_narrow(mmi->mmi_mux))
+    nodata = first = 50;
+#endif
   tvh_cond_signal(&lfe->lfe_dvr_cond, 0);
   tvh_mutex_unlock(&lfe->lfe_dvr_lock);
   if (mmi == NULL) return NULL;
@@ -2416,7 +2502,11 @@ linuxdvb_frontend_input_thread ( void *aux )
   while (tvheadend_is_running()) {
     nfds = tvhpoll_wait(efd, ev, 1, 150);
     if (nfds == 0) { /* timeout */
-      if (nodata == 0) {
+      if (lfe->lfe_nodata_hold) {
+        /* the tuner has no lock: the wait for the first data begins
+         * again with its next one */
+        nodata = first;
+      } else if (nodata == 0) {
         tvhwarn(LS_LINUXDVB, "%s - poll TIMEOUT", name);
         nodata = 50;
         lfe->lfe_nodata = 1;
@@ -3304,6 +3394,7 @@ linuxdvb_frontend_create
   lfe->lfe_sig_multiplier = 100;
   lfe->lfe_snr_multiplier = 100;
   lfe->lfe_grace_period = 5;
+  lfe->lfe_narrow_grace = 25;
   lfe = (linuxdvb_frontend_t*)mpegts_input_create0((mpegts_input_t*)lfe, idc, uuid, conf);
   if (!lfe) return NULL;
 

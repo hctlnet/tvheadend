@@ -633,14 +633,21 @@ probe_result ( mpegts_probe_t *pr, int found )
   const int scan_failed = mm->mm_probe_scan_fail;
 
   mm->mm_probe_scan_fail = 0;
+  /* (a mux ignored or disabled meanwhile keeps the result that says so) */
+  if (mm->mm_enabled != MM_ENABLE)
+    return;
   if (found) {
-    mm->mm_scan_last_seen = gclk();
+    mm->mm_scan_last_seen = mm->mm_scan_tried = gclk();
     if (mm->mm_scan_first == 0)
       mm->mm_scan_first = mm->mm_scan_last_seen;
     mm->mm_scan_result = MM_SCAN_OK;
+    mpegts_mux_scan_signal_done(mm);
     idnode_changed(&mm->mm_id);
-  } else if ((scan_failed || pr->pr_kind != DECAP_TS) && mm->mm_scan_result != MM_SCAN_FAIL) {
+  } else if (scan_failed || pr->pr_kind != DECAP_TS) {
+    /* (failed again: tried again) */
+    mm->mm_scan_tried = gclk();
     mm->mm_scan_result = MM_SCAN_FAIL;
+    mpegts_mux_scan_signal_done(mm);
     idnode_changed(&mm->mm_id);
   }
 }

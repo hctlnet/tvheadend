@@ -415,7 +415,9 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
 {
   static const char *const drop[] = {
     "parent", "parent_service", "chain", "label", "frames", "scan_result",
-    "scan_first", "scan_last", "uuid", "name", "created", "network", "network_uuid",
+    "scan_first", "scan_last", "scan_tried", "scan_lock", "scan_signal",
+    "scan_signal_scale", "scan_snr", "scan_snr_scale", "uuid", "name", "created",
+    "network", "network_uuid",
     "pnetwork_name", "num_svc", "num_chn", "onid", "tsid", "cridauth",
     "epg_module_id", "charset", "sid_filter",
   };
@@ -685,6 +687,9 @@ submux_monitor_cb ( void *aux )
   submux_signal_pair(st.tc_bit, st.ec_bit, &mmi->tii_stats.tc_bit, &mmi->tii_stats.ec_bit);
   submux_signal_pair(st.tc_block, st.ec_block, &mmi->tii_stats.tc_block, &mmi->tii_stats.ec_block);
   atomic_set(&mmi->tii_stats.unc, mmi->tii_stats.ec_block);
+  /* (a scan of the sub-mux runs: how its stage receives it goes into the means of the scan) */
+  mpegts_mux_scan_signal(mmi->mmi_mux, st.lock, mmi->tii_stats.signal, mmi->tii_stats.signal_scale,
+                         mmi->tii_stats.snr, mmi->tii_stats.snr_scale);
   sigstat.status_text  = signal2str(st.lock ? SIGNAL_GOOD : SIGNAL_NONE);
   sigstat.snr          = mmi->tii_stats.snr;
   sigstat.snr_scale    = mmi->tii_stats.snr_scale;

@@ -182,6 +182,9 @@ failed:
     mm->mm_scan_result = MM_SCAN_FAIL;
     idnode_changed(&mm->mm_id);
   }
+#if ENABLE_MPEGTS_DVB
+  dvb_network_scan_failed(mm);
+#endif
   mm->mm_scan_state  = MM_SCAN_STATE_IDLE;
   mm->mm_scan_weight = 0;
   mpegts_network_scan_notify(mm);
@@ -239,6 +242,57 @@ mpegts_network_scan_idle_mux_add ( mpegts_network_t *mn, mpegts_mux_t *mm )
                  mn, sec2mono(10));
 }
 
+/* How a mux is received while it is scanned: a receiver tells (a tuner
+ * with every status it reads, a stage that demodulates with its signal) */
+void
+mpegts_mux_scan_signal
+  ( mpegts_mux_t *mm, int lock, int signal, int signal_scale, int snr, int snr_scale )
+{
+  if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
+    return;
+  mm->mm_scan_rx.told = 1;
+  if (lock)
+    mm->mm_scan_rx.locked = 1;
+  /* the level: of whatever comes in. A receiver that changes its scale
+   * (a driver that answers another way after a while): from then on */
+  if (signal_scale != SIGNAL_STATUS_SCALE_UNKNOWN) {
+    if (mm->mm_scan_rx.signal_scale != signal_scale) {
+      mm->mm_scan_rx.signal_scale = signal_scale;
+      mm->mm_scan_rx.signal_sum = 0;
+      mm->mm_scan_rx.signal_n = 0;
+    }
+    mm->mm_scan_rx.signal_sum += signal;
+    mm->mm_scan_rx.signal_n++;
+  }
+  /* the signal to noise ratio: of a signal that is followed */
+  if (lock && snr_scale != SIGNAL_STATUS_SCALE_UNKNOWN) {
+    if (mm->mm_scan_rx.snr_scale != snr_scale) {
+      mm->mm_scan_rx.snr_scale = snr_scale;
+      mm->mm_scan_rx.snr_sum = 0;
+      mm->mm_scan_rx.snr_n = 0;
+    }
+    mm->mm_scan_rx.snr_sum += snr;
+    mm->mm_scan_rx.snr_n++;
+  }
+}
+
+/* The scan is over: the means. Nothing was told: nothing is known of how
+ * the mux is received (the caller says that the mux changed) */
+void
+mpegts_mux_scan_signal_done ( mpegts_mux_t *mm )
+{
+  mm->mm_scan_lock = !mm->mm_scan_rx.told ? MM_SCAN_LOCK_NONE :
+                     mm->mm_scan_rx.locked ? MM_SCAN_LOCK_YES : MM_SCAN_LOCK_NO;
+  mm->mm_scan_signal_scale = mm->mm_scan_rx.signal_n ? mm->mm_scan_rx.signal_scale
+                                                     : SIGNAL_STATUS_SCALE_UNKNOWN;
+  mm->mm_scan_signal = mm->mm_scan_rx.signal_n
+                     ? (int)(mm->mm_scan_rx.signal_sum / mm->mm_scan_rx.signal_n) : 0;
+  mm->mm_scan_snr_scale = mm->mm_scan_rx.snr_n ? mm->mm_scan_rx.snr_scale
+                                               : SIGNAL_STATUS_SCALE_UNKNOWN;
+  mm->mm_scan_snr = mm->mm_scan_rx.snr_n
+                  ? (int)(mm->mm_scan_rx.snr_sum / mm->mm_scan_rx.snr_n) : 0;
+}
+
 /* Finished */
 static inline void
 mpegts_network_scan_mux_done0
@@ -282,7 +336,20 @@ mpegts_network_scan_mux_done0
     mpegts_network_scan_queue_del(mm);
   }
 
-  if (result != MM_SCAN_NONE && mm->mm_scan_result != result) {
+#if ENABLE_MPEGTS_DVB
+  /* the NIT may describe it with other parameters too */
+  if (result == MM_SCAN_FAIL)
+    dvb_network_scan_failed(mm);
+#endif
+
+  /* a scan that ran to its end - not an interrupted one -, with whatever
+   * result: when the mux was tried last, and how it was received then (a
+   * scan that did not start received nothing: what the last one that ran
+   * told stays) */
+  if (result != MM_SCAN_NONE) {
+    mm->mm_scan_tried = gclk();
+    if (state == MM_SCAN_STATE_ACTIVE)
+      mpegts_mux_scan_signal_done(mm);
     mm->mm_scan_result = result;
     idnode_changed(&mm->mm_id);
   }
@@ -342,6 +409,7 @@ mpegts_network_scan_mux_active ( mpegts_mux_t *mm )
   mpegts_network_scan_queue_del0(mm);
   mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
   mm->mm_scan_init  = 0;
+  memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
   TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
 
 #if ENABLE_DECAP
@@ -360,6 +428,7 @@ mpegts_network_scan_mux_reactivate ( mpegts_mux_t *mm )
   mpegts_network_scan_queue_del0(mm);
   mm->mm_scan_init  = 0;
   mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
+  memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
   TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
 }
 
