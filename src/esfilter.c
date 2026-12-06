@@ -378,11 +378,9 @@ static htsmsg_t *
 esfilter_class_language_enum(void *o, const char *lang)
 {
   htsmsg_t *l = htsmsg_create_list();
-  const lang_code_t *lc = lang_codes, *lc2;
+  const lang_code_t *lc = lang_codes;
   const char *any = N_("ANY");
-  const char *local = N_("Any code for local use");
-  char buf[128], code[4];
-  int i;
+  char buf[128];
 
   while (lc->code2b) {
     htsmsg_t *e;
@@ -394,21 +392,10 @@ esfilter_class_language_enum(void *o, const char *lang)
       e = htsmsg_create_key_val(lc->code2b, buf);
     }
     htsmsg_add_msg(l, NULL, e);
-    /* after "qaa", the one of them the table has: the others, qab..qtz
-     * (each a language of its own), and all of them */
-    if (!strcmp(lc->code2b, "qaa")) {
-      for (i = 1; i < ('t' - 'a' + 1) * 26; i++) {
-        snprintf(code, sizeof(code), "q%c%c", 'a' + i / 26, 'a' + i % 26);
-        lc2 = lang_code_get3(code);
-        if (strcmp(lc2->code2b, code))
-          continue;
-        snprintf(buf, sizeof(buf), "%s (%s)", lc2->desc, lc2->code2b);
-        htsmsg_add_msg(l, NULL, htsmsg_create_key_val(lc2->code2b, buf));
-      }
-      snprintf(buf, sizeof(buf), "%s (%s)", tvh_gettext_lang(lang, local),
-               LANG_CODE_LOCAL_ANY);
-      htsmsg_add_msg(l, NULL, htsmsg_create_key_val(LANG_CODE_LOCAL_ANY, buf));
-    }
+    /* after "qaa", the one of them the table has: the others and all of
+     * them (lang_code_list_local) */
+    if (!strcmp(lc->code2b, "qaa"))
+      lang_code_list_local(l, lang);
     lc++;
   }
   return l;

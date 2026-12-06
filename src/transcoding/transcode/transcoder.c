@@ -21,6 +21,7 @@
 #include "internals.h"
 #include "../codec/internals.h"
 #include "service.h"
+#include "lang_codes.h"
 
 
 static TVHCodecProfile _codec_profile_copy = { .name = (char *)"copy" };
@@ -69,12 +70,15 @@ _audio_profile(TVHCodecProfile *profile)
 }
 
 
+/* the language of a profile and that of a stream: "q??" is every code for
+ * local use (qaa..qtz), any other one itself */
 static int
 lang_match(const char *lang, tvh_ssc_t *ssc, int *index, int value)
 {
     if (*index >= 0)
         return 0;
-    if (lang && strcmp(lang, ssc->es_lang) == 0) {
+    if (lang && (strcmp(lang, LANG_CODE_LOCAL_ANY) == 0 ?
+                 lang_code_local(ssc->es_lang) : strcmp(lang, ssc->es_lang) == 0)) {
         *index = value;
         return 1;
     }
