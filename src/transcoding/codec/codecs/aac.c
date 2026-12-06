@@ -24,9 +24,15 @@
 /* aac ====================================================================== */
 // see aacenc_profiles[] ffmpeg-7.0/libavcodec/aacenctab.h + AV_PROFILE_UNKNOWN
 static const AVProfile aac_profiles[] = {
+#if LIBAVCODEC_VERSION_MAJOR < 62
+    // the encoder of FFmpeg 8.0 on has no Main and no LTP; a profile that
+    // asks for them gets the default of the encoder (LC)
     { FF_AV_PROFILE_AAC_MAIN,      "Main" },
+#endif
     { FF_AV_PROFILE_AAC_LOW,       "LC" },
+#if LIBAVCODEC_VERSION_MAJOR < 62
     { FF_AV_PROFILE_AAC_LTP,       "LTP" },
+#endif
     { FF_AV_PROFILE_MPEG2_AAC_LOW, "MPEG2_LC" },
     { FF_AV_PROFILE_UNKNOWN },
 };

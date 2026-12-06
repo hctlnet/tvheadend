@@ -102,6 +102,39 @@ _context_print_opts(TVHContext *self, AVDictionary *opts)
 }
 
 
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+/* The options of the sinks are arrays from FFmpeg 8.0 on (the int-list ones
+ * are gone in 9.0), read when the sink is initialised: one value each, by
+ * the old names the callers give */
+static int
+_context_filters_set_sink_array(TVHContext *self, const char *opt_name,
+                                av_opt_set_type opt_type, const void *opt_val)
+{
+    AVChannelLayout ch_layout = { 0 };
+    int ret;
+
+    if (!strcmp(opt_name, "pix_fmts") && opt_type == AV_OPT_SET_BIN)
+        return av_opt_set_array(self->oavfltctx, "pixel_formats", AV_OPT_SEARCH_CHILDREN,
+                                0, 1, AV_OPT_TYPE_PIXEL_FMT, opt_val);
+    if (!strcmp(opt_name, "sample_fmts") && opt_type == AV_OPT_SET_BIN)
+        return av_opt_set_array(self->oavfltctx, "sample_formats", AV_OPT_SEARCH_CHILDREN,
+                                0, 1, AV_OPT_TYPE_SAMPLE_FMT, opt_val);
+    if (!strcmp(opt_name, "sample_rates") && opt_type == AV_OPT_SET_BIN)
+        return av_opt_set_array(self->oavfltctx, "samplerates", AV_OPT_SEARCH_CHILDREN,
+                                0, 1, AV_OPT_TYPE_INT, opt_val);
+    if (!strcmp(opt_name, "ch_layouts") && opt_type == AV_OPT_SET_STRING) {
+        if ((ret = av_channel_layout_from_string(&ch_layout, opt_val)) < 0)
+            return ret;
+        ret = av_opt_set_array(self->oavfltctx, "channel_layouts", AV_OPT_SEARCH_CHILDREN,
+                               0, 1, AV_OPT_TYPE_CHLAYOUT, &ch_layout);
+        av_channel_layout_uninit(&ch_layout);
+        return ret;
+    }
+    return AVERROR_OPTION_NOT_FOUND;
+}
+#endif
+
+
 static int
 _context_filters_apply_sink_options(TVHContext *self, va_list ap)
 {
@@ -119,6 +152,17 @@ _context_filters_apply_sink_options(TVHContext *self, va_list ap)
 #if LIBAVCODEC_VERSION_MAJOR > 59
         opt_type = (av_opt_set_type) va_arg(ap, int);
         opt_size = va_arg(ap, int);
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+        (void)opt_size;     // (an array takes the value as its type says)
+        (void)opt_val_char;
+        if (opt_type == AV_OPT_SET_BIN || opt_type == AV_OPT_SET_STRING) {
+            opt_val = va_arg(ap, const uint8_t *);
+            ret = _context_filters_set_sink_array(self, opt_name, opt_type, opt_val);}
+        else {
+            tvh_context_log(self, LOG_ERR, "filters: failed to set option: '%s' with error: 'AV_OPT_SET_UNKNOWN'", opt_name);
+            return ret;
+        }
+#else
         if (opt_type == AV_OPT_SET_BIN) {
             opt_val = va_arg(ap, const uint8_t *);
             ret = av_opt_set_bin(self->oavfltctx, opt_name, opt_val, opt_size, AV_OPT_SEARCH_CHILDREN);}
@@ -131,6 +175,7 @@ _context_filters_apply_sink_options(TVHContext *self, va_list ap)
                 return ret;
             }
         }
+#endif
         if (ret) {
             switch (ret) {
                 case AVERROR_OPTION_NOT_FOUND:
@@ -601,12 +646,21 @@ tvh_context_open_filters(TVHContext *self,
         ret = AVERROR_FILTER_NOT_FOUND;
         goto finish;
     }
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+    // the sink options are read when it is initialised: set before
+    if (!(self->oavfltctx = avfilter_graph_alloc_filter(self->avfltgraph, oavflt, "out"))) {
+        tvh_context_log(self, LOG_ERR, "filters: failed to create 'out' filter");
+        ret = AVERROR(ENOMEM);
+        goto finish;
+    }
+#else
     ret = avfilter_graph_create_filter(&self->oavfltctx, oavflt, "out",
                                        NULL, NULL, self->avfltgraph);
     if (ret < 0) {
         tvh_context_log(self, LOG_ERR, "filters: failed to create 'out' filter");
         goto finish;
     }
+#endif
 
     // sink options
     va_list ap;
@@ -616,6 +670,12 @@ tvh_context_open_filters(TVHContext *self,
     if (ret) {
         goto finish;
     }
+#if LIBAVFILTER_VERSION_INT >= AV_VERSION_INT(10, 6, 100)
+    if ((ret = avfilter_init_dict(self->oavfltctx, NULL)) < 0) {
+        tvh_context_log(self, LOG_ERR, "filters: failed to initialise 'out' filter");
+        goto finish;
+    }
+#endif
 
     // Endpoints for the filter graph.
     iavfltio->name       = av_strdup("out");
