@@ -170,6 +170,9 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   if (r == SM_CODE_NO_VALID_ADAPTER && mm->mm_is_enabled(mm))
     return 0;
 
+  /* (why, at the mux: the input may have told more) */
+  tvhinfo(LS_MPEGTS, "%s - scan failed: %s", mm->mm_nicename, streaming_code2txt(r));
+
   /* Failed */
 #if ENABLE_DECAP
 failed:
