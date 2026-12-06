@@ -167,9 +167,14 @@ dvberr:
 static int
 mpegts_mux_tsid_zero_ok(mpegts_mux_t *mm)
 {
-  return mm->mm_tsid_accept_zero_value ||
-         (mm->mm_network && idnode_is_instance(&mm->mm_network->mn_id, &dvb_network_class) &&
-          ((dvb_network_t *)mm->mm_network)->ln_tsid_accept_zero);
+  if (mm->mm_tsid_accept_zero_value)
+    return 1;
+#if ENABLE_MPEGTS_DVB
+  return mm->mm_network && idnode_is_instance(&mm->mm_network->mn_id, &dvb_network_class) &&
+         ((dvb_network_t *)mm->mm_network)->ln_tsid_accept_zero;
+#else
+  return 0;
+#endif
 }
 
 static int

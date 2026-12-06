@@ -81,6 +81,9 @@
 #if CONFIG_LINUXDVB_CA
 #include "input/mpegts/en50221/en50221.h"
 #endif
+#if ENABLE_DECAP
+#include "input/mpegts/mpegts_decap.h"
+#endif
 
 #ifdef PLATFORM_LINUX
 #include <sys/prctl.h>
@@ -878,6 +881,9 @@ main(int argc, char **argv)
              *opt_satip_bindaddr = NULL;
   static char *__opt_satip_xml[10];
   str_list_t  opt_satip_xml    = { .max = 10, .num = 0, .str = __opt_satip_xml };
+#if ENABLE_DECAP
+  const char *opt_decap_plugins = NULL;
+#endif
 #if ENABLE_TSFILE || ENABLE_TSDEBUG
   static char *__opt_tsfile[10];
   str_list_t  opt_tsfile       = { .max = 10, .num = 0, .str = __opt_tsfile };
@@ -924,6 +930,11 @@ main(int argc, char **argv)
       OPT_BOOL, &opt_nosatipcli },
     {   0, "satip_xml",  N_("URL with the SAT>IP server XML location"),
       OPT_STR_LIST, &opt_satip_xml },
+#endif
+#if ENABLE_DECAP
+    {   0, "decap_plugins", N_("Directory with plugins of stages for sub-muxes\n"
+                               "(empty: none are loaded)"),
+      OPT_STR, &opt_decap_plugins },
 #endif
     {   0, NULL,         N_("Server connectivity"),    OPT_BOOL, NULL         },
     { '6', "ipv6",       N_("Listen on IPv6"),         OPT_BOOL, &opt_ipv6    },
@@ -1318,6 +1329,10 @@ main(int argc, char **argv)
   tvhftrace(LS_MAIN, service_init);
   tvhftrace(LS_MAIN, descrambler_init);
   tvhftrace(LS_MAIN, dvb_init);
+#if ENABLE_DECAP
+  /* before the muxes are loaded: their chains name stages */
+  tvhftrace(LS_MAIN, mpegts_decap_init, opt_decap_plugins);
+#endif
 #if ENABLE_MPEGTS
 #if ENABLE_TSFILE || ENABLE_TSDEBUG
   tvhftrace(LS_MAIN, mpegts_init, adapter_mask, opt_nosatipcli, &opt_satip_xml,
@@ -1425,6 +1440,9 @@ main(int argc, char **argv)
   tvhftrace(LS_MAIN, epggrab_done);
 #if ENABLE_MPEGTS
   tvhftrace(LS_MAIN, mpegts_done);
+#endif
+#if ENABLE_DECAP
+  tvhftrace(LS_MAIN, mpegts_decap_done);
 #endif
   tvhftrace(LS_MAIN, dvr_done);
   tvhftrace(LS_MAIN, descrambler_done);

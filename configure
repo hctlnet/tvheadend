@@ -64,6 +64,7 @@ OPTIONS=(
   "pcre:auto"
   "pcre2:auto"
   "uriparser:auto"
+  "decap:auto"
   "ccache:auto"
   "tvhcsa:auto"
   "bundle:no"
@@ -569,6 +570,28 @@ if enabled_or_auto uriparser; then
 fi
 
 #
+# tvh-decap: the stages that unpack a sub-mux out of its parent (BBFrames,
+# MPE, T2-MI, DAB ...), built in and as plugins
+#
+if enabled_or_auto decap; then
+  if check_pkg tvh-decap ">=0.4.0"; then
+    enable decap
+    # where its plugins are, fixed now (build.h): a make without the
+    # PKG_CONFIG_PATH of configure would find none, and the stages of the
+    # plugins (DAB, T2-MI ...) would be missing without a word
+    printf "$TAB" "checking for the plugin directory of tvh-decap ..."
+    TVH_DECAP_PLUGINDIR=$(${PKG_CONFIG} --variable=plugindir tvh-decap 2> /dev/null)
+    if [ -z "${TVH_DECAP_PLUGINDIR}" ]; then
+      echo "fail"
+      die "tvh-decap: pkg-config gives no plugindir (use --disable-decap)"
+    fi
+    echo "ok (${TVH_DECAP_PLUGINDIR})"
+  elif enabled decap; then
+    die "tvh-decap not found (use --disable-decap)"
+  fi
+fi
+
+#
 # Bundling
 #
 if enabled bundle; then
@@ -875,6 +898,18 @@ fi
 if enabled linuxdvb || enabled satip_client || enabled hdhomerun_client || enabled satip_server; then
   enable mpegts_dvb
 fi
+# the stages of sub-muxes know DVB muxes (a transponder tuned for its
+# BBFrames, the carriers of a radio): the DVB mux code is built with them,
+# whatever the inputs are (IPTV alone: a sub-mux out of an IPTV mux) - their
+# sources did not link without it. With no MPEG-TS input at all there is
+# nothing to unpack
+if enabled decap; then
+  if enabled mpegts; then
+    enable mpegts_dvb
+  else
+    disable decap
+  fi
+fi
 
 #
 # DBus
@@ -907,6 +942,11 @@ write_config
 cat >> "${CONFIG_H}" <<EOF
 #define TVHEADEND_DATADIR "$(eval echo ${datadir})/tvheadend"
 EOF
+if enabled decap; then
+  cat >> "${CONFIG_H}" <<EOF
+#define TVH_DECAP_PLUGINDIR "${TVH_DECAP_PLUGINDIR}"
+EOF
+fi
 
 # Output config
 print_config
