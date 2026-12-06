@@ -19,6 +19,7 @@
 
 #include "input.h"
 #include "input/mpegts/mpegts_dvb.h"
+#include "input/mpegts/mpegts_pidstats.h"
 
 /******************************************************************************
  * Timer
@@ -366,6 +367,237 @@ mpegts_mux_scan_signal_done ( mpegts_mux_t *mm )
                   ? (int)(mm->mm_scan_rx.snr_sum / mm->mm_scan_rx.snr_n) : 0;
 }
 
+/******************************************************************************
+ * The statistics of the PIDs of a scan
+ *****************************************************************************/
+
+#define PIDSTATS_TOP 16
+
+static void
+pidstats_set ( mpegts_mux_t *mm, mpegts_pidstats_t *ps )
+{
+  mpegts_mux_instance_t *mmi = mm->mm_active;
+  mpegts_input_t *mi = mmi ? mmi->mmi_input : NULL;
+
+  if (mi)
+    tvh_mutex_lock(&mi->mi_output_lock);
+  mm->mm_pidstats = ps;
+  if (mi)
+    tvh_mutex_unlock(&mi->mi_output_lock);
+}
+
+#if ENABLE_MPEGTS_DVB
+/* a mux whose tune a blindscan asked for and has not heard the end of */
+static dvb_mux_t *
+mpegts_network_scan_blind_mux ( mpegts_mux_t *mm )
+{
+  if (!idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) ||
+      !dvb_mux_blind_tune((dvb_mux_t *)mm))
+    return NULL;
+  return (dvb_mux_t *)mm;
+}
+#endif
+
+/* the scan of a tune a blindscan asked for: what the PIDs carry (all of
+ * them open while it runs) - for a carrier without tables a scan reads */
+static void
+mpegts_network_scan_pidstats_start ( mpegts_mux_t *mm )
+{
+#if ENABLE_MPEGTS_DVB
+  mpegts_pidstats_t *ps;
+
+  if (mm->mm_pidstats || mm->mm_active == NULL || mpegts_mux_is_submux(mm) ||
+      mpegts_network_scan_blind_mux(mm) == NULL)
+    return;
+  if ((ps = mpegts_pidstats_create()) == NULL)
+    return;
+  /* a transponder tuned for its BBFrames: the driver passes them in a PID */
+  if (((dvb_mux_t *)mm)->lm_frames)
+    mpegts_pidstats_bbframes(ps, DVB_BBFRAMES_PID);
+  pidstats_set(mm, ps);
+  mpegts_mux_update_pids(mm);
+#endif
+}
+
+static void
+pidstats_ids ( htsmsg_t *m, const char *name, const uint8_t *bits )
+{
+  htsmsg_t *l = NULL;
+  int i;
+
+  for (i = 0; i < 256; i++)
+    if (bits[i >> 3] & (1 << (i & 7))) {
+      if (l == NULL)
+        l = htsmsg_create_list();
+      htsmsg_add_u32(l, NULL, i);
+    }
+  if (l)
+    htsmsg_add_msg(m, name, l);
+}
+
+/* the summary of statistics of the PIDs: microseconds, packets, null
+ * packets, packets with a transport error, PIDs, and the top PIDs by
+ * packets - packets, scrambled ones, continuity errors, the stream id and
+ * elementary stream of a PES, the table ids of the sections, the BBFrames
+ * of the BBFrame PID */
+static htsmsg_t *
+pidstats_msg ( mpegts_pidstats_t *ps )
+{
+  static const char *es[] = {
+    [MPEGTS_PIDSTATS_ES_MPEG2V]    = "mpeg2video",
+    [MPEGTS_PIDSTATS_ES_H264]      = "h264",
+    [MPEGTS_PIDSTATS_ES_HEVC]      = "hevc",
+    [MPEGTS_PIDSTATS_ES_MPA]       = "mpegaudio",
+    [MPEGTS_PIDSTATS_ES_ADTS]      = "aac-adts",
+    [MPEGTS_PIDSTATS_ES_LATM]      = "aac-latm",
+    [MPEGTS_PIDSTATS_ES_AC3]       = "ac3",
+    [MPEGTS_PIDSTATS_ES_AC4]       = "ac4",
+    [MPEGTS_PIDSTATS_ES_TELETEXT]  = "teletext",
+    [MPEGTS_PIDSTATS_ES_SUBTITLES] = "subtitles",
+    [MPEGTS_PIDSTATS_ES_OTHER]     = "other",
+  };
+  mpegts_pidstats_total_t tot;
+  mpegts_pidstats_pid_t top[PIDSTATS_TOP];
+  htsmsg_t *m, *l, *e;
+  int i, n;
+
+  n = mpegts_pidstats_get(ps, &tot, top, PIDSTATS_TOP);
+  m = htsmsg_create_map();
+  htsmsg_add_s64(m, "us", tot.duration);
+  htsmsg_add_s64(m, "packets", tot.packets);
+  htsmsg_add_s64(m, "nulls", tot.nulls);
+  htsmsg_add_s64(m, "tei", tot.tei);
+  htsmsg_add_s32(m, "pids", tot.pids);
+  l = htsmsg_create_list();
+  for (i = 0; i < n; i++) {
+    e = htsmsg_create_map();
+    htsmsg_add_u32(e, "pid", top[i].pid);
+    htsmsg_add_s64(e, "packets", top[i].packets);
+    if (top[i].scrambled)
+      htsmsg_add_s64(e, "scrambled", top[i].scrambled);
+    if (top[i].cc_errors)
+      htsmsg_add_s64(e, "cc", top[i].cc_errors);
+    if (top[i].stream_id >= 0)
+      htsmsg_add_u32(e, "stream_id", top[i].stream_id);
+    if (top[i].es != MPEGTS_PIDSTATS_ES_NONE && (size_t)top[i].es < ARRAY_SIZE(es) && es[top[i].es])
+      htsmsg_add_str(e, "es", es[top[i].es]);
+    pidstats_ids(e, "tables", top[i].tables);
+    pidstats_ids(e, "short", top[i].tables_short);
+    if (top[i].bbframes) {
+      htsmsg_t *b = htsmsg_create_map();
+      htsmsg_add_s64(b, "frames", top[i].bb.frames);
+      htsmsg_add_s64(b, "hem", top[i].bb.hem);
+      htsmsg_add_s64(b, "dfl_bits", top[i].bb.dfl_bits);
+      if (top[i].bb.matype >= 0)
+        htsmsg_add_s32(b, "matype", top[i].bb.matype);
+      /* a MATYPE-2 that counts the frames: how many values it had, no
+       * input streams */
+      if (top[i].bb.isi_counter)
+        htsmsg_add_s32(b, "isi_counter", top[i].bb.isi_values);
+      else
+        pidstats_ids(b, "isis", top[i].bb.isis);
+      htsmsg_add_msg(e, "bbframes", b);
+    }
+    htsmsg_add_msg(l, NULL, e);
+  }
+  htsmsg_add_msg(m, "list", l);
+  return m;
+}
+
+/* the end of the statistics; their summary (summary set, pidstats_msg()).
+ * What the BBFrames or the PIDs carry - GSE, MPE, IP - is not in it: the
+ * probes of the stages tell that, as sub-muxes and found streams */
+htsmsg_t *
+mpegts_network_scan_pidstats_end ( mpegts_mux_t *mm, int summary )
+{
+  mpegts_pidstats_t *ps = mm->mm_pidstats;
+  htsmsg_t *m = NULL;
+
+  if (ps == NULL)
+    return NULL;
+  pidstats_set(mm, NULL);
+  /* (the timer updates the PIDs of the input, mm_update_pids_flag is for
+   * the input thread and set under mi_output_lock) */
+  mpegts_mux_update_pids(mm);
+  if (summary)
+    m = pidstats_msg(ps);
+  mpegts_pidstats_destroy(ps);
+  return m;
+}
+
+
+/*
+ * The scan of a mux ended with result (none: it was stopped). That of a
+ * tune a blindscan asked for goes back to it. Where a probe of the stages
+ * looks alongside the scan, what the tune found is complete only when that
+ * has ended too - the sub-muxes, and whether a mux without tables carries
+ * something: the blindscan is told at once what the scan got ("probing"),
+ * and the whole when the probe has ended
+ * (mpegts_network_scan_blind_probed()).
+ */
+static void
+mpegts_network_scan_blind_done ( mpegts_mux_t *mm, int result )
+{
+#if ENABLE_MPEGTS_DVB
+  dvb_mux_t *lm = mpegts_network_scan_blind_mux(mm);
+
+  if (lm == NULL) {
+    mpegts_network_scan_pidstats_end(mm, 0);
+    return;
+  }
+  if (result == MM_SCAN_NONE) {
+    if (mm->mm_probe_scan_fail)
+      /* it failed, but the probe goes on looking: its end tells */
+      lm->lm_blindscan_wait = MM_SCAN_FAIL;
+    else if (!lm->lm_blindscan_wait)
+      /* stopped */
+      mpegts_network_scan_pidstats_end(mm, 0);
+    return;
+  }
+#if ENABLE_DECAP
+  if (mpegts_probe_scanning(mm)) {
+    if (dvb_mux_blindscan_done(lm, result, NULL, 1)) {
+      /* (the mux goes: no more to come) */
+      lm->lm_blindscan_wait = 0;
+      mpegts_network_scan_pidstats_end(mm, 0);
+    } else {
+      lm->lm_blindscan_wait = result;
+    }
+    return;
+  }
+#endif
+  lm->lm_blindscan_wait = 0;
+  dvb_mux_blindscan_done(lm, result, mpegts_network_scan_pidstats_end(mm, 1), 0);
+#endif
+}
+
+/* the probe of a mux has ended (found: whether it found something; -1: it
+ * was stopped before its end): a blindscan that waits for it hears the
+ * whole now */
+void
+mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found )
+{
+#if ENABLE_MPEGTS_DVB
+  dvb_mux_t *lm = mpegts_network_scan_blind_mux(mm);
+  int result;
+
+  if (lm == NULL || !lm->lm_blindscan_wait)
+    return;
+  result = lm->lm_blindscan_wait;
+  lm->lm_blindscan_wait = 0;
+  /* scanned again by now: that scan tells */
+  if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE)
+    return;
+  /* what the probe made of it (probe_result()): a mux without tables in
+   * which it found something is readable */
+  if (found >= 0)
+    result = mm->mm_scan_result;
+  if (result != MM_SCAN_OK && result != MM_SCAN_PARTIAL)
+    result = MM_SCAN_FAIL;
+  dvb_mux_blindscan_done(lm, result, mpegts_network_scan_pidstats_end(mm, 1), 0);
+#endif
+}
+
 /* Finished */
 static inline void
 mpegts_network_scan_mux_done0
@@ -379,11 +611,15 @@ mpegts_network_scan_mux_done0
   result = mpegts_probe_scan_result(mm, result);
 #endif
 
-#if ENABLE_MPEGTS_DVB
   /* a tune asked for from a blindscan: its result goes back to it */
-  if (result != MM_SCAN_NONE && idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
-      ((dvb_mux_t *)mm)->lm_blindscan_tune)
-    dvb_mux_blindscan_done((dvb_mux_t *)mm, result);
+  mpegts_network_scan_blind_done(mm, result);
+
+#if ENABLE_MPEGTS_DVB
+  /* a scan with the present tuning failed: after a day of such the NIT
+   * may change parameters a lock had confirmed */
+  if (result == MM_SCAN_FAIL && !mpegts_mux_is_submux(mm) &&
+      idnode_is_instance(&mm->mm_id, &dvb_mux_class))
+    dvb_mux_tuning_failed((dvb_mux_t *)mm);
 #endif
 
   if (result == MM_SCAN_OK || result == MM_SCAN_PARTIAL) {
@@ -437,6 +673,17 @@ mpegts_network_scan_mux_done0
   /* Re-enable? */
   if (weight > 0)
     mpegts_network_scan_queue_add(mm, weight, mm->mm_scan_flags, 10);
+
+#if ENABLE_MPEGTS_DVB
+  /* a blind tune whose scan was stopped for good - not queued again, no
+   * probe to tell later: it ends, the blindscan hears so (its flags would
+   * tune the mux blind from now on, a new mux would stay) */
+  if (result == MM_SCAN_NONE && mm->mm_scan_state == MM_SCAN_STATE_IDLE) {
+    dvb_mux_t *lm = mpegts_network_scan_blind_mux(mm);
+    if (lm && !lm->lm_blindscan_wait && !mm->mm_probe_scan_fail)
+      dvb_mux_blindscan_done(lm, MM_SCAN_NONE, mpegts_network_scan_pidstats_end(mm, 0), 0);
+  }
+#endif
 }
 
 /* Failed - couldn't start */
@@ -469,6 +716,18 @@ mpegts_network_scan_mux_cancel ( mpegts_mux_t *mm, int reinsert )
     if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
       return;
   } else {
+#if ENABLE_DECAP
+    /* stopped for good (the user, the mux disabled or ignored): the probe
+     * of the scan stops too - it would hold the tuner, queue the scans of
+     * all the sub-muxes at its end, and one that looks for the verdict on
+     * the frames alone would tune the mux anew and queue it again. Also
+     * when the scan itself is over and only the probe still looks (a scan
+     * ends after seconds, its probe looks half a minute longer) */
+    mtimer_disarm(&mm->mm_probe_scan_timer);
+    mm->mm_probe_scan_pending = 0;
+    mm->mm_probe_scan_fail = 0;
+    mpegts_probe_stop(mm);
+#endif
     if (mm->mm_scan_state == MM_SCAN_STATE_IDLE)
       return;
     mm->mm_scan_flags = 0;
@@ -478,38 +737,70 @@ mpegts_network_scan_mux_cancel ( mpegts_mux_t *mm, int reinsert )
                                 reinsert ? mm->mm_scan_weight : 0);
 }
 
+/*
+ * The scan of a tuned mux becomes active (out of its queue). It is a scan
+ * of its own: what a probe of an earlier one left does not count, the PMTs
+ * are read for it also where it joined a mux tuned already. probe: the
+ * stages look for its sub-muxes alongside - with a subscription of the
+ * scan weight, which a scan that was idle does not have.
+ */
+static void
+mpegts_network_scan_mux_start ( mpegts_mux_t *mm, int probe )
+{
+  mpegts_network_t *mn = mm->mm_network;
+
+  mpegts_network_scan_queue_del0(mm);
+  mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
+  mm->mm_scan_init  = 0;
+  memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
+  TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
+  mm->mm_probe_scan_fail = 0;
+  mm->mm_probe_fresh = 0;
+  mm->mm_scan_start_flags = mm->mm_scan_flags;
+  mpegts_mux_subscribe_scan_tables(mm);
+#if ENABLE_DECAP
+  /* what the stages find in it: its sub-muxes */
+  if (probe)
+    mpegts_probe_scan(mm);
+#endif
+  /* what the PIDs of a blindscan tune carry */
+  mpegts_network_scan_pidstats_start(mm);
+}
+
 /* Mux has been started */
 void
 mpegts_network_scan_mux_active ( mpegts_mux_t *mm )
 {
-  mpegts_network_t *mn = mm->mm_network;
   if (mm->mm_scan_state != MM_SCAN_STATE_PEND &&
       mm->mm_scan_state != MM_SCAN_STATE_IPEND)
     return;
-  mpegts_network_scan_queue_del0(mm);
-  mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
-  mm->mm_scan_init  = 0;
-  memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
-  TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
-
-#if ENABLE_DECAP
-  /* what the stages find in it: its sub-muxes */
-  mpegts_probe_scan(mm);
-#endif
+  mpegts_network_scan_mux_start(mm, 1);
 }
 
-/* Mux has been reactivated */
-void
+/*
+ * Mux has been reactivated (the transport stream of a tuned mux changed).
+ * One that waited in a scan queue starts as a scan that joins the tuned
+ * mux, with the probe; an idle one has no scan weight (a probe would hold
+ * the tuner at the weight of a viewer): without.
+ */
+int
 mpegts_network_scan_mux_reactivate ( mpegts_mux_t *mm )
 {
-  mpegts_network_t *mn = mm->mm_network;
+  int queued = mm->mm_scan_state == MM_SCAN_STATE_PEND ||
+               mm->mm_scan_state == MM_SCAN_STATE_IPEND;
+
   if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE)
-    return;
-  mpegts_network_scan_queue_del0(mm);
-  mm->mm_scan_init  = 0;
-  mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
-  memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
-  TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
+    return 0;
+  /* Only a tuned mux may be moved to the active queue. Otherwise, the mux
+   * is orphaned - it is taken out of the scan queues, but nothing is able
+   * to finish the scan for it, so it never returns to the idle state.
+   */
+  if (mm->mm_active == NULL) {
+    tvhtrace(LS_MPEGTS, "%s - scan not reactivated, mux is not tuned", mm->mm_nicename);
+    return 0;
+  }
+  mpegts_network_scan_mux_start(mm, queued && mm->mm_scan_weight > 0);
+  return 1;
 }
 
 /******************************************************************************

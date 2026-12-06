@@ -362,6 +362,31 @@ describe('the content of a tune', () => {
     expect(l[1]).toBe(
       'PID 270 (0x010E): 6.0 Mbit/s · BBFrames of the demodulator: 800/s · data 8.0 Mbit/s · GSE-HEM · high efficiency mode'
     )
+    const ms = (bb: Record<string, unknown>) =>
+      contentLines(
+        {
+          us: 1e6,
+          packets: 4000,
+          nulls: 0,
+          tei: 0,
+          pids: 1,
+          list: [
+            {
+              pid: 270,
+              packets: 4000,
+              bbframes: { frames: 800, hem: 0, dfl_bits: 8e6, matype: 0x42, ...bb },
+            },
+          ],
+        },
+        t
+      )[1]
+    /* input streams by MATYPE-2; one that counts the frames is none */
+    expect(ms({ isis: [3, 5] })).toBe(
+      'PID 270 (0x010E): 6.0 Mbit/s · BBFrames of the demodulator: 800/s · data 8.0 Mbit/s · generic continuous, multistream, ACM/VCM · ISI 3, 5'
+    )
+    expect(ms({ isi_counter: 128 })).toBe(
+      'PID 270 (0x010E): 6.0 Mbit/s · BBFrames of the demodulator: 800/s · data 8.0 Mbit/s · generic continuous, multistream, ACM/VCM · MATYPE-2 counts the frames (128 values): one stream'
+    )
     expect(contentLines({ us: 0, packets: 0, nulls: 0, tei: 0, pids: 0 }, t)).toEqual([
       'No TS packets',
     ])
@@ -559,7 +584,12 @@ describe('settleTunes', () => {
   })
 
   it('after a gap also the tunes that wait for the word of the stages', () => {
-    const waiting: TuneState = { ...scanning(11000000), state: 'ok', text: 'locked - the stages are still looking', probing: true }
+    const waiting: TuneState = {
+      ...scanning(11000000),
+      state: 'ok',
+      text: 'locked - the stages are still looking',
+      probing: true,
+    }
     tunesByNetwork.n = { p: { ...waiting } }
     /* opened only: it is left to its last word */
     settleTunes('n', [{ uuid: 'p', scan_result: 1, scan_state: 0 }])

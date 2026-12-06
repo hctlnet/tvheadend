@@ -630,8 +630,12 @@ mpegts_mux_class_enabled_notify ( void *p, const char *lang )
 {
   mpegts_mux_t *mm = p;
   if (!mm->mm_is_enabled(mm)) {
-    mm->mm_stop(mm, 1, SM_CODE_MUX_NOT_ENABLED);
+    /* (the scan and its probe first: after the stop of the mux the scan
+     * is out of its queue and idle, and the probe of an ignored mux has a
+     * subscription that never tells it the end - it made the sub-muxes of
+     * the ignored mux and queued their scans) */
     mpegts_network_scan_mux_cancel(mm, 0);
+    mm->mm_stop(mm, 1, SM_CODE_MUX_NOT_ENABLED);
     if (mm->mm_enabled == MM_IGNORE) {
       mpegts_mux_do_stop(mm, 1);
       mm->mm_scan_result = MM_SCAN_IGNORE;
@@ -1116,6 +1120,11 @@ mpegts_mux_delete ( mpegts_mux_t *mm, int delconf )
 
   tvhinfo(LS_MPEGTS, "%s (%p) - deleting", mm->mm_nicename, mm);
 
+  /* its sub-muxes go with it (not at the end of tvheadend: delconf 0) */
+  mm->mm_deleting = 1;
+  if (delconf)
+    mpegts_submux_delete_children(mm);
+
   /* Tell the listeners while the mux is still complete */
   mpegts_fire_event(mm, ml_mux_delete);
 
@@ -1133,6 +1142,7 @@ mpegts_mux_delete ( mpegts_mux_t *mm, int delconf )
 
   /* Real stop */
   mpegts_mux_do_stop(mm, delconf);
+  mpegts_network_scan_pidstats_end(mm, 0);
 
   /* Free memory */
   idnode_save_check(&mm->mm_id, 1);
@@ -1352,6 +1362,37 @@ mpegts_mux_open_table ( mpegts_mux_t *mm, mpegts_table_t *mt, int subscribe )
     tvh_mutex_lock(&mm->mm_tables_lock);
     mpegts_table_release(mt);
   }
+}
+
+/* a scan has become active on a mux that was tuned already (for the EPG,
+ * kept): its tables that are subscribed while a scan runs (the PMTs of the
+ * PAT) were made unsubscribed - they are now */
+void
+mpegts_mux_subscribe_scan_tables ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi;
+  mpegts_table_t *mt;
+
+  if (!mm->mm_active || (mi = mm->mm_active->mmi_input) == NULL)
+    return;
+  tvh_mutex_lock(&mm->mm_tables_lock);
+again:
+  LIST_FOREACH(mt, &mm->mm_tables, mt_link) {
+    if (!mt->mt_scansubs || mt->mt_subscribed || mt->mt_destroyed || mt->mt_pid < 0 ||
+        (mt->mt_flags & MT_DEFER))
+      continue;
+    mpegts_table_grab(mt);
+    mt->mt_subscribed = 1;
+    tvh_mutex_unlock(&mm->mm_tables_lock);
+    tvh_mutex_lock(&mi->mi_output_lock);
+    mpegts_input_open_pid(mi, mm, mt->mt_pid, mpegts_table_type(mt), mt->mt_weight, mt, 0);
+    tvh_mutex_unlock(&mi->mi_output_lock);
+    tvh_mutex_lock(&mm->mm_tables_lock);
+    mpegts_table_release(mt);
+    /* (the list may have changed meanwhile) */
+    goto again;
+  }
+  tvh_mutex_unlock(&mm->mm_tables_lock);
 }
 
 void
@@ -1632,8 +1673,14 @@ mpegts_mux_create0
   mm->mm_created             = gclk();
 
   /* Configuration */
-  if (conf)
+  if (conf) {
+    htsmsg_t *c;
     idnode_load(&mm->mm_id, conf);
+    /* what the stages found in it at the last probe (saved by
+     * mpegts_mux_save for every kind of mux) */
+    if ((c = htsmsg_get_list(conf, "probe_finds")) != NULL)
+      mm->mm_probe_finds = htsmsg_copy(c);
+  }
 
   return mm;
 }

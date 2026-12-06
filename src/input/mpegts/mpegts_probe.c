@@ -937,13 +937,18 @@ probe_end ( mpegts_probe_t *pr, const char *why )
     idnode_changed(&mm->mm_id);
   } else {
     mm->mm_probe_finds = probe_finds_msg(pr);
+    mm->mm_probe_fresh = 1;
     idnode_changed(&mm->mm_id);
     if (pr->pr_apply) {
-      if (!pr->pr_failed) {
+      /* (nothing is made of a mux disabled or ignored meanwhile, as it gets
+       * no result: probe_result()) */
+      if (!pr->pr_failed && mm->mm_enabled == MM_ENABLE) {
         probe_apply(pr);
         probe_drop_services(pr);
       }
       probe_result(pr, pr->pr_failed ? 0 : pr->pr_nfinds);
+      /* a blindscan that waits for what the tune found */
+      mpegts_network_scan_blind_probed(mm, !pr->pr_failed && pr->pr_nfinds);
     }
     else
       mm->mm_probe_scan_fail = 0;
@@ -1272,6 +1277,15 @@ mpegts_probe_stop ( mpegts_mux_t *mm )
     return;
   mm->mm_probe = NULL;
   probe_free(pr);
+  /* a blindscan that waits for it: what there is */
+  mpegts_network_scan_blind_probed(mm, -1);
+}
+
+/* whether a probe looks at a mux alongside its scan (and makes its sub-muxes) */
+int
+mpegts_probe_scanning ( mpegts_mux_t *mm )
+{
+  return mm->mm_probe != NULL && mm->mm_probe->pr_apply;
 }
 
 /*
@@ -1338,7 +1352,10 @@ mpegts_probe_scan ( mpegts_mux_t *mm )
 static int
 probe_found_any ( mpegts_mux_t *mm )
 {
-  return mm->mm_probe_finds != NULL && !htsmsg_is_empty(mm->mm_probe_finds);
+  /* (finds of an older probe, saved with the mux, tell nothing about the
+   * scan now: the transponder may be gone) */
+  return mm->mm_probe_fresh && mm->mm_probe_finds != NULL &&
+         !htsmsg_is_empty(mm->mm_probe_finds);
 }
 
 /*
@@ -1484,7 +1501,13 @@ mpegts_probe_scan_result ( mpegts_mux_t *mm, int result )
     if (result != MM_SCAN_NONE)
       ((dvb_mux_t *)mm)->lm_frames_refuted = 0;
   }
-  if (!refuted && probe_frames_wanted(mm, result)) {
+  /* a scan that was only stopped (by the user) tells nothing about the
+   * transponder: it is not tuned for its frames from that */
+  if (result == MM_SCAN_NONE)
+    return result;
+  /* (a scan that ran on its tuner: one that failed while it waited may
+   * see the tuner of a viewer in mm_active) */
+  if (!refuted && mm->mm_scan_state == MM_SCAN_STATE_ACTIVE && probe_frames_wanted(mm, result)) {
     dvb_mux_t *lm = (dvb_mux_t *)mm;
     tvhinfo(LS_DECAP, "%s - MATYPE 0x%02X, %s: tuned for its BBFrames, to see what they tell",
             mm->mm_nicename, lm->lm_matype,
@@ -1504,13 +1527,14 @@ mpegts_probe_scan_result ( mpegts_mux_t *mm, int result )
     rt = calloc(1, sizeof(*rt));
     idnode_uuid_as_str(&mm->mm_id, rt->uuid);
     rt->weight = mm->mm_scan_weight ?: SUBSCRIPTION_PRIO_SCAN_INIT;
-    rt->flags = mm->mm_scan_flags ?: SUBSCRIPTION_INITSCAN;
+    /* (with the flags the scan ran with: a scan that ended has none left) */
+    rt->flags = mm->mm_scan_flags ?: mm->mm_scan_start_flags ?: SUBSCRIPTION_INITSCAN;
     tasklet_arm_alloc(probe_retune_cb, rt);
     return MM_SCAN_NONE;
   }
   if (result != MM_SCAN_FAIL)
     return result;
-  if (mm->mm_probe && mm->mm_probe->pr_apply) {
+  if (mpegts_probe_scanning(mm)) {
     /* (it keeps looking: a narrow carrier may lock only after the scan
      * gave up - the probe waits for data longer) */
     mm->mm_probe_scan_fail = 1;

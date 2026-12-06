@@ -2165,6 +2165,7 @@ config_class_uilevel ( void *o, const char *lang )
   return strtab2htsmsg(tab, 1, lang);
 }
 
+#if ENABLE_LINUXDVB_NEUMO
 static htsmsg_t *
 config_class_blindscan_mode_list ( void *o, const char *lang )
 {
@@ -2175,6 +2176,7 @@ config_class_blindscan_mode_list ( void *o, const char *lang )
   };
   return strtab2htsmsg(tab, 1, lang);
 }
+#endif
 
 static htsmsg_t *
 config_class_chiconscheme_list ( void *o, const char *lang )
@@ -2962,6 +2964,8 @@ const idclass_t config_class = {
       .opts   = PO_EXPERT,
       .group  = 8,
     },
+#if ENABLE_LINUXDVB_NEUMO
+    /* (a blind tune needs the Neumo driver) */
     {
       .type   = PT_INT,
       .id     = "blindscan_mode",
@@ -2979,11 +2983,14 @@ const idclass_t config_class = {
       .id     = "blindscan_update_mux",
       .name   = N_("Update mux from blindscan"),
       .desc   = N_("Update mux parameters (frequency, symbol rate, etc.) "
-                   "from blindscan results when signal is locked."),
+                   "from blindscan results when signal is locked "
+                   "(with 'Blind scan' not 'Never'). The symbol rate "
+                   "the NIT gives is then not taken over."),
       .off    = offsetof(config_t, blindscan_update_mux),
       .opts   = PO_EXPERT,
       .group  = 8,
     },
+#endif
 #if ENABLE_VAAPI
     {
       .type   = PT_BOOL,

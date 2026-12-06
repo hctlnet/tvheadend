@@ -426,20 +426,23 @@ linuxdvb_adapter_add ( const char *path )
      * for it (as its master, without Unicable) until the thread sleeps after
      * the close. Opened again before that, the reservation stays, and the RF
      * input refuses the other tuners of a Unicable cable (EPERM). The queries
-     * here need no write access. */
+     * here need no write access. What FE_GET_EXTENDED_INFO tells goes to
+     * each frontend of the device (ext). */
     int neumo_api = 0;
+    const struct dvb_frontend_extended_info *ext = NULL;
 #if ENABLE_LINUXDVB_NEUMO
     int neumo_supported = 0;
     uint8_t num_rf_inputs = 0;
     int8_t rf_inputs[16];               /* the driver's input numbers */
-    int j, k;
+    int k;
+    struct dvb_frontend_extended_info ext_info;
     fd = linuxdvb_adapter_open_fe(fe_path, O_RDONLY);
     if (fd >= 0) {
       /* Neumo capability detection */
-      struct dvb_frontend_extended_info ext_info;
       memset(&ext_info, 0, sizeof(ext_info));
       if (ioctl(fd, FE_GET_EXTENDED_INFO, &ext_info) >= 0) {
         neumo_api = 1;
+        ext = &ext_info;
         if (ext_info.supports_neumo && ext_info.num_rf_inputs > 1) {
           neumo_supported = 1;
           /* the inputs the demod reaches are the numbers in rf_inputs[]
@@ -538,22 +541,22 @@ linuxdvb_adapter_add ( const char *path )
         int rf;
         for (rf = 0; rf < num_rf_inputs; rf++) {
           linuxdvb_frontend_create(feconf, la, i, fe_path, dmx_path, dvr_path,
-                                   type5, name, rf_inputs[rf]);
+                                   type5, name, rf_inputs[rf], ext);
         }
       } else
 #endif
       {
         linuxdvb_frontend_create(feconf, la, i, fe_path, dmx_path, dvr_path,
-                                 type5, name, -1);
+                                 type5, name, -1, ext);
       }
       fetypes[type5] = 1;
       fenum++;
     }
     if (fenum == 0)
       linuxdvb_frontend_create(feconf, la, i, fe_path, dmx_path, dvr_path,
-                               type, name, -1);
+                               type, name, -1, ext);
 #else
-    linuxdvb_frontend_create(feconf, la, i, fe_path, dmx_path, dvr_path, type, name, -1);
+    linuxdvb_frontend_create(feconf, la, i, fe_path, dmx_path, dvr_path, type, name, -1, ext);
 #endif
     tvh_mutex_unlock(&global_lock);
   }

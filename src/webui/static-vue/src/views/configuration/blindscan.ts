@@ -289,7 +289,15 @@ export interface PidStat {
   tables?: number[]
   short?: number[]
   /* the BBFrames the demodulator passes (a transponder tuned for them) */
-  bbframes?: { frames: number; hem: number; dfl_bits: number; matype?: number; isis?: number[] }
+  bbframes?: {
+    frames: number
+    hem: number
+    dfl_bits: number
+    matype?: number
+    isis?: number[]
+    /* MATYPE-2 counts the frames (its number of values): no input streams */
+    isi_counter?: number
+  }
 }
 export interface TsContent {
   /* microseconds from the first packet to the last */
@@ -627,7 +635,9 @@ export function contentLines(c: TsContent, t: Translate): string[] {
       )
       const mt = matypeText(b.matype)
       if (mt) what.push(mt)
-      if (b.isis?.length) what.push(`ISI ${b.isis.join(', ')}`)
+      if (b.isi_counter)
+        what.push(t('MATYPE-2 counts the frames ({0} values): one stream', String(b.isi_counter)))
+      else if (b.isis?.length) what.push(`ISI ${b.isis.join(', ')}`)
       if (b.hem) what.push(t('high efficiency mode'))
     } else if (p.es && ES_NAMES[p.es]) what.push(ES_NAMES[p.es])
     else if (p.stream_id !== undefined) what.push(pesName(p.stream_id))

@@ -23,6 +23,10 @@
 #include "notify.h"
 #include "dbus.h"
 #include "memoryinfo.h"
+#include "mpegts_pidstats.h"
+#if ENABLE_MPEGTS_DVB
+#include "mpegts_dvb.h"
+#endif
 
 memoryinfo_t mpegts_input_queue_memoryinfo = { .my_name = "MPEG-TS input queue" };
 memoryinfo_t mpegts_input_table_memoryinfo = { .my_name = "MPEG-TS table queue" };
@@ -373,6 +377,13 @@ mpegts_input_is_enabled
   if (mm != NULL && mpegts_mux_is_submux(mm) &&
       !(mi->mi_isi && mpegts_submux_isi(mm) >= 0))
     return MI_IS_ENABLED_NEVER;
+#if ENABLE_MPEGTS_DVB
+  /* a transponder tuned for its BBFrames: an input that puts them out (a
+   * SAT>IP tuner gives its TS, the sub-muxes would get nothing) */
+  if (mm != NULL && idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
+      ((dvb_mux_t *)mm)->lm_frames && !mi->mi_frames)
+    return MI_IS_ENABLED_NEVER;
+#endif
   if ((flags & SUBSCRIPTION_EPG) != 0 && !mi->mi_ota_epg)
     return MI_IS_ENABLED_NEVER;
   if ((flags & SUBSCRIPTION_USERSCAN) == 0) {
@@ -1488,6 +1499,10 @@ mpegts_input_process
     }
 
     pid &= 0x1FFF;
+
+    /* the statistics of the PIDs of a scan (null packets too) */
+    if (mm->mm_pidstats)
+      mpegts_pidstats_feed(mm->mm_pidstats, tsb, llen, mclk());
 
     /* Ignore NULL packets */
     if (pid == 0x1FFF) {

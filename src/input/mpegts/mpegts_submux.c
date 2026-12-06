@@ -491,6 +491,29 @@ mpegts_submux_stop_children ( mpegts_mux_t *parent )
       sub->mm_stop(sub, 1, SM_CODE_SOURCE_DELETED);
 }
 
+/* the sub-muxes of a mux that is deleted go with it, theirs too: they
+ * would stay with a parent that is not there, never to start again. The
+ * list changes with each delete: the walk starts over each time */
+void
+mpegts_submux_delete_children ( mpegts_mux_t *parent )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  lock_assert(&global_lock);
+  if (parent->mm_network == NULL)
+    return;
+  idnode_uuid_as_str(&parent->mm_id, ubuf);
+again:
+  LIST_FOREACH(sub, &parent->mm_network->mn_muxes, mm_network_link)
+    if (sub != parent && !sub->mm_deleting && sub->mm_sub_parent &&
+        !strcmp(sub->mm_sub_parent, ubuf)) {
+      tvhinfo(LS_DECAP, "%s - deleted with its parent", sub->mm_nicename);
+      sub->mm_delete(sub, 1);
+      goto again;
+    }
+}
+
 mpegts_mux_t *
 mpegts_submux_find ( mpegts_mux_t *parent, const char *chain )
 {
@@ -743,6 +766,11 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
     "iptv_hdr", "iptv_tags", "iptv_satip_dvbt_freq", "iptv_satip_dvbc_freq",
     "iptv_satip_dvbs_freq", "iptv_buffer_limit", "iptv_send_reports", "iptv_atsc",
     "dvb_satip_dvbc_freq", "dvb_satip_dvbt_freq", "dvb_satip_dvbs_freq",
+    /* nor whether the parent is on (a new sub-mux is), the settings of the
+     * TS of the parent, its fast zap settings and the tuning a lock of the
+     * parent confirmed */
+    "enabled", "tsid_zero", "pmt_06_ac3", "eit_tsid_nocheck", "prebuffer",
+    "ecm_prefetch", "tuning_ok", "tuning_ok_key", "tuning_ok_src",
   };
   mpegts_network_t *mn = parent->mm_network;
   mpegts_mux_t *sub;

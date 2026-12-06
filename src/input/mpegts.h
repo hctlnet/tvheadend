@@ -254,6 +254,7 @@ struct mpegts_table
   mpegts_table_callback_t mt_callback;
 
   uint8_t mt_subscribed;
+  uint8_t mt_scansubs;    /* MT_SCANSUBS: subscribed while a scan runs */
   uint8_t mt_defer_cmd;
 
 #define MT_DEFER_OPEN_PID  1
@@ -582,7 +583,15 @@ struct mpegts_mux
   htsmsg_t           *mm_probe_finds;
   int                 mm_probe_scan_pending;
   int                 mm_probe_scan_fail; /* its scan failed while the probe looked */
+  int                 mm_probe_fresh;     /* mm_probe_finds are of a probe of the scan now */
+  int                 mm_deleting;        /* in mpegts_mux_delete() (its sub-muxes go with it) */
+  int                 mm_scan_start_flags; /* mm_scan_flags of the scan as it became active */
   mtimer_t            mm_probe_scan_timer;
+  /*
+   * The statistics of the PIDs while a scan of a blindscan tune runs: the
+   * input thread feeds them under mi_output_lock (mpegts_pidstats.h)
+   */
+  struct mpegts_pidstats *mm_pidstats;
   char    *mm_charset;
   int      mm_pmt_ac3;
   int      mm_eit_tsid_nocheck;
@@ -1077,6 +1086,7 @@ int mpegts_mux_set_epg_module ( mpegts_mux_t *mm, const char *modid );
 
 void mpegts_mux_open_table ( mpegts_mux_t *mm, mpegts_table_t *mt, int subscribe );
 void mpegts_mux_unsubscribe_table ( mpegts_mux_t *mm, mpegts_table_t *mt );
+void mpegts_mux_subscribe_scan_tables ( mpegts_mux_t *mm );
 void mpegts_mux_close_table ( mpegts_mux_t *mm, mpegts_table_t *mt );
 
 void mpegts_mux_remove_subscriber(mpegts_mux_t *mm, th_subscription_t *s, int reason);
@@ -1260,9 +1270,20 @@ void mpegts_submux_done ( void );
  * sub-muxes). stop: the mux goes away */
 int  mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply );
 int  mpegts_probe_scan_result ( mpegts_mux_t *mm, int result );
+int  mpegts_probe_scanning ( mpegts_mux_t *mm );
 void mpegts_probe_stop ( mpegts_mux_t *mm );
 void mpegts_probe_scan ( mpegts_mux_t *mm );
 void mpegts_submux_create_instance ( mpegts_mux_t *mm );
+
+/*
+ * The statistics of the PIDs of a scan (mpegts_network_scan.c): started
+ * for the scan of a blindscan tune, the summary at its end (NULL without).
+ * The result of such a tune goes back to the blindscan when the probe that
+ * looked alongside the scan has ended too (blind_probed: found tells what
+ * it made of the mux, -1 it was stopped before its end)
+ */
+htsmsg_t *mpegts_network_scan_pidstats_end ( mpegts_mux_t *mm, int summary );
+void mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found );
 
 /* of a sub-mux: the title of the stage that makes it ("" none); what the
  * last probe of its parent says it carries ("" none). Of a mux: what it gives
@@ -1302,11 +1323,13 @@ int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
 /* the sub-muxes of parent that run on the sub-mux input stop (parent is
  * deleted or stops for good) */
 void mpegts_submux_stop_children ( mpegts_mux_t *parent );
+void mpegts_submux_delete_children ( mpegts_mux_t *parent );
 mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm ) { return NULL; }
 static inline void mpegts_submux_stop_children ( mpegts_mux_t *parent ) { }
+static inline void mpegts_submux_delete_children ( mpegts_mux_t *parent ) { }
 static inline mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm ) { return mm; }
 #endif
 

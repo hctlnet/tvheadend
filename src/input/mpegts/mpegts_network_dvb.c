@@ -606,13 +606,62 @@ dvb_network_check_orbital_pos ( int satpos1, int satpos2 )
   return 0;
 }
 
+/* The mux of the carrier of a NIT entry when its present tuning a lock
+ * confirmed (DVB-S): the frequency within half its symbol rate, the same
+ * polarisation and input stream; not a sub-mux, nor an ignored or disabled
+ * mux. Whatever symbol rate, system or transport stream an outdated NIT
+ * gives: two carriers do not overlap. */
+static dvb_mux_t *
+dvb_network_find_mux_trusted ( dvb_network_t *ln, const dvb_mux_conf_t *dmc )
+{
+  mpegts_mux_t *mm;
+  dvb_mux_t *lm;
+  uint32_t sr;
+
+  if (dmc->dmc_fe_type != DVB_TYPE_S)
+    return NULL;
+  LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link) {
+    if (mpegts_mux_is_submux(mm) || mm->mm_enabled != MM_ENABLE)
+      continue;
+    lm = (dvb_mux_t *)mm;
+    if (lm->lm_tuning.dmc_fe_type != DVB_TYPE_S ||
+        lm->lm_tuning.u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation ||
+        lm->lm_tuning.dmc_fe_stream_id != dmc->dmc_fe_stream_id ||
+        dvb_network_check_orbital_pos(lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos,
+                                      dmc->u.dmc_fe_qpsk.orbital_pos))
+      continue;
+    /* frequencies in kHz, symbol rates in symbols/s */
+    sr = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
+    if (sr == 0 ||
+        2000 * (uint64_t)deltaU32(lm->lm_tuning.dmc_fe_freq, dmc->dmc_fe_freq) >= sr)
+      continue;
+    if (dvb_mux_tuning_trusted(lm))
+      return lm;
+  }
+  return NULL;
+}
+
+/* The main lobes of two DVB-S carriers overlap: their frequencies closer
+ * than half the sum of both symbol rates (frequencies in kHz, symbol rates
+ * in symbols/s). Two carriers cannot share their frequencies. (The search
+ * for a mux whose tuning a lock confirmed takes half the symbol rate of that
+ * mux alone: the rate of an outdated NIT entry may be wrong; a blindscan
+ * peak is the same carrier within a quarter of the smaller rate.) */
+static inline int
+dvb_network_sat_overlap ( const dvb_mux_conf_t *a, const dvb_mux_conf_t *b )
+{
+  return 2 * (uint64_t)deltaU32(a->dmc_fe_freq, b->dmc_fe_freq) <
+         ((uint64_t)a->u.dmc_fe_qpsk.symbol_rate + b->u.dmc_fe_qpsk.symbol_rate) / 1000;
+}
+
 #if ENABLE_LINUXDVB_NEUMO
 /* Find mux by physical parameters only (freq + pol for DVB-S): a transponder
  * of the same stream - not a sub-mux, which shares its transponder's tuning,
- * and not another input stream (ISI) of it. Only DVB-S muxes get the
- * parameters of a blind tune. The same carrier: about the same symbol rate
- * (+-25%), the two overlapping, and the same transport stream when both are
- * known - a narrow carrier next to it is another mux. */
+ * and not another input stream (ISI) of it, nor one of another satellite.
+ * Only DVB-S muxes get the parameters of a blind tune. The same carrier:
+ * about the same symbol rate (+-25%), the two overlapping, and the same
+ * transport stream when both are known - a narrow carrier next to it is
+ * another mux. */
 static dvb_mux_t *
 dvb_network_find_mux_by_physical(dvb_network_t *ln, dvb_mux_conf_t *dmc,
                                  uint32_t onid, uint32_t tsid)
@@ -639,17 +688,19 @@ dvb_network_find_mux_by_physical(dvb_network_t *ln, dvb_mux_conf_t *dmc,
 
     if (lm->lm_tuning.u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation) continue;
 
+    if (dvb_network_check_orbital_pos(lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos,
+                                      dmc->u.dmc_fe_qpsk.orbital_pos)) continue;
+
     /* another transport stream */
     if ((onid != MPEGTS_ONID_NONE && mm->mm_onid != MPEGTS_ONID_NONE && mm->mm_onid != onid) ||
         (tsid != MPEGTS_TSID_NONE && mm->mm_tsid != MPEGTS_TSID_NONE && mm->mm_tsid != tsid))
       continue;
 
-    /* another carrier (frequencies in kHz, symbol rates in symbols/s) */
+    /* another carrier */
     sr2 = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
     if (sr && sr2 &&
         (sr2 < sr - sr / 4 || sr2 > sr + sr / 4 ||
-         2 * (uint64_t)deltaU32(lm->lm_tuning.dmc_fe_freq, dmc->dmc_fe_freq) >=
-           ((uint64_t)sr + sr2) / 1000))
+         !dvb_network_sat_overlap(&lm->lm_tuning, dmc)))
       continue;
 
     return lm;
@@ -920,7 +971,6 @@ dvb_network_find_overlap
 {
   mpegts_mux_t *mm;
   const dvb_mux_conf_t *c;
-  uint64_t span;
   uint32_t pls;
 
   if (dmc->dmc_fe_type != DVB_TYPE_S ||
@@ -937,10 +987,7 @@ dvb_network_find_overlap
         c->dmc_fe_stream_id != dmc->dmc_fe_stream_id ||
         dvb_sat_pls(c) != pls)
       continue;
-    /* frequencies in kHz, symbol rates in symbols/s */
-    span = ((uint64_t)c->u.dmc_fe_qpsk.symbol_rate +
-            dmc->u.dmc_fe_qpsk.symbol_rate) / 1000;
-    if (2 * (uint64_t)deltaU32(c->dmc_fe_freq, dmc->dmc_fe_freq) < span)
+    if (dvb_network_sat_overlap(c, dmc))
       return (dvb_mux_t *)mm;
   }
   return NULL;
@@ -1066,6 +1113,20 @@ dvb_network_create_mux
 
   ln = (dvb_network_t*)mn;
   mm = dvb_network_find_mux(ln, dmc, onid, tsid, 0, (ln->mn_autodiscovery == MN_DISCOVERY_CHANGE));
+  /* a carrier whose tuning a lock confirmed: the NIT entry is its mux, not
+   * a new one with the NIT's (maybe outdated) parameters */
+  if (!mm) {
+    mm = dvb_network_find_mux_trusted(ln, dmc);
+    /* the entry tells another transport stream than the mux has: it is
+     * outdated - ignored, its ids and parameters do not go into the mux
+     * (nor a new mux for it) */
+    if (mm && ((onid != MPEGTS_ONID_NONE && mm->mm_onid != MPEGTS_ONID_NONE && onid != mm->mm_onid) ||
+               (tsid != MPEGTS_TSID_NONE && mm->mm_tsid != MPEGTS_TSID_NONE && tsid != mm->mm_tsid))) {
+      tvhdebug(LS_MPEGTS, "%s - its tuning is confirmed, a NIT entry for it with onid %04X tsid %04X "
+               "(it has %04X %04X) is ignored", mm->mm_nicename, onid, tsid, mm->mm_onid, mm->mm_tsid);
+      return NULL;
+    }
+  }
   if (!mm && (ln->mn_autodiscovery != MN_DISCOVERY_DISABLE || force)) {
 #if ENABLE_LINUXDVB_NEUMO
     /* Check if mux with same physical parameters exists */
@@ -1113,6 +1174,8 @@ dvb_network_create_mux
     dvb_mux_conf_t tuning_new, tuning_old;
     dvb_mux_t *lm = (dvb_mux_t*)mm;
     int change = (ln->mn_autodiscovery == MN_DISCOVERY_CHANGE) || force;
+    int trusted, read;
+    uint32_t pls;
     /* the nit tables may be inconsistent (like rolloff ping-pong) */
     /* accept information only from one origin mux */
     if (mm->mm_dmc_origin_expire > mclk() && mm->mm_dmc_origin && mm->mm_dmc_origin != origin)
@@ -1151,12 +1214,17 @@ dvb_network_create_mux
     /* Do not change anything else without autodiscovery flag */
     if (!ln->mn_autodiscovery)
       goto save;
+    /* parameters a lock confirmed: the NIT may be outdated, it does not
+     * change them - nor FEC and modulation the demodulator reported */
+    trusted = dvb_mux_tuning_trusted(lm);
+    read = trusted && lm->lm_tuning_ok_src >= DVB_MUX_TUNING_READ;
     /* Handle big diffs that have been allowed through for DVB-S */
-    if (deltaU32(dmc->dmc_fe_freq, tuning_new.dmc_fe_freq) > 4000) {
+    if (!trusted && deltaU32(dmc->dmc_fe_freq, tuning_new.dmc_fe_freq) > 4000) {
       tuning_new.dmc_fe_freq = dmc->dmc_fe_freq;
       save |= CBIT_FREQ;
     }
-    save |= COMPAREN(dmc_fe_modulation, CBIT_MODULATION);
+    if (!read)
+      save |= COMPAREN(dmc_fe_modulation, CBIT_MODULATION);
     save |= COMPAREN(dmc_fe_inversion, CBIT_INVERSION);
     save |= COMPAREN(dmc_fe_rolloff, CBIT_ROLLOFF);
     save |= COMPAREN(dmc_fe_pilot, CBIT_PILOT);
@@ -1174,8 +1242,32 @@ dvb_network_create_mux
     case DVB_TYPE_S:
       save |= COMPARE(u.dmc_fe_qpsk.polarisation, CBIT_POLARISATION);
       /* with "update mux from blindscan" the symbol rate measured by the
-       * blind tune wins over the nominal one of the NIT (no flapping) */
+       * blind tune wins over the nominal one of the NIT (no flapping) -
+       * where blind tunes measure it (Neumo driver, blind scan on) */
+#if ENABLE_LINUXDVB_NEUMO
+      if (!trusted && !(config.blindscan_update_mux && config.blindscan_mode >= 1))
+#else
+      if (!trusted)
+#endif
         save |= COMPARE(u.dmc_fe_qpsk.symbol_rate, CBIT_RATE);
+      if (!trusted) {
+        save |= COMPARE(dmc_fe_stream_id, CBIT_STREAM_ID);
+        /* the scrambling as one: a root code is a gold code told another
+         * way. A gold code the entry tells (0 is the default, also of an
+         * entry without one) replaces mode and code together */
+        pls = dvb_sat_pls(dmc);
+        if (pls != 0 && pls != dvb_sat_pls(&tuning_new)) {
+          tvhtrace(LS_MPEGTS, "create mux gold code %u != lm->lm_tuning gold code %u",
+                   pls, dvb_sat_pls(&tuning_new));
+          if (tuning_new.dmc_fe_pls_mode != DVB_PLS_GOLD)
+            save |= CBIT_PLS_MODE;
+          tuning_new.dmc_fe_pls_mode = DVB_PLS_GOLD;
+          tuning_new.dmc_fe_pls_code = pls;
+          save |= CBIT_PLS_CODE;
+        }
+      }
+      if (!read)
+        save |= COMPAREN(u.dmc_fe_qpsk.fec_inner, CBIT_FEC_INNER);
       break;
     case DVB_TYPE_C:
     case DVB_TYPE_ATSC_C:

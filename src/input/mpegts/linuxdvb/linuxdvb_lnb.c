@@ -351,7 +351,7 @@ linuxdvb_lnb_polarizer_answer ( linuxdvb_lnb_conf_t *lnb )
 {
   struct pollfd pfd;
   char out[32];
-  int n, wait = 0;
+  int n, wait = 0, answered = 0;
 
   pfd.fd = lnb->lnb_pol_rd;
   pfd.events = POLLIN;
@@ -367,10 +367,12 @@ linuxdvb_lnb_polarizer_answer ( linuxdvb_lnb_conf_t *lnb )
     }
     /* it answered (or closed its output): it is not ended */
     lnb->lnb_pol_pid = 0;
+    answered = 1;
   }
   linuxdvb_lnb_polarizer_cancel((linuxdvb_lnb_t *)lnb);
-  tvhdebug(LS_DISEQC, "polarizer: external command for %c answered, waiting %d s",
-           lnb->lnb_pol_pol, wait);
+  if (answered)
+    tvhdebug(LS_DISEQC, "polarizer: external command for %c answered, waiting %d s",
+             lnb->lnb_pol_pol, wait);
   return wait;
 }
 

@@ -100,9 +100,31 @@ typedef struct dvb_mux
    * it again
    * DVB_MUX_BLINDSCAN_LOCKED: the demodulator locked a carrier for it (a
    * failed scan then had no data, else no lock)
+   * lm_blindscan_wait: its scan has ended (with this result), the probe of
+   * the stages still looks at it - the blindscan hears the whole when that
+   * has ended too
+   * lm_blindscan_freq0: the frequency it had before the tune moved it to
+   * the carrier asked for (0: not moved) - it gets it back when the search
+   * there fails
    */
   int      lm_blindscan_tune;
   uint32_t lm_blindscan_range;
+  int      lm_blindscan_wait;
+  uint32_t lm_blindscan_freq0;
+
+  /*
+   * DVB-S: the present tuning parameters locked at lm_tuning_ok
+   * (lm_tuning_ok_key: dvb_mux_tuning_key() of them then; lm_tuning_ok_src:
+   * DVB_MUX_TUNING_LOCKED, or DVB_MUX_TUNING_READ when they were read from
+   * the demodulator); scans with them failed from lm_tuning_failed_first
+   * to lm_tuning_failed (not saved). The NIT does not change trusted
+   * parameters (dvb_mux_tuning_trusted)
+   */
+  time_t   lm_tuning_ok;
+  uint32_t lm_tuning_ok_key;
+  int      lm_tuning_ok_src;
+  time_t   lm_tuning_failed_first;
+  time_t   lm_tuning_failed;
 
   /*
    * Frequencies for Mapping
@@ -116,8 +138,29 @@ typedef struct dvb_mux
 #define DVB_MUX_BLINDSCAN_NEW  2
 #define DVB_MUX_BLINDSCAN_LOCKED 4
 
-/* the scan of a blindscan tune ended (mpegts_network_scan_mux_done0) */
-void dvb_mux_blindscan_done ( dvb_mux_t *lm, int result );
+/* a tune a blindscan asked for waits or runs on the mux: it is tuned blind,
+ * with all its PIDs, and its end is told */
+static inline int dvb_mux_blind_tune ( const dvb_mux_t *lm )
+  { return (lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_TUNE) != 0; }
+
+/* a new mux its blind tune let go (nothing found, or the carrier is
+ * another mux): to be deleted, and not tuned blind any more until then */
+static inline int dvb_mux_blind_gone ( const dvb_mux_t *lm )
+  { return (lm->lm_blindscan_tune & (DVB_MUX_BLINDSCAN_TUNE | DVB_MUX_BLINDSCAN_NEW)) ==
+           DVB_MUX_BLINDSCAN_NEW; }
+
+#define DVB_MUX_TUNING_LOCKED 1 ///< a tune with them locked
+#define DVB_MUX_TUNING_READ   2 ///< read from the demodulator at a lock
+
+/* the scan of a blindscan tune ended (mpegts_network_scan.c). content: the
+ * statistics of its PIDs (taken). probing: the probe of the stages still
+ * looks, this is not the last word - unless the mux goes (1: it does) */
+int dvb_mux_blindscan_done ( dvb_mux_t *lm, int result, htsmsg_t *content, int probing );
+
+uint32_t   dvb_mux_tuning_key ( const dvb_mux_conf_t *dmc );
+void       dvb_mux_tuning_confirmed ( dvb_mux_t *lm, int src );
+void       dvb_mux_tuning_failed ( dvb_mux_t *lm );
+int        dvb_mux_tuning_trusted ( const dvb_mux_t *lm );
 
 /*
  * Network

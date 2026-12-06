@@ -230,8 +230,6 @@ const idclass_t mpegts_network_class =
       .opts     = PO_ADVANCED | PO_DOC_NLIST,
       .def.i    = MN_DISCOVERY_NEW
     },
-#if ENABLE_DECAP
-#endif
     {
       .type     = PT_BOOL,
       .id       = "bouquet",

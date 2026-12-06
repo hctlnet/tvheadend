@@ -105,6 +105,11 @@ mpegts_done ( void )
 {
   tvhftrace(LS_MAIN, mpegts_network_scan_done);
   tvhftrace(LS_MAIN, mpegts_mux_sched_done);
+#if ENABLE_LINUXDVB && ENABLE_LINUXDVB_NEUMO
+  /* a blindscan ends while the networks are there: the result of one that
+   * has just ended goes into the directory of its network */
+  tvhftrace(LS_MAIN, linuxdvb_blindscan_done);
+#endif
 #if ENABLE_MPEGTS_DVB
   tvhftrace(LS_MAIN, dvb_network_done);
 #endif
