@@ -145,6 +145,7 @@ struct mpegts_probe {
   probe_pass_t        *pr_pass[PROBE_PASSES_MAX];
   int64_t              pr_start2;
   uint64_t             pr_packets2;
+  uint64_t             pr_frame_packets; /* (thread) those that held BBFrames or samples */
   int                  pr_nfinds;
   probe_find_t        *pr_finds[PROBE_FINDS_MAX];
 };
@@ -270,6 +271,14 @@ probe_found ( void *opaque, const decap_found_t *f )
   probe_find_t *pf;
   char chain[1024];
 
+  /* the address goes into a chain ("stage address / stage address"): one
+   * with the separator, or a line break or tab, is no address (it comes
+   * from a plugin, made of what it read) */
+  if (strpbrk(address, "/\t\n\r")) {
+    tvhwarn(LS_DECAP, "%s - %s found something at an address it may not have: \"%s\"",
+            pr->pr_name, st->name, address);
+    return;
+  }
   tvh_mutex_lock(&pr->pr_lock);
   if (probe_find_again(pr, n, st, address, f) != NULL) {
     tvh_mutex_unlock(&pr->pr_lock);
@@ -410,11 +419,15 @@ probe_packets ( mpegts_probe_t *pr, const uint8_t *data, size_t len )
   }
   if (pr->pr_gs) {
     for ( ; n >= 188; data += 188, n -= 188)
-      if (data[0] == 0x47 && (((data[1] & 0x1f) << 8) | data[2]) == DVB_BBFRAMES_PID)
+      if (data[0] == 0x47 && (((data[1] & 0x1f) << 8) | data[2]) == DVB_BBFRAMES_PID) {
         decap_gs_source_packet(pr->pr_gs, data);
+        pr->pr_frame_packets++;
+      }
   } else if (pr->pr_iq) {
-    for ( ; n >= 188; data += 188, n -= 188)
+    for ( ; n >= 188; data += 188, n -= 188) {
       decap_iq_source_packet(pr->pr_iq, data);
+      pr->pr_frame_packets++;
+    }
   } else if (n) {
     u.data = data;
     u.len = n;
@@ -580,6 +593,31 @@ probe_apply ( mpegts_probe_t *pr )
   tvhdebug(LS_DECAP, "%s - probed: %d finds, %d sub-muxes, %d of them new", pr->pr_name,
            pr->pr_nfinds, found, made);
   return found;
+}
+
+/* a mux that gives no TS as it is tuned (BBFrames, the samples of a radio)
+ * has no services: what a scan left there while it was tuned as a TS - the
+ * services of the input stream the tuner picked - goes; they are those of
+ * its sub-mux */
+static void
+probe_drop_services ( mpegts_probe_t *pr )
+{
+  mpegts_mux_t *mm = pr->pr_mm;
+  mpegts_service_t *s;
+  int n = 0;
+
+  /* (the thread has ended. A tuner that puts out no BBFrames gives the TS
+   * of an input stream it picks: the services are there then) */
+  if (pr->pr_kind == DECAP_TS || pr->pr_frame_packets == 0)
+    return;
+  while ((s = LIST_FIRST(&mm->mm_services)) != NULL) {
+    service_destroy((service_t *)s, 1);
+    n++;
+  }
+  if (n == 0)
+    return;
+  tvhinfo(LS_DECAP, "%s - %d service(s) removed: as it is tuned it gives no TS", pr->pr_name, n);
+  idnode_changed(&mm->mm_id);
 }
 
 /* the scan result of the mux, with what was found: what the stages found
@@ -771,8 +809,10 @@ probe_end ( mpegts_probe_t *pr, const char *why )
   mm->mm_probe_finds = probe_finds_msg(pr);
   idnode_changed(&mm->mm_id);
   if (pr->pr_apply) {
-    if (!pr->pr_failed)
+    if (!pr->pr_failed) {
       probe_apply(pr);
+      probe_drop_services(pr);
+    }
     probe_result(pr, pr->pr_failed ? 0 : pr->pr_nfinds);
   }
   else
@@ -1142,13 +1182,27 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
   const dvb_mux_t *lm = (dvb_mux_t *)mm;
   const mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
 
+  const mpegts_service_t *s;
+
   if (mi == NULL || !mi->mi_frames || mpegts_mux_is_submux(mm) ||
       !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) || lm->lm_frames ||
       lm->lm_tuning.dmc_fe_stream_id != DVB_NO_STREAM_ID_FILTER || lm->lm_matype < 0)
     return 0;
-  if (!(lm->lm_matype & 0x20))
-    return 1;
-  return (lm->lm_matype >> 6) != 3 && result == MM_SCAN_FAIL;
+  if ((lm->lm_matype & 0x20) &&
+      ((lm->lm_matype >> 6) == 3 || result != MM_SCAN_FAIL))
+    return 0;
+  /* the services of a mux tuned for its frames go (probe_drop_services),
+   * their copies come anew in the sub-muxes of the input streams, with new
+   * uuids: a mux whose services are mapped to channels (a configuration
+   * that had no BBFrames, of upstream for one) keeps them - and is tuned as
+   * before - until the user turns "Frames" on */
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    if (LIST_FIRST(&s->s_channels) != NULL) {
+      tvhinfo(LS_DECAP, "%s - its services are mapped to channels: not tuned for its "
+              "BBFrames by itself (MATYPE 0x%02x)", mm->mm_nicename, lm->lm_matype & 0xff);
+      return 0;
+    }
+  return 1;
 }
 
 typedef struct probe_retune {
