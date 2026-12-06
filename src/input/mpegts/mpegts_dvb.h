@@ -28,6 +28,12 @@ typedef struct dvb_network
    * Network type
    */
   dvb_fe_type_t ln_type;
+
+  /*
+   * A PAT or SDT with transport stream ID 0 is a real one for every mux of
+   * the network (as the option of a mux)
+   */
+  int ln_tsid_accept_zero;
 } dvb_network_t;
 
 typedef struct dvb_mux
