@@ -440,6 +440,7 @@ int service_is_uhdtv(const service_t *t);
 int service_is_fhdtv(const service_t *t);
 int service_is_hdtv(const service_t *t);
 int service_is_radio(const service_t *t);
+int service_is_svf(const service_t *t, int svf);
 static inline int service_is_tv( const service_t *s)
   { return service_is_hdtv(s) || service_is_sdtv(s) || service_is_uhdtv(s) || service_is_fhdtv(s); }
 static inline int service_is_other(const service_t *t)

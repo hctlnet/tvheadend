@@ -102,6 +102,25 @@ service_class_encrypted_get ( void *p )
   return &t;
 }
 
+static int service_streams_known(const service_t *t);
+
+/* what the service is: its type where its streams bear it out */
+static const void *
+service_class_kind_get ( void *obj )
+{
+  static const char *s;
+  service_t *svc = obj;
+
+  tvh_mutex_lock(&svc->s_stream_mutex);
+  /* (what was never looked into is not known, whatever it is taken as) */
+  if (svc->s_type_user == ST_UNSET && !service_streams_known(svc))
+    s = "Unknown";
+  else
+    s = service_servicetype_txt(svc);
+  tvh_mutex_unlock(&svc->s_stream_mutex);
+  return &s;
+}
+
 static const void *
 service_class_caid_get ( void *obj )
 {
@@ -223,6 +242,20 @@ const idclass_t service_class = {
       .desc     = N_("The Conditional Access ID used for the service."),
       .get      = service_class_caid_get,
       .opts     = PO_NOSAVE | PO_RDONLY | PO_HIDDEN | PO_EXPERT,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "kind",
+      .name     = N_("Kind"),
+      .desc     = N_("What the service is: HDTV, SDTV, FHDTV, UHDTV, "
+                     "Radio or Other - or Unknown, while its streams were "
+                     "never read. A service its SDT calls television "
+                     "counts as that only with a video stream in its PMT, "
+                     "one it calls radio only with an audio stream; "
+                     "without, it is Other. A service nothing tells the "
+                     "type of is taken by its streams."),
+      .get      = service_class_kind_get,
+      .opts     = PO_NOSAVE | PO_RDONLY | PO_HIDDEN,
     },
     {
       .type     = PT_INT,
@@ -417,12 +450,7 @@ service_find_instance
     LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
       s = (service_t *)ilm->ilm_in1;
       if (s->s_is_enabled(s, flags)) {
-        if (pro == NULL ||
-            pro->pro_svfilter == PROFILE_SVF_NONE ||
-            (pro->pro_svfilter == PROFILE_SVF_SD && service_is_sdtv(s)) ||
-            (pro->pro_svfilter == PROFILE_SVF_HD && service_is_hdtv(s)) ||
-            (pro->pro_svfilter == PROFILE_SVF_FHD && service_is_fhdtv(s)) ||
-            (pro->pro_svfilter == PROFILE_SVF_UHD && service_is_uhdtv(s))) {
+        if (pro == NULL || service_is_svf(s, pro->pro_svfilter)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -906,81 +934,136 @@ service_data_timeout(void *aux)
                    sec2mono(t->s_timeout));
 }
 
+/*
+ * What a service is by the type its SDT gives it holds only when its PMT
+ * has a stream of that kind: a television service has video, a radio
+ * service audio. A service that is called radio and carries data only (the
+ * feed of a transmitter, RDS data) is neither. A type the user set is taken
+ * as it is.
+ */
+static int
+service_has_video(const service_t *t)
+{
+  const elementary_stream_t *st;
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
+    if (SCT_ISVIDEO(st->es_type))
+      return 1;
+  return 0;
+}
+
+static int
+service_has_audio(const service_t *t)
+{
+  const elementary_stream_t *st;
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
+    if (SCT_ISAUDIO(st->es_type))
+      return 1;
+  return 0;
+}
+
+/* whether the streams of a service are known: its PMT was read - it has a
+ * stream (the entry of the PCR is none: a service has that before), or its
+ * PMT listed streams no component is made of (a service of data alone) */
+static int
+service_streams_known(const service_t *t)
+{
+  const elementary_stream_t *st;
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
+    if (st->es_type != SCT_PCR)
+      return 1;
+#if ENABLE_MPEGTS
+  if (t->s_source_type == S_MPEG_TS) {
+    const char *listed = ((const mpegts_service_t *)t)->s_pmt_streams;
+    if (listed && listed[0])
+      return 1;
+  }
+#endif
+  return 0;
+}
+
+/* a service that was made without a look into its stream and not looked
+ * into since: an IPTV service made of a playlist entry, whose PMT is still
+ * to be found (SERVICE_PMT_AUTO). Nothing tells what it is - it may turn
+ * out as television of any size, or as radio. Until then it is taken as
+ * television, so that it can be mapped to a channel and played at all */
+static int
+service_not_looked_into(const service_t *t)
+{
+  return t->s_components.set_pmt_pid == SERVICE_PMT_AUTO && !service_streams_known(t);
+}
+
+/* the type of a service: what the user set, else what it is told to be;
+ * *holds: whether it needs no stream to prove it - what the user set, and
+ * the type of a service whose streams were never read (a DVB service of a
+ * mux not scanned yet, from a fastscan, a BAT or an SDT other, as much as
+ * an IPTV entry of a playlist) */
+static char
+service_type_of(const service_t *t, int *holds)
+{
+  *holds = t->s_type_user != ST_UNSET || !service_streams_known(t);
+  return t->s_type_user != ST_UNSET ? t->s_type_user : t->s_servicetype;
+}
+
+/* a television service of the type type: told so (and holding, see
+ * above), or told no type and with a video stream of a height from min_h
+ * up to below max_h */
+static int
+service_is_tv_type(const service_t *t, char type, int min_h, int max_h)
+{
+  const elementary_stream_t *st;
+  int holds;
+  const char s_type = service_type_of(t, &holds);
+
+  if (s_type == type)
+    return holds || service_has_video(t);
+  if (s_type != ST_NONE)
+    return 0;
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
+    if (SCT_ISVIDEO(st->es_type) && st->es_height >= min_h && st->es_height < max_h)
+      return 1;
+  return 0;
+}
+
 int
 service_is_sdtv(const service_t *t)
 {
-  char s_type;
-  if(t->s_type_user == ST_UNSET)
-    s_type = t->s_servicetype;
-  else
-    s_type = t->s_type_user;
-  if (s_type == ST_SDTV)
+  int holds;
+  /* (no type told and not looked into: taken as television, see above) */
+  if (service_type_of(t, &holds) == ST_NONE && service_not_looked_into(t))
     return 1;
-  else if (s_type == ST_NONE) {
-    elementary_stream_t *st;
-    TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
-      if (SCT_ISVIDEO(st->es_type) && st->es_height < 720)
-        return 1;
-  }
-  return 0;
+  return service_is_tv_type(t, ST_SDTV, 0, 720);
 }
 
 int
 service_is_hdtv(const service_t *t)
 {
-  char s_type;
-  if(t->s_type_user == ST_UNSET)
-    s_type = t->s_servicetype;
-  else
-    s_type = t->s_type_user;
-  if (s_type == ST_HDTV)
-    return 1;
-  else if (s_type == ST_NONE) {
-    elementary_stream_t *st;
-    TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
-      if (SCT_ISVIDEO(st->es_type) &&
-          st->es_height >= 720 && st->es_height < 1080)
-        return 1;
-  }
-  return 0;
+  return service_is_tv_type(t, ST_HDTV, 720, 1080);
 }
 
 int
 service_is_fhdtv(const service_t *t)
 {
-  char s_type;
-  if(t->s_type_user == ST_UNSET)
-    s_type = t->s_servicetype;
-  else
-    s_type = t->s_type_user;
-  if (s_type == ST_FHDTV)
-    return 1;
-  else if (s_type == ST_NONE) {
-    elementary_stream_t *st;
-    TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
-      if (SCT_ISVIDEO(st->es_type) && st->es_height >= 1080 && st->es_height < 1440)
-        return 1;
-  }
-  return 0;
+  return service_is_tv_type(t, ST_FHDTV, 1080, 1440);
 }
 
 int
 service_is_uhdtv(const service_t *t)
 {
-  char s_type;
-  if(t->s_type_user == ST_UNSET)
-    s_type = t->s_servicetype;
-  else
-    s_type = t->s_type_user;
-  if (s_type == ST_UHDTV)
-    return 1;
-  else if (s_type == ST_NONE) {
-    elementary_stream_t *st;
-    TAILQ_FOREACH(st, &t->s_components.set_all, es_link)
-      if (SCT_ISVIDEO(st->es_type) && st->es_height >= 1440)
-        return 1;
+  return service_is_tv_type(t, ST_UHDTV, 1440, INT_MAX);
+}
+
+/* whether a service is of the video type a profile asks for (its service
+ * video filter, PROFILE_SVF_NONE: any) */
+int
+service_is_svf(const service_t *t, int svf)
+{
+  switch (svf) {
+  case PROFILE_SVF_SD:  return service_is_sdtv(t);
+  case PROFILE_SVF_HD:  return service_is_hdtv(t);
+  case PROFILE_SVF_FHD: return service_is_fhdtv(t);
+  case PROFILE_SVF_UHD: return service_is_uhdtv(t);
+  default:              return svf == PROFILE_SVF_NONE;
   }
-  return 0;
 }
 
 /**
@@ -990,13 +1073,10 @@ int
 service_is_radio(const service_t *t)
 {
   int ret = 0;
-  char s_type;
-  if(t->s_type_user == ST_UNSET)
-    s_type = t->s_servicetype;
-  else
-    s_type = t->s_type_user;
+  int holds;
+  const char s_type = service_type_of(t, &holds);
   if (s_type == ST_RADIO)
-    return 1;
+    return holds || service_has_audio(t);
   else if (s_type == ST_NONE) {
     elementary_stream_t *st;
     TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {

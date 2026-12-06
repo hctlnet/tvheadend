@@ -614,6 +614,15 @@ struct mpegts_service
   uint16_t s_other_pids[MPEGTS_SERVICE_OTHER_PIDS];
   int      s_other_pids_count;
 
+  /*
+   * The streams of its PMT as the PMT lists them, in their order: "pid:type"
+   * each (decimal; the type is the stream_type of the PMT), a comma between.
+   * What a service really carries shows here, whatever its SDT calls it and
+   * whatever tvheadend makes of a stream. Set by each PMT, with
+   * s_stream_mutex; saved with the service
+   */
+  char    *s_pmt_streams;
+
   int (*s_update_pids)(mpegts_service_t *t, struct mpegts_apids *pids);
   int (*s_link)(mpegts_service_t *master, mpegts_service_t *slave);
   int (*s_unlink)(mpegts_service_t *master, mpegts_service_t *slave);

@@ -415,8 +415,9 @@ iptv_mux_create0 ( iptv_network_t *in, const char *uuid, htsmsg_t *conf )
     }
   } else if (in->in_service_id) {
     conf = htsmsg_create_map();
+    /* (no service type: a playlist tells none. The service is taken as
+     * television until its streams are read, then by what they are) */
     htsmsg_add_u32(conf, "sid", in->in_service_id);
-    htsmsg_add_u32(conf, "dvb_servicetype", 1); /* SDTV */
     ms = iptv_service_create0(im, 0, 0, NULL, conf);
     htsmsg_destroy(conf);
     if (ms) {

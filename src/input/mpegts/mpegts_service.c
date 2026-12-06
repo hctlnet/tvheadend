@@ -128,6 +128,76 @@ mpegts_service_class_load(struct idnode *self, htsmsg_t *c)
                                 : EIT_PROCESSING_DEFAULT;
 }
 
+/* What the PMT of a service lists, one stream after the other: as tvheadend
+ * takes it ("MPEG2AUDIO fre") - with the stream type where that is one of
+ * the private range, which says nothing by itself ("MPEG2VIDEO (0x80)") -
+ * and what it makes nothing of by its stream type ("PES private data
+ * (0x06)", "private (0x89)"). A service loaded without that list (stored
+ * before there was one): its streams as tvheadend has them. */
+static const char *
+mpegts_service_stream_type_name ( unsigned type )
+{
+  if (type == 0x05) return "private sections";
+  if (type == 0x06) return "PES private data";
+  if (type >= 0x0a && type <= 0x0d) return "DSM-CC";
+  if (type >= 0x80) return "private";
+  return "stream type";
+}
+
+static const void *
+mpegts_service_class_get_streams ( void *ptr )
+{
+  mpegts_service_t *ms = ptr;
+  const elementary_stream_t *es;
+  const char *p;
+  char *end;
+  unsigned long pid, type;
+  size_t o = 0;
+  int known;
+
+  prop_sbuf[0] = '\0';
+  tvh_mutex_lock(&ms->s_stream_mutex);
+  if (ms->s_pmt_streams && ms->s_pmt_streams[0]) {
+    for (p = ms->s_pmt_streams; *p && o + 48 < PROP_SBUF_LEN; p = *end == ',' ? end + 1 : end) {
+      pid = strtoul(p, &end, 10);
+      if (end == p || *end != ':')
+        break;
+      p = end + 1;
+      type = strtoul(p, &end, 10);
+      if (end == p)
+        break;
+      es = elementary_stream_find(&ms->s_components, (int)pid);
+      known = es && es->es_type != SCT_UNKNOWN && es->es_type != SCT_PRIVATE &&
+              es->es_type != SCT_PCR;
+      if (o)
+        o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, ", ");
+      if (known && type < 0x80)
+        o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, "%s",
+                      streaming_component_type2txt(es->es_type));
+      else
+        o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, "%s (0x%02lX)",
+                      known ? streaming_component_type2txt(es->es_type)
+                            : mpegts_service_stream_type_name(type), type);
+      if (known && es->es_lang[0])
+        o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, " %.3s", es->es_lang);
+    }
+  } else {
+    TAILQ_FOREACH(es, &ms->s_components.set_all, es_link) {
+      if (o + 48 >= PROP_SBUF_LEN)
+        break;
+      if (es->es_type == SCT_UNKNOWN || es->es_type == SCT_PCR || es->es_type == SCT_CA ||
+          es->es_type == SCT_CAT)
+        continue;
+      o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, "%s%s", o ? ", " : "",
+                    streaming_component_type2txt(es->es_type));
+      if (es->es_lang[0])
+        o += snprintf(prop_sbuf + o, PROP_SBUF_LEN - o, " %.3s", es->es_lang);
+    }
+  }
+  tvh_mutex_unlock(&ms->s_stream_mutex);
+  return &prop_sbuf_ptr;
+}
+
 CLASS_DOC(mpegts_service)
 PROP_DOC(eit_processing)
 
@@ -219,6 +289,26 @@ const idclass_t mpegts_service_class =
       .desc     = N_("The provider's name."),
       .opts     = PO_RDONLY | PO_HIDDEN,
       .off      = offsetof(mpegts_service_t, s_dvb_provider),
+    },
+    {
+      .type     = PT_STR,
+      .id       = "streams",
+      .name     = N_("Streams"),
+      .desc     = N_("What the PMT of the service lists, stream by stream: "
+                     "as tvheadend takes it, or - what it makes nothing "
+                     "of - by its stream type. It tells what a service "
+                     "carries, whatever its service type says."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_HIDDEN,
+      .get      = mpegts_service_class_get_streams,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "pmt_streams",
+      .name     = N_("Streams of the PMT"),
+      .desc     = N_("The streams of the PMT as it lists them: PID and "
+                     "stream type, a comma between. The last PMT sets it."),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
+      .off      = offsetof(mpegts_service_t, s_pmt_streams),
     },
     {
       .type     = PT_STR,
@@ -819,6 +909,7 @@ mpegts_service_unref ( service_t *t )
   free(ms->s_dvb_provider);
   free(ms->s_dvb_cridauth);
   free(ms->s_dvb_charset);
+  free(ms->s_pmt_streams);
 }
 
 void
@@ -996,15 +1087,48 @@ mpegts_service_create0
 /*
  * The PIDs of its PMT a service carries for sub-muxes
  */
+/* whether the PMT of the service had the PID when it was read last
+ * (s_pmt_streams: "pid:type,pid:type") */
+static int
+mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid )
+{
+  const char *p = s->s_pmt_streams;
+  char *end;
+
+  while (p && *p) {
+    if (strtol(p, &end, 10) == pid && *end == ':')
+      return 1;
+    p = strchr(end, ',');
+    if (p)
+      p++;
+  }
+  return 0;
+}
+
 void
 mpegts_service_carry ( mpegts_service_t *s, const uint16_t *pids, int n )
 {
+  elementary_stream_t *st;
   int i;
 
   tvh_mutex_lock(&s->s_stream_mutex);
-  for (i = 0; i < n; i++)
+  for (i = 0; i < n; i++) {
     if (!mpegts_service_carries(s, pids[i]) && s->s_carried_count < MPEGTS_SERVICE_CARRIED)
       s->s_carried_pids[s->s_carried_count++] = pids[i];
+    /* a PID its PMT has is a stream of the service at once, as the PMT makes
+     * it one when it is read the next time (dvb_psi_parse_pmt). A service
+     * that starts without it tells its CA client the stream only when it
+     * runs already: a second CA PMT right after the first, and OSCam gave
+     * no key to it then (a constant one, BISS). Not for a service that
+     * runs: there the PMT brings it, and the service starts anew for it */
+    if (s->s_status != SERVICE_RUNNING && mpegts_service_carries(s, pids[i]) &&
+        mpegts_service_pmt_lists(s, pids[i])) {
+      st = elementary_stream_find(&s->s_components, pids[i]);
+      if (st == NULL || st->es_type != SCT_PRIVATE)
+        st = elementary_stream_create(&s->s_components, pids[i], SCT_PRIVATE);
+      st->es_type = SCT_PRIVATE;
+    }
+  }
   /* a data service has no audio or video its PMT would verify it by: what
    * it carries does, from now on (its PMT is read when it starts) */
   if (s->s_carried_count)
