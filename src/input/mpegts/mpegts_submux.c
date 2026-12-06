@@ -92,6 +92,15 @@ struct mpegts_submux {
   uint16_t              *sm_pids;
   int                    sm_pids_count;
   int                    sm_pids_changed;  /* atomic */
+  /* how a stage of the chain receives - one that demodulates what a radio
+   * delivers: the thread asks it twice a second, the monitor shows what it
+   * said the way a tuner's values are shown */
+  int                    sm_signal_link;   /* the stage, -1: none tells */
+  int64_t                sm_signal_next;   /* the thread: when to ask again */
+  tvh_mutex_t            sm_signal_lock;
+  decap_signal_t         sm_signal;
+  int                    sm_signal_valid;
+  mtimer_t               sm_monitor;
   uint64_t               sm_in_packets;
   uint64_t               sm_out_packets;
   uint64_t               sm_scrambled; /* packets of the parent that came scrambled */
@@ -255,8 +264,114 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
                sm->sm_name, l->sl_stage->name, l->sl_address);
       return -1;
     }
+    if (sm->sm_signal_link < 0 && DECAP_STAGE_HAS(l->sl_stage, signal))
+      sm->sm_signal_link = i;
   }
   return 0;
+}
+
+/* **************************************************************************
+ * How a stage receives: shown and passed on as what a tuner tells
+ * *************************************************************************/
+
+/* the thread: the stage is asked, what it says is kept for the monitor */
+static void
+submux_signal_ask ( mpegts_submux_t *sm )
+{
+  const submux_link_t *l = &sm->sm_links[sm->sm_signal_link];
+  decap_signal_t st;
+  int valid;
+
+  memset(&st, 0, sizeof(st));
+  valid = l->sl_stage->signal(l->sl_inst, &st) == 0;
+  tvh_mutex_lock(&sm->sm_signal_lock);
+  sm->sm_signal = st;
+  sm->sm_signal_valid = valid;
+  tvh_mutex_unlock(&sm->sm_signal_lock);
+  sm->sm_signal_next = mclk() + ms2mono(500);
+}
+
+/* a counter of the stage as the 32 bits the status has: both of a pair
+ * halved until they fit, their ratio stays */
+static void
+submux_signal_pair ( uint64_t total, uint64_t errors, int *tc, int *ec )
+{
+  while (total > INT32_MAX) {
+    total >>= 1;
+    errors >>= 1;
+  }
+  *tc = (int)total;
+  *ec = (int)errors;
+}
+
+/* once a second: the status of the sub-mux gets what the stage said - the
+ * signal to noise ratio, the bits corrected, the blocks lost - and the
+ * level of the tuner of its parent; its services get it as their signal
+ * status */
+static void
+submux_monitor_cb ( void *aux )
+{
+  mpegts_submux_t *sm = aux;
+  mpegts_mux_instance_t *mmi = sm->sm_mmi;
+  mpegts_mux_instance_t *pmmi;
+  mpegts_mux_t *parent;
+  streaming_message_t msg;
+  signal_status_t sigstat;
+  decap_signal_t st;
+  service_t *s;
+  signal_status_scale_t level_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
+  int level = 0;
+  int valid;
+
+  lock_assert(&global_lock);
+
+  mtimer_arm_rel(&sm->sm_monitor, submux_monitor_cb, sm, sec2mono(1));
+  tvh_mutex_lock(&sm->sm_signal_lock);
+  st = sm->sm_signal;
+  valid = sm->sm_signal_valid;
+  tvh_mutex_unlock(&sm->sm_signal_lock);
+  if (!valid)
+    return;
+
+  parent = submux_parent(mmi->mmi_mux);
+  pmmi = parent ? parent->mm_active : NULL;
+  if (pmmi) {
+    tvh_mutex_lock(&pmmi->tii_stats_mutex);
+    level = pmmi->tii_stats.signal;
+    level_scale = pmmi->tii_stats.signal_scale;
+    tvh_mutex_unlock(&pmmi->tii_stats_mutex);
+  }
+
+  memset(&sigstat, 0, sizeof(sigstat));
+  tvh_mutex_lock(&mmi->tii_stats_mutex);
+  mmi->tii_stats.signal = level;
+  mmi->tii_stats.signal_scale = level_scale;
+  mmi->tii_stats.snr = st.has_snr && st.lock ? st.snr_mdb : 0;
+  mmi->tii_stats.snr_scale = st.has_snr ? SIGNAL_STATUS_SCALE_DECIBEL : SIGNAL_STATUS_SCALE_UNKNOWN;
+  submux_signal_pair(st.tc_bit, st.ec_bit, &mmi->tii_stats.tc_bit, &mmi->tii_stats.ec_bit);
+  submux_signal_pair(st.tc_block, st.ec_block, &mmi->tii_stats.tc_block, &mmi->tii_stats.ec_block);
+  atomic_set(&mmi->tii_stats.unc, mmi->tii_stats.ec_block);
+  sigstat.status_text  = signal2str(st.lock ? SIGNAL_GOOD : SIGNAL_NONE);
+  sigstat.snr          = mmi->tii_stats.snr;
+  sigstat.snr_scale    = mmi->tii_stats.snr_scale;
+  sigstat.signal       = mmi->tii_stats.signal;
+  sigstat.signal_scale = mmi->tii_stats.signal_scale;
+  sigstat.ber          = mmi->tii_stats.ber;
+  sigstat.unc          = atomic_get(&mmi->tii_stats.unc);
+  sigstat.ec_bit       = mmi->tii_stats.ec_bit;
+  sigstat.tc_bit       = mmi->tii_stats.tc_bit;
+  sigstat.ec_block     = mmi->tii_stats.ec_block;
+  sigstat.tc_block     = mmi->tii_stats.tc_block;
+  tvh_mutex_unlock(&mmi->tii_stats_mutex);
+
+  memset(&msg, 0, sizeof(msg));
+  msg.sm_type = SMT_SIGNAL_STATUS;
+  msg.sm_data = &sigstat;
+  LIST_FOREACH(s, &mmi->mmi_mux->mm_transports, s_active_link) {
+    tvh_mutex_lock(&s->s_stream_mutex);
+    streaming_service_deliver(s, streaming_msg_clone(&msg));
+    tvh_mutex_unlock(&s->s_stream_mutex);
+  }
 }
 
 /* the PIDs of a transport stream the first stage names for its address;
@@ -434,6 +549,8 @@ submux_packets ( mpegts_submux_t *sm, const uint8_t *data, size_t len )
   const submux_link_t *l = &sm->sm_links[0];
 
   submux_pids_apply(sm);
+  if (sm->sm_signal_link >= 0 && mclk() >= sm->sm_signal_next)
+    submux_signal_ask(sm);
   if (sm->sm_source) {
     for ( ; len >= 188; data += 188, len -= 188)
       if (data[0] == 0x47 && (((data[1] & 0x1f) << 8) | data[2]) == DVB_BBFRAMES_PID) {
@@ -473,8 +590,14 @@ submux_process ( mpegts_submux_t *sm, streaming_message_t *msg )
     break;
   case SMT_NOSTART:
   case SMT_NOSTART_WARN:
-    tvhwarn(LS_DECAP, "%s - its parent cannot start (%s)", sm->sm_name,
-            streaming_code2txt(msg->sm_code));
+    /* a busy tuner: the sub-mux waits as any mux that waits for one (its
+     * subscription tries again), a scan or an EPG grab may keep it so */
+    if (msg->sm_code == SM_CODE_NO_FREE_ADAPTER)
+      tvhdebug(LS_DECAP, "%s - its parent cannot start (%s)", sm->sm_name,
+               streaming_code2txt(msg->sm_code));
+    else
+      tvhwarn(LS_DECAP, "%s - its parent cannot start (%s)", sm->sm_name,
+              streaming_code2txt(msg->sm_code));
     submux_tuning_error(sm);
     break;
   default:
@@ -519,6 +642,7 @@ submux_free ( mpegts_submux_t *sm )
 
   lock_assert(&global_lock);
 
+  mtimer_disarm(&sm->sm_monitor);
   if (sm->sm_sub) {
     subscription_unsubscribe(sm->sm_sub, UNSUBSCRIBE_FINAL);
     sm->sm_sub = NULL;
@@ -551,6 +675,7 @@ submux_free ( mpegts_submux_t *sm )
              sm->sm_name, sm->sm_in_packets, sm->sm_out_packets);
   sbuf_free(&sm->sm_out);
   tvh_mutex_destroy(&sm->sm_pids_lock);
+  tvh_mutex_destroy(&sm->sm_signal_lock);
   free(sm->sm_pids);
   free(sm->sm_chain);
   free(sm);
@@ -736,6 +861,8 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
   strlcpy(sm->sm_name, mm->mm_nicename ?: "", sizeof(sm->sm_name));
   sm->sm_mmi = mmi;
   sm->sm_pids_count = -1;
+  sm->sm_signal_link = -1;
+  tvh_mutex_init(&sm->sm_signal_lock, NULL);
   tvh_mutex_init(&sm->sm_pids_lock, NULL);
   sbuf_init(&sm->sm_out);
   streaming_queue_init(&sm->sm_sq, 0, kind == DECAP_TS ? SUBMUX_QUEUE_SIZE : SUBMUX_QUEUE_SIZE_RAW);
@@ -773,6 +900,9 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
            kind == DECAP_GS ? "BBFrames" : kind == DECAP_IQ ? "samples" : "transport stream",
            parent->mm_nicename,
            svc ? ", through its service" : "", mm->mm_sub_chain);
+
+  if (sm->sm_signal_link >= 0)
+    mtimer_arm_rel(&sm->sm_monitor, submux_monitor_cb, sm, sec2mono(1));
 
   /* the tables of the sub-mux open their PIDs before the stream comes */
   mm->mm_active = mmi;

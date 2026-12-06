@@ -1922,6 +1922,7 @@ mpegts_input_stream_status
   st->stats.tc_bit   = mmi->tii_stats.tc_bit;
   st->stats.ec_block = mmi->tii_stats.ec_block;
   st->stats.tc_block = mmi->tii_stats.tc_block;
+  st->stats.lock     = mmi->tii_stats.lock;
   tvh_mutex_unlock(&mmi->tii_stats_mutex);
   st->stats.unc   = atomic_get(&mmi->tii_stats.unc);
   st->stats.cc    = atomic_get(&mmi->tii_stats.cc);

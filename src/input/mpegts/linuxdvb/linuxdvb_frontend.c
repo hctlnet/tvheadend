@@ -1639,6 +1639,10 @@ linuxdvb_frontend_monitor ( void *aux )
 
   tvh_mutex_lock(&mmi->tii_stats_mutex);
 
+  /* the lock of the demodulator: of a carrier without packets as well (a
+   * GSE or generic stream), the C/N below is the one of the carrier then */
+  mmi->tii_stats.lock = (fe_status & FE_HAS_LOCK) ? 2 : 1;
+
   /* Statistics - New API */
 #if DVB_VER_ATLEAST(5,10)
   memset(&fe_properties, 0, sizeof(fe_properties));

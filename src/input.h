@@ -55,6 +55,9 @@ struct tvh_input_stream_stats
   int bps;    ///< bandwidth (bps)
   int cc;     ///< number of continuity errors
   int te;     ///< number of transport errors
+  int lock;   ///< the lock of the tuner's demodulator: 0 not known, 1 none,
+              ///< 2 locked (it locks on a carrier whose content gives no
+              ///< packets as well: a GSE or generic stream)
 
   signal_status_scale_t signal_scale;
   signal_status_scale_t snr_scale;
