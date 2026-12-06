@@ -1175,6 +1175,7 @@ service_update_elementary_stream(service_t *t, elementary_stream_t *src)
   _CHANGE(es_aspect_num);
   _CHANGE(es_aspect_den);
   _RESTART(es_audio_version);
+  _RESTART(es_audio_frame);
   _RESTART(es_sri);
   _RESTART(es_ext_sri);
   _CHANGE(es_channels);
@@ -1681,6 +1682,8 @@ void service_save ( service_t *t, htsmsg_t *m )
       htsmsg_add_u32(sub, "audio_type", st->es_audio_type);
       if (st->es_audio_version)
         htsmsg_add_u32(sub, "audio_version", st->es_audio_version);
+      if (st->es_audio_frame)
+        htsmsg_add_u32(sub, "audio_frame", st->es_audio_frame);
       if (st->es_receiver_mix)
         htsmsg_add_u32(sub, "receivermix", 1);
     }
@@ -1885,6 +1888,8 @@ void service_load ( service_t *t, htsmsg_t *c )
           st->es_audio_type = u32;
         if(!htsmsg_get_u32(c, "audio_version", &u32))
           st->es_audio_version = u32;
+        if(!htsmsg_get_u32(c, "audio_frame", &u32))
+          st->es_audio_frame = u32;
       }
 
       if(SCT_ISAUDIO(type) && !htsmsg_get_u32(c, "receivermix", &u32))

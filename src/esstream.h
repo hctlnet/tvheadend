@@ -105,6 +105,9 @@ struct elementary_info {
   char es_lang[4];           /* ISO 639 2B 3-letter language code */
   uint8_t es_audio_type;     /* Audio type */
   uint8_t es_audio_version;  /* Audio version/layer */
+  uint16_t es_audio_frame;   /* Samples of a frame where the codec has two
+                                lengths and this is not the usual one (AAC:
+                                960, the short frames of DAB+), else 0 */
   uint8_t es_sri;
   uint8_t es_ext_sri;
   uint16_t es_channels;

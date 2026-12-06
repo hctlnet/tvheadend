@@ -785,6 +785,17 @@ tvh_context_handle(TVHContext *self, th_pkt_t *pkt)
                     pktbuf_ref_inc(pkt->pkt_meta);
                     self->input_gh = pkt->pkt_meta;
                 }
+                /* AAC with frames of 960 samples (DAB+): the ADTS header the
+                 * packets have cannot say that, and the decoder would take
+                 * the configuration from it. Without the header it takes the
+                 * one of the stream, which is its extradata. */
+                if (pkt->pkt_type == SCT_AAC && self->input_gh &&
+                    aac_asc_frame_length(pktbuf_ptr(self->input_gh), pktbuf_len(self->input_gh)) == 960 &&
+                    avpkt.size > 9 && avpkt.data[0] == 0xff && (avpkt.data[1] & 0xf6) == 0xf0) {
+                    const int hdr = (avpkt.data[1] & 1) ? 7 : 9;
+                    memmove(avpkt.data, avpkt.data + hdr, avpkt.size - hdr);
+                    av_shrink_packet(&avpkt, avpkt.size - hdr);
+                }
                 avpkt.pts = pkt->pkt_pts;
                 avpkt.dts = pkt->pkt_dts;
                 avpkt.duration = pkt->pkt_duration;

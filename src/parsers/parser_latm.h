@@ -23,4 +23,6 @@ th_pkt_t *parse_latm_audio_mux_element(parser_t *t,
 				       parser_es_t *st,
 				       const uint8_t *data, int len);
 
+void parser_latm_clean(parser_es_t *st);
+
 #endif /* PARSER_LATM_H_ */

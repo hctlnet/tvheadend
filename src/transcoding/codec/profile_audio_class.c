@@ -147,6 +147,13 @@ tvh_codec_profile_audio_is_copy(TVHAudioCodecProfile *self, tvh_ssc_t *ssc)
     // and sample_rate (48kHz) for input
     int ssc_channels = ssc->es_channels ? ssc->es_channels : 2;
     int ssc_sr = ssc->es_sri ? sri_to_rate(ssc->es_sri) : 48000;
+
+    /* AAC with frames of 960 samples (DAB+) is not the AAC an encoder here
+     * makes, and players do not take it: it is decoded and encoded, not
+     * copied */
+    if (ssc->es_type == SCT_AAC && ssc->es_audio_frame == 960) {
+        return 0;
+    }
 #if LIBAVCODEC_VERSION_MAJOR > 59
     AVChannelLayout ch_layout = {0};
     av_channel_layout_from_mask(&ch_layout, self->channel_layout);

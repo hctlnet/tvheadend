@@ -47,6 +47,12 @@ typedef struct latm_private {
   int ext_sri;
   int channel_config;
 
+  /* frames of 960 samples (DAB+): the ADTS header the packets get cannot
+   * say that, so the configuration of the stream goes with them - one
+   * buffer the packets share, made anew when the configuration changes */
+  int frame_length;
+  pktbuf_t *asc_pb;
+
 } latm_private_t;
 
 
@@ -92,10 +98,24 @@ static inline int read_sr(bitstream_t *bs, int *sri)
     return sri_to_rate(*sri);
 }
 
+static void
+latm_set_asc(latm_private_t *latm, const uint8_t *asc, int len)
+{
+  pktbuf_t *pb = latm->asc_pb;
+
+  if (pb && len == (int)pktbuf_len(pb) && memcmp(pktbuf_ptr(pb), asc, len) == 0)
+    return;
+  pktbuf_ref_dec(pb);
+  latm->asc_pb = len > 0 ? pktbuf_alloc(asc, len) : NULL;
+}
+
 static int
 read_audio_specific_config(parser_es_t *st, latm_private_t *latm, bitstream_t *bs)
 {
-  int aot, sr, sri;
+  const int start = bs->offset;
+  int aot, sr, sri, core_sr, bits, i;
+  uint8_t asc[16];
+  int asc_len;
 
   if ((bs->offset % 8) != 0)
     return -1;
@@ -108,7 +128,7 @@ read_audio_specific_config(parser_es_t *st, latm_private_t *latm, bitstream_t *b
       latm->channel_config == 0 || latm->channel_config > 7)
     return -1;
 
-  st->es_frame_duration = 1024 * 90000 / sr;
+  core_sr = sr;
 
   latm->ext_sri = 0;
   if (aot == AOT_SBR ||
@@ -131,13 +151,34 @@ read_audio_specific_config(parser_es_t *st, latm_private_t *latm, bitstream_t *b
 
   latm->aot = aot;
 
-  if (read_bits1(bs))   // framelen_flag
-    return -1;
+  // framelen_flag: frames of 960 samples, as DAB+ has them
+  latm->frame_length = read_bits1(bs) ? 960 : 1024;
+  st->es_frame_duration = latm->frame_length * 90000 / core_sr;
   if (read_bits1(bs))   // depends_on_coder
     skip_bits(bs, 14);
 
   if (read_bits1(bs))   // ext_flag
      skip_bits(bs, 1);  // ext3_flag
+
+  /* (the skips do not look at the end: an element that ends in them is
+   * cut short, and the copy below would take what follows it) */
+  if (bs->offset > bs->len) {
+    pktbuf_ref_dec(latm->asc_pb);
+    latm->asc_pb = NULL;
+    return -1;
+  }
+
+  /* the configuration as it is in the stream (it starts at a byte), for
+   * what takes the frames: only it says that they are short */
+  asc_len = 0;
+  bits = bs->offset - start;
+  if (latm->frame_length == 960 && bits > 0 && (bits + 7) / 8 <= (int)sizeof(asc)) {
+    asc_len = (bits + 7) / 8;
+    memcpy(asc, bs->rdata + start / 8, asc_len);
+    for (i = bits; i < asc_len * 8; i++)
+      asc[i / 8] &= ~(0x80 >> (i % 8));
+  }
+  latm_set_asc(latm, asc, asc_len);
   return 0;
 }
 
@@ -237,9 +278,20 @@ parse_latm_audio_mux_element(parser_t *t, parser_es_t *st,
   if((latm = st->es_priv) == NULL)
     latm = st->es_priv = tvh_calloc(1, sizeof(latm_private_t));
 
-  if(!read_bits1(&bs))
+  if(!read_bits1(&bs)) {
     if (read_stream_mux_config(st, latm, &bs) < 0)
       return NULL;
+    /* frames of 960 samples: told with the stream (and kept with the
+     * service), for what decides before the first frame comes - the
+     * transcoder does not copy such AAC */
+    tmp = latm->frame_length == 960 ? 960 : 0;
+    if (st->es_audio_frame != tmp) {
+      tvhtrace(LS_PARSER, "aac frame length change %02d: %d samples",
+               st->es_index, latm->frame_length);
+      st->es_audio_frame = tmp;
+      service_update_elementary_stream(st->es_service, (elementary_stream_t *)st);
+    }
+  }
 
   if(!latm->configured)
     return NULL;
@@ -267,6 +319,8 @@ parse_latm_audio_mux_element(parser_t *t, parser_es_t *st,
   pkt->a.pkt_sri      = latm->sri;
   pkt->a.pkt_ext_sri  = latm->ext_sri;
   pkt->a.pkt_channels = latm->channel_config == 7 ? 8 : latm->channel_config;
+  if (latm->asc_pb)
+    pkt->pkt_meta = pktbuf_ref_inc(latm->asc_pb);
 
   /* 7 bytes of ADTS header */
   init_wbits(&out, pktbuf_ptr(pkt->pkt_payload), 7 * 8);
@@ -298,4 +352,19 @@ parse_latm_audio_mux_element(parser_t *t, parser_es_t *st,
   st->es_curdts += st->es_frame_duration;
 
   return pkt;
+}
+
+/**
+ * The private data of the stream goes (the parser frees it): what it
+ * holds besides
+ */
+void
+parser_latm_clean(parser_es_t *st)
+{
+  latm_private_t *latm = st->es_priv;
+
+  if (latm) {
+    pktbuf_ref_dec(latm->asc_pb);
+    latm->asc_pb = NULL;
+  }
 }
