@@ -430,6 +430,17 @@ disable:
       }
       break;
 
+    case SCT_FLAC:
+      /* the header of a FLAC stream: "fLaC" and its STREAMINFO block (what
+       * the encoder gives as its header) as the last metadata block */
+      if(ssc->ssc_gh && pktbuf_len(ssc->ssc_gh) == 34) {
+        uint8_t hdr[8 + 34];
+        memcpy(hdr, "fLaC\x80\x00\x00\x22", 8);
+        memcpy(hdr + 8, pktbuf_ptr(ssc->ssc_gh), 34);
+        ebml_append_bin(t, 0x63a2, hdr, sizeof(hdr));
+      }
+      break;
+
     case SCT_THEORA:
     case SCT_VORBIS:
       if(ssc->ssc_gh) {

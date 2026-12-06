@@ -4595,11 +4595,17 @@ htsp_subscription_start(htsp_subscription_t *hs, const streaming_start_t *ss)
       htsmsg_add_u32(c, "rds_uecp", ssc->es_rds_uecp == 0 ? 0 : 1);
     }
 
-    /* (a copy: the writer thread sends the message after the start
+    /* the global header of the stream (AudioSpecificConfig, STREAMINFO of
+     * FLAC, SPS/PPS ...) in the map of the stream, where a client can tell
+     * whose it is; on the top level as before as well */
+    /* (copies: the writer thread sends the message after the start
      * message and its headers may be gone) */
-    if (ssc->ssc_gh)
+    if (ssc->ssc_gh) {
+      htsmsg_add_bin(c, "meta", pktbuf_ptr(ssc->ssc_gh),
+                     pktbuf_len(ssc->ssc_gh));
       htsmsg_add_bin(m, "meta", pktbuf_ptr(ssc->ssc_gh),
                      pktbuf_len(ssc->ssc_gh));
+    }
 
     htsmsg_add_msg(streams, NULL, c);
   }

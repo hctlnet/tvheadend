@@ -38,6 +38,9 @@ tvh_stream_is_copy(TVHCodecProfile *profile, tvh_ssc_t *ssc,
         if (list) {
             txtname = streaming_component_type2txt(ssc->es_type);
             r = htsmsg_is_string_in_list(list, txtname);
+            /* the AAC of DAB+, by its frames of 960 samples */
+            if (!r && ssc->es_type == SCT_AAC && ssc->es_audio_frame == 960)
+                r = htsmsg_is_string_in_list(list, "AAC-960");
             htsmsg_destroy(list);
             if (r)
                 goto cont;
