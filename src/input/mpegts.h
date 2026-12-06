@@ -575,6 +575,8 @@ struct mpegts_mux
 
 /* Service */
 #define MPEGTS_SERVICE_CARRIED 8
+#define MPEGTS_SERVICE_ANNOUNCED 4
+#define MPEGTS_SERVICE_OTHER_PIDS 16
 
 struct mpegts_service
 {
@@ -588,6 +590,29 @@ struct mpegts_service
    */
   uint16_t s_carried_pids[MPEGTS_SERVICE_CARRIED];
   int      s_carried_count;
+
+  /*
+   * Streams of its PMT that tvheadend makes nothing of and a stage tells as
+   * its own (decap_stage_t pmt_stream): what a probe of the mux did not find
+   * in the PIDs as they are - the service is scrambled - it looks for through
+   * the service (mpegts_probe.c). Filled anew by each PMT, with
+   * s_stream_mutex
+   */
+  struct {
+    uint16_t    pid;
+    const void *stage;        /* decap_stage_t */
+    char        address[48];  /* of the stream in the TS, as the stage opens it */
+  } s_announced[MPEGTS_SERVICE_ANNOUNCED];
+  int      s_announced_count;
+
+  /*
+   * The PIDs of the streams of its PMT that tvheadend makes nothing of
+   * (T2-MI, a DAB ensemble, IP in MPE, any data): what a probe finds in such
+   * a PID of the mux is a stream of this service - its sub-mux is carried in
+   * it. Filled anew by each PMT, with s_stream_mutex
+   */
+  uint16_t s_other_pids[MPEGTS_SERVICE_OTHER_PIDS];
+  int      s_other_pids_count;
 
   int (*s_update_pids)(mpegts_service_t *t, struct mpegts_apids *pids);
   int (*s_link)(mpegts_service_t *master, mpegts_service_t *slave);

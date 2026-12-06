@@ -19,6 +19,7 @@
 
 #include "tvheadend.h"
 #include "clock.h"
+#include "input.h"
 #include "input/mpegts/mpegts_decap.h"
 
 #include <stdarg.h>
@@ -61,6 +62,69 @@ mpegts_decap_kind_name ( decap_kind_t kind )
   case DECAP_IQ: return "IQ";
   }
   return "?";
+}
+
+/* the service of the mux whose PMT has all these PIDs as its streams - ones
+ * tvheadend makes nothing of, or takes for something by their stream type
+ * (a DAB ensemble under the private type 0x80): what is unpacked from them
+ * is carried in it. 0: none (or more than one - no service is told then) */
+uint16_t
+mpegts_decap_service_of_pids ( mpegts_mux_t *mm, const uint16_t *pids, int n )
+{
+  mpegts_service_t *s;
+  elementary_stream_t *st;
+  uint16_t sid = 0;
+  int i, k, has;
+
+  if (n <= 0)
+    return 0;
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
+    tvh_mutex_lock(&s->s_stream_mutex);
+    for (i = 0, has = 1; i < n && has; i++) {
+      for (k = 0; k < s->s_other_pids_count && s->s_other_pids[k] != pids[i]; k++)
+        ;
+      has = k < s->s_other_pids_count;
+      if (!has)
+        TAILQ_FOREACH(st, &s->s_components.set_all, es_link)
+          if (st->es_pid == pids[i]) {
+            has = 1;
+            break;
+          }
+    }
+    tvh_mutex_unlock(&s->s_stream_mutex);
+    if (!has)
+      continue;
+    if (sid)
+      return 0;
+    sid = service_id16(s);
+  }
+  return sid;
+}
+
+void
+mpegts_decap_pmt_stream
+  ( mpegts_service_t *s, uint16_t pid, uint8_t stream_type, const uint8_t *desc, size_t desc_len )
+{
+  const decap_stage_t *const *st;
+  char address[sizeof(s->s_announced[0].address)];
+  int i;
+
+  for (st = decap_stages(); *st; st++) {
+    if ((*st)->in != DECAP_TS || !DECAP_STAGE_HAS(*st, pmt_stream))
+      continue;
+    address[0] = '\0';
+    if (!(*st)->pmt_stream(pid, stream_type, desc, desc_len, address, sizeof(address)))
+      continue;
+    address[sizeof(address) - 1] = '\0';
+    if (s->s_announced_count >= MPEGTS_SERVICE_ANNOUNCED)
+      return;
+    i = s->s_announced_count++;
+    s->s_announced[i].pid = pid;
+    s->s_announced[i].stage = *st;
+    strlcpy(s->s_announced[i].address, address, sizeof(s->s_announced[i].address));
+    tvhdebug(LS_DECAP, "%s - PID %d of its PMT (stream type 0x%02X): %s %s",
+             s->s_nicename, pid, stream_type, (*st)->name, address);
+  }
 }
 
 /* a library of the plugin directory: its stages, or why it gave none */

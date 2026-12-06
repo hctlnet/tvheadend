@@ -47,12 +47,21 @@
 #define PROBE_TIME_AFTER   6
 #define PROBE_TIME_MAX     30
 #define PROBE_TIME_NODATA  25
+/* the second look, through services: how long it waits for its first find
+ * (the key of the service has to come first; packets that are not
+ * scrambled may come before), and at most */
+#define PROBE_TIME_SERVICE      20
+#define PROBE_TIME_SERVICE_MAX  40
+/* streams of services looked into at once */
+#define PROBE_PASSES_MAX   8
+#define PROBE_PASS_PIDS    8
 /* the queue of the subscription: a whole transponder for some seconds */
 #define PROBE_QUEUE_SIZE   (16 * 1024 * 1024)
 
 typedef struct mpegts_probe mpegts_probe_t;
 typedef struct probe_node   probe_node_t;
 typedef struct probe_find   probe_find_t;
+typedef struct probe_pass   probe_pass_t;
 
 /* a probe of a node: what found() is told of */
 typedef struct probe_slot {
@@ -67,6 +76,7 @@ struct probe_node {
   probe_find_t        *pn_parent;     /* NULL: the mux itself */
   decap_kind_t         pn_kind;
   int                  pn_depth;
+  uint16_t             pn_sid;        /* its units come through this service of the mux, 0: as they are */
   int                  pn_opened;     /* the probes are open (with the first unit) */
   int                  pn_count;
   const decap_stage_t *pn_stage[PROBE_STAGES_MAX];
@@ -86,9 +96,23 @@ struct probe_find {
   char                *pf_info;
   char                *pf_chain;      /* from the mux to here */
   probe_find_t        *pf_parent;     /* the find whose output it was found in, NULL: in the mux */
+  int                  pf_depth;      /* of its node (which may be freed before the find) */
+  uint16_t             pf_sid;        /* the service of the mux it came through, 0: none */
   int64_t              pf_time;       /* mono, when it was found */
   void                *pf_inst;       /* the stage at the address: not for a TS */
   probe_node_t        *pf_child;      /* the probes of its output */
+};
+
+/* a stream of a service of the mux that its PMT announces - a stage tells it
+ * as its own - and that was not found in the PIDs as they are: the service
+ * is scrambled. The probe of that stage looks at it through the service */
+struct probe_pass {
+  uint16_t             pp_sid;
+  uint16_t             pp_pids[PROBE_PASS_PIDS];
+  int                  pp_npids;
+  profile_chain_t      pp_prch;
+  th_subscription_t   *pp_sub;
+  probe_node_t        *pp_root;
 };
 
 struct mpegts_probe {
@@ -115,12 +139,20 @@ struct mpegts_probe {
   int64_t              pr_last_find;
   uint64_t             pr_packets;
   int                  pr_failed;     /* the mux did not start */
+  /* the second look, through services: from then on the thread gets their
+   * packets (pr_npasses with pr_lock too) */
+  int                  pr_npasses;
+  probe_pass_t        *pr_pass[PROBE_PASSES_MAX];
+  int64_t              pr_start2;
+  uint64_t             pr_packets2;
   int                  pr_nfinds;
   probe_find_t        *pr_finds[PROBE_FINDS_MAX];
 };
 
 static void probe_node_feed ( probe_node_t *n, const decap_unit_t *u );
 static void probe_found ( void *opaque, const decap_found_t *f );
+static void probe_timer_cb ( void *aux );
+static void probe_end ( mpegts_probe_t *pr, const char *why );
 
 /* **************************************************************************
  * The probes
@@ -145,6 +177,21 @@ probe_node_create ( mpegts_probe_t *pr, probe_find_t *parent, decap_kind_t kind,
     n->pn_slot[i].ps_node = n;
     n->pn_slot[i].ps_index = i;
   }
+  return n;
+}
+
+/* the probe of one stage alone, for a stream that stage told by a PMT */
+static probe_node_t *
+probe_node_create_one ( mpegts_probe_t *pr, const decap_stage_t *st, uint16_t sid )
+{
+  probe_node_t *n = calloc(1, sizeof(*n));
+
+  n->pn_probe = pr;
+  n->pn_kind = st->in;
+  n->pn_sid = sid;
+  n->pn_count = 1;
+  n->pn_stage[0] = st;
+  n->pn_slot[0].ps_node = n;
   return n;
 }
 
@@ -243,6 +290,8 @@ probe_found ( void *opaque, const decap_found_t *f )
            st->name, address[0] ? " " : "", address);
   pf->pf_chain = strdup(chain);
   pf->pf_parent = n->pn_parent;
+  pf->pf_depth = n->pn_depth;
+  pf->pf_sid = n->pn_sid;
   pf->pf_time = mclk();
   pr->pr_finds[pr->pr_nfinds++] = pf;
   pr->pr_last_find = pf->pf_time;
@@ -252,6 +301,7 @@ probe_found ( void *opaque, const decap_found_t *f )
   if (st->out == DECAP_TS || pr->pr_closing || n->pn_depth + 1 >= PROBE_DEPTH_MAX)
     return;
   pf->pf_child = probe_node_create(pr, pf, st->out, n->pn_depth + 1);
+  pf->pf_child->pn_sid = n->pn_sid;
   pf->pf_inst = st->open(&mpegts_decap_host, address, probe_find_out, pf);
   if (pf->pf_inst == NULL)
     tvhwarn(LS_DECAP, "%s - the stage %s does not open at '%s', which its probe found",
@@ -304,17 +354,60 @@ probe_source_out ( void *opaque, const decap_unit_t *u )
     probe_node_feed(pr->pr_root, u);
 }
 
+/* packets through the services of the second look: those of an announced
+ * PID that are descrambled, each to the probe of its stream */
+static void
+probe_pass_packets ( mpegts_probe_t *pr, const uint8_t *data, size_t n, int passes )
+{
+  decap_unit_t u = { .stream = 0, .flags = 0, .len = 188 };
+  const probe_pass_t *pp;
+  uint64_t got = 0;
+  uint16_t pid;
+  int i, j;
+
+  for ( ; n >= 188; data += 188, n -= 188) {
+    if (data[0] != 0x47 || (data[3] & 0xc0) != 0)
+      continue;
+    pid = ((data[1] & 0x1f) << 8) | data[2];
+    for (i = 0; i < passes; i++) {
+      pp = pr->pr_pass[i];
+      for (j = 0; j < pp->pp_npids; j++)
+        if (pp->pp_pids[j] == pid) {
+          u.data = data;
+          probe_node_feed(pp->pp_root, &u);
+          got++;
+          break;
+        }
+    }
+  }
+  if (got) {
+    tvh_mutex_lock(&pr->pr_lock);
+    if (pr->pr_first_data == 0)
+      pr->pr_first_data = mclk();
+    pr->pr_packets2 += got;
+    tvh_mutex_unlock(&pr->pr_lock);
+  }
+}
+
 static void
 probe_packets ( mpegts_probe_t *pr, const uint8_t *data, size_t len )
 {
   decap_unit_t u = { .stream = 0, .flags = 0 };
   size_t n = len - len % 188;
+  int passes;
 
   tvh_mutex_lock(&pr->pr_lock);
-  if (pr->pr_first_data == 0 && n)
-    pr->pr_first_data = mclk();
-  pr->pr_packets += n / 188;
+  passes = pr->pr_npasses;
+  if (!passes) {
+    if (pr->pr_first_data == 0 && n)
+      pr->pr_first_data = mclk();
+    pr->pr_packets += n / 188;
+  }
   tvh_mutex_unlock(&pr->pr_lock);
+  if (passes) {
+    probe_pass_packets(pr, data, n, passes);
+    return;
+  }
   if (pr->pr_gs) {
     for ( ; n >= 188; data += 188, n -= 188)
       if (data[0] == 0x47 && (((data[1] & 0x1f) << 8) | data[2]) == DVB_BBFRAMES_PID)
@@ -348,8 +441,11 @@ probe_thread ( void *aux )
     if (msg->sm_type == SMT_MPEGTS)
       probe_packets(pr, pktbuf_ptr(msg->sm_data), pktbuf_len(msg->sm_data));
     else if (msg->sm_type == SMT_NOSTART || msg->sm_type == SMT_NOSTART_WARN) {
+      /* (a service of the second look that does not start: nothing comes
+       * through it, what was found before stands) */
       tvh_mutex_lock(&pr->pr_lock);
-      pr->pr_failed = 1;
+      if (!pr->pr_npasses)
+        pr->pr_failed = 1;
       tvh_mutex_unlock(&pr->pr_lock);
     }
     streaming_msg_free(msg);
@@ -388,10 +484,21 @@ probe_find_name ( const probe_find_t *pf, char *buf, size_t len )
 /* the sub-mux of a TS that was found: made, or found again (its label, if
  * the probe tells another now); scanned as its parent was, new or known -
  * its services, and its probe looks into it. 1 when it is new */
+/* the service of the mux a find is carried in: that of the stream of the mux
+ * it was found in */
+static uint16_t
+probe_find_sid ( const probe_find_t *pf )
+{
+  while (pf->pf_sid == 0 && pf->pf_parent)
+    pf = pf->pf_parent;
+  return pf->pf_sid;
+}
+
 static int
 probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
 {
   mpegts_mux_t *sub = mpegts_submux_find(pr->pr_mm, pf->pf_chain);
+  const uint16_t sid = probe_find_sid(pf);
   char name[256];
   int made = 0;
 
@@ -409,6 +516,13 @@ probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
     free(sub->mm_sub_label);
     sub->mm_sub_label = strdup(name);
     mpegts_mux_update_names(sub);
+    idnode_changed(&sub->mm_id);
+  }
+  /* in a stream a service of the mux has: its PIDs are taken through it */
+  if (sid && sub->mm_sub_service != sid) {
+    tvhinfo(LS_DECAP, "%s - the sub-mux \"%s\" is carried in the service %d", pr->pr_name,
+            pf->pf_chain, sid);
+    sub->mm_sub_service = sid;
     idnode_changed(&sub->mm_id);
   }
   if (sub->mm_enabled == MM_ENABLE)
@@ -534,11 +648,26 @@ probe_finds_msg ( mpegts_probe_t *pr )
       htsmsg_add_str(e, "label", pf->pf_label);
     if (pf->pf_info)
       htsmsg_add_str(e, "info", pf->pf_info);
-    htsmsg_add_s32(e, "depth", pf->pf_node->pn_depth);
+    htsmsg_add_s32(e, "depth", pf->pf_depth);
+    if (probe_find_sid(pf))
+      htsmsg_add_u32(e, "service", probe_find_sid(pf));
     htsmsg_add_s64(e, "after_ms", mono2ms(pf->pf_time - (pr->pr_first_data ?: pr->pr_start)));
     htsmsg_add_msg(l, NULL, e);
   }
   return l;
+}
+
+/* the subscriptions of the second look end */
+static void
+probe_pass_unsubscribe ( mpegts_probe_t *pr )
+{
+  int i;
+
+  for (i = 0; i < pr->pr_npasses; i++)
+    if (pr->pr_pass[i]->pp_sub) {
+      subscription_unsubscribe(pr->pr_pass[i]->pp_sub, UNSUBSCRIBE_FINAL);
+      pr->pr_pass[i]->pp_sub = NULL;
+    }
 }
 
 static void
@@ -552,6 +681,7 @@ probe_free ( mpegts_probe_t *pr )
     subscription_unsubscribe(pr->pr_sub, UNSUBSCRIBE_FINAL);
     pr->pr_sub = NULL;
   }
+  probe_pass_unsubscribe(pr);
   profile_chain_close(&pr->pr_prch);
   if (atomic_get(&pr->pr_run)) {
     tvh_mutex_lock(&pr->pr_sq.sq_mutex);
@@ -564,6 +694,15 @@ probe_free ( mpegts_probe_t *pr )
   if (pr->pr_root) {
     probe_node_close(pr->pr_root);
     free(pr->pr_root);
+  }
+  for (i = 0; i < pr->pr_npasses; i++) {
+    probe_pass_t *pp = pr->pr_pass[i];
+    profile_chain_close(&pp->pp_prch);
+    if (pp->pp_root) {
+      probe_node_close(pp->pp_root);
+      free(pp->pp_root);
+    }
+    free(pp);
   }
   decap_gs_source_destroy(pr->pr_gs);
   decap_iq_source_destroy(pr->pr_iq);
@@ -596,6 +735,7 @@ probe_end ( mpegts_probe_t *pr, const char *why )
     subscription_unsubscribe(pr->pr_sub, UNSUBSCRIBE_FINAL);
     pr->pr_sub = NULL;
   }
+  probe_pass_unsubscribe(pr);
   if (atomic_get(&pr->pr_run)) {
     tvh_mutex_lock(&pr->pr_sq.sq_mutex);
     atomic_set(&pr->pr_run, 0);
@@ -605,14 +745,25 @@ probe_end ( mpegts_probe_t *pr, const char *why )
   }
   if (pr->pr_root)
     probe_node_close(pr->pr_root);
-  tvhinfo(LS_DECAP, "%s - probe ended (%s) after %.1f s (data after %.1f s), %"PRIu64" packets: %d finds",
-          pr->pr_name, why, mono2ms(mclk() - pr->pr_start) / 1000.0,
-          pr->pr_first_data ? mono2ms(pr->pr_first_data - pr->pr_start) / 1000.0 : -1.0,
-          pr->pr_packets, pr->pr_nfinds);
+  for (i = 0; i < pr->pr_npasses; i++)
+    probe_node_close(pr->pr_pass[i]->pp_root);
+  if (pr->pr_npasses)
+    tvhinfo(LS_DECAP, "%s - probe ended (%s) after %.1f s, %"PRIu64" packets; through %d service(s) "
+            "(data after %.1f s) %"PRIu64" packets: %d finds",
+            pr->pr_name, why, mono2ms(mclk() - pr->pr_start) / 1000.0, pr->pr_packets,
+            pr->pr_npasses,
+            pr->pr_first_data ? mono2ms(pr->pr_first_data - pr->pr_start2) / 1000.0 : -1.0,
+            pr->pr_packets2, pr->pr_nfinds);
+  else
+    tvhinfo(LS_DECAP, "%s - probe ended (%s) after %.1f s (data after %.1f s), %"PRIu64" packets: %d finds",
+            pr->pr_name, why, mono2ms(mclk() - pr->pr_start) / 1000.0,
+            pr->pr_first_data ? mono2ms(pr->pr_first_data - pr->pr_start) / 1000.0 : -1.0,
+            pr->pr_packets, pr->pr_nfinds);
   for (i = 0; i < pr->pr_nfinds; i++) {
     pf = pr->pr_finds[i];
-    tvhdebug(LS_DECAP, "%s -   %s%s%s%s", pr->pr_name, pf->pf_chain,
-             pf->pf_label ? " \"" : "", pf->pf_label ?: "", pf->pf_label ? "\"" : "");
+    tvhdebug(LS_DECAP, "%s -   %s%s%s%s%s", pr->pr_name, pf->pf_chain,
+             pf->pf_label ? " \"" : "", pf->pf_label ?: "", pf->pf_label ? "\"" : "",
+             probe_find_sid(pf) ? " (in a service)" : "");
     if (pf->pf_info)
       tvhdebug(LS_DECAP, "%s -     %s", pr->pr_name, pf->pf_info);
   }
@@ -635,6 +786,180 @@ probe_end ( mpegts_probe_t *pr, const char *why )
   mpegts_network_scan_kick(NULL);
 }
 
+/*
+ * The second look. A stream of a service that tvheadend makes nothing of
+ * may be one a stage unpacks, and the stage may tell so by the PMT
+ * (pmt_stream) - T2-MI is announced so. In a scrambled service the probes
+ * saw only scrambled packets of it: now the probe of that stage alone
+ * looks at the stream through the service, descrambled as a client gets
+ * it. What it finds is carried in that service (parent_service).
+ */
+
+/* whether the first look found this stream of the mux, which a service of
+ * it announces: it is a stream of that service then - what is found in it
+ * is carried in the service, clear as it may be now */
+static int
+probe_found_at ( mpegts_probe_t *pr, const decap_stage_t *st, const char *address, uint16_t sid )
+{
+  probe_find_t *pf;
+  int i, r = 0;
+
+  tvh_mutex_lock(&pr->pr_lock);
+  for (i = 0; i < pr->pr_nfinds && !r; i++) {
+    pf = pr->pr_finds[i];
+    r = pf->pf_node == pr->pr_root && pf->pf_stage == st && !strcmp(pf->pf_address, address);
+    if (r && pf->pf_sid == 0)
+      pf->pf_sid = sid;
+  }
+  tvh_mutex_unlock(&pr->pr_lock);
+  return r;
+}
+
+static probe_pass_t *
+probe_pass_create ( mpegts_probe_t *pr, mpegts_service_t *svc, const decap_stage_t *st,
+                    const char *address )
+{
+  probe_pass_t *pp;
+  int error = 0;
+  int n;
+
+  if (!DECAP_STAGE_HAS(st, in_pids))
+    return NULL;
+  pp = calloc(1, sizeof(*pp));
+  n = st->in_pids(address, pp->pp_pids, PROBE_PASS_PIDS);
+  if (n <= 0) {
+    free(pp);
+    return NULL;
+  }
+  pp->pp_npids = n;
+  pp->pp_sid = service_id16(svc);
+  /* the service carries the PIDs from now on: streams of it, descrambled */
+  mpegts_service_carry(svc, pp->pp_pids, n);
+  pp->pp_root = probe_node_create_one(pr, st, pp->pp_sid);
+  profile_chain_init(&pp->pp_prch, NULL, svc, 0);
+  pp->pp_prch.prch_st = &pr->pr_sq.sq_st;
+  pp->pp_prch.prch_flags = SUBSCRIPTION_MPEGTS;
+  pp->pp_sub = subscription_create_from_service(&pp->pp_prch, NULL, pr->pr_scan_weight, "probe",
+                                                SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT |
+                                                SUBSCRIPTION_CONTACCESS,
+                                                NULL, NULL, pr->pr_name, &error);
+  if (pp->pp_sub == NULL) {
+    tvhdebug(LS_DECAP, "%s - no look through the service %d for %s %s (%s)", pr->pr_name,
+             pp->pp_sid, st->name, address, streaming_code2txt(error ?: SM_CODE_TUNING_FAILED));
+    profile_chain_close(&pp->pp_prch);
+    free(pp->pp_root);
+    free(pp);
+    return NULL;
+  }
+  pp->pp_sub->ths_flags &= ~SUBSCRIPTION_ONESHOT;
+  tvhinfo(LS_DECAP, "%s - its service %d announces %s %s, not found as it is: "
+          "looking through the service", pr->pr_name, pp->pp_sid, st->name, address);
+  return pp;
+}
+
+/* what the first look found in PIDs that the PMT of a service lists as its
+ * streams is carried in that service, clear as it is now: a T2-MI stream, a
+ * DAB ensemble, IP in MPE in the one stream of a "radio" service */
+#define PROBE_FIND_PIDS 8
+
+static void
+probe_finds_services ( mpegts_probe_t *pr )
+{
+  struct {
+    probe_find_t *pf;
+    uint16_t      pids[PROBE_FIND_PIDS];
+    int           n;
+  } *fp;
+  probe_find_t *pf;
+  uint16_t sid;
+  int i, k = 0;
+
+  if (pr->pr_kind != DECAP_TS || pr->pr_nfinds == 0)
+    return;
+  fp = calloc(pr->pr_nfinds, sizeof(*fp));
+  tvh_mutex_lock(&pr->pr_lock);
+  for (i = 0; i < pr->pr_nfinds; i++) {
+    pf = pr->pr_finds[i];
+    if (pf->pf_node != pr->pr_root || pf->pf_sid || !DECAP_STAGE_HAS(pf->pf_stage, in_pids))
+      continue;
+    fp[k].n = pf->pf_stage->in_pids(pf->pf_address, fp[k].pids, PROBE_FIND_PIDS);
+    if (fp[k].n > 0 && fp[k].n <= PROBE_FIND_PIDS)
+      fp[k++].pf = pf;
+  }
+  tvh_mutex_unlock(&pr->pr_lock);
+  for (i = 0; i < k; i++) {
+    sid = mpegts_decap_service_of_pids(pr->pr_mm, fp[i].pids, fp[i].n);
+    if (sid == 0)
+      continue;
+    tvh_mutex_lock(&pr->pr_lock);
+    fp[i].pf->pf_sid = sid;
+    tvh_mutex_unlock(&pr->pr_lock);
+  }
+  free(fp);
+}
+
+/* how many streams the second look takes up, 0: there is none */
+static int
+probe_pass_start ( mpegts_probe_t *pr )
+{
+  mpegts_mux_t *mm = pr->pr_mm;
+  mpegts_service_t *svc;
+  probe_pass_t *made[PROBE_PASSES_MAX];
+  struct {
+    const decap_stage_t *stage;
+    char                 address[sizeof(svc->s_announced[0].address)];
+  } an[MPEGTS_SERVICE_ANNOUNCED];
+  int i, n, k = 0;
+
+  if (pr->pr_kind != DECAP_TS || pr->pr_npasses)
+    return 0;
+  probe_finds_services(pr);
+  LIST_FOREACH(svc, &mm->mm_services, s_dvb_mux_link) {
+    tvh_mutex_lock(&svc->s_stream_mutex);
+    n = svc->s_announced_count;
+    for (i = 0; i < n; i++) {
+      an[i].stage = svc->s_announced[i].stage;
+      strlcpy(an[i].address, svc->s_announced[i].address, sizeof(an[i].address));
+    }
+    tvh_mutex_unlock(&svc->s_stream_mutex);
+    for (i = 0; i < n && k < PROBE_PASSES_MAX; i++) {
+      if (probe_found_at(pr, an[i].stage, an[i].address, service_id16(svc)))
+        continue;
+      made[k] = probe_pass_create(pr, svc, an[i].stage, an[i].address);
+      if (made[k])
+        k++;
+    }
+  }
+  if (k == 0)
+    return 0;
+  /* from here on the thread gets the packets of the services, and the times
+   * count anew; the mux as it is has been looked at */
+  tvh_mutex_lock(&pr->pr_lock);
+  for (i = 0; i < k; i++)
+    pr->pr_pass[i] = made[i];
+  pr->pr_npasses = k;
+  pr->pr_first_data = 0;
+  pr->pr_last_find = 0;
+  tvh_mutex_unlock(&pr->pr_lock);
+  pr->pr_start2 = mclk();
+  if (pr->pr_sub) {
+    subscription_unsubscribe(pr->pr_sub, UNSUBSCRIBE_FINAL);
+    pr->pr_sub = NULL;
+  }
+  return k;
+}
+
+/* the look so far has been long enough: the second one begins, or the probe
+ * ends */
+static void
+probe_next ( mpegts_probe_t *pr, const char *why )
+{
+  if (probe_pass_start(pr))
+    mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));
+  else
+    probe_end(pr, why);
+}
+
 /* once a second: whether the probe has looked long enough */
 static void
 probe_timer_cb ( void *aux )
@@ -654,20 +979,32 @@ probe_timer_cb ( void *aux )
     probe_end(pr, "the mux did not start");
     return;
   }
-  if (first == 0) {
-    if (now - pr->pr_start >= sec2mono(PROBE_TIME_NODATA))
-      probe_end(pr, "no data");
+  if (pr->pr_npasses) {
+    /* the second look: until nothing new comes after a find, or none came */
+    if (last ? now - last >= sec2mono(PROBE_TIME_AFTER) ||
+               now - pr->pr_start2 >= sec2mono(PROBE_TIME_SERVICE_MAX)
+             : now - pr->pr_start2 >= sec2mono(PROBE_TIME_SERVICE))
+      probe_end(pr, last ? "nothing new" : first ? "nothing found through the services"
+                                                 : "nothing came through the services");
     else
       mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));
     return;
   }
+  if (first == 0) {
+    if (now - pr->pr_start >= sec2mono(PROBE_TIME_NODATA)) {
+      probe_end(pr, "no data");
+      return;
+    }
+    mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));
+    return;
+  }
   if (now - first >= sec2mono(PROBE_TIME_MAX)) {
-    probe_end(pr, "the longest time");
+    probe_next(pr, "the longest time");
     return;
   }
   if (now - first >= sec2mono(PROBE_TIME_MIN) &&
       (last == 0 || now - last >= sec2mono(PROBE_TIME_AFTER))) {
-    probe_end(pr, last ? "nothing new" : "nothing found");
+    probe_next(pr, last ? "nothing new" : "nothing found");
     return;
   }
   mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));

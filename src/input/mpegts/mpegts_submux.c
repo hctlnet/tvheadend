@@ -1218,11 +1218,14 @@ submux_parent_service ( const mpegts_submux_t *sm, const mpegts_mux_t *mm, mpegt
   if (mm->mm_sub_service == 0 || sm->sm_source)
     return NULL;
   svc = mpegts_service_find(parent, mm->mm_sub_service, 0, 0, NULL);
+  /* (a service that is switched off starts for nobody) */
+  if (svc && !svc->s_enabled)
+    svc = NULL;
   n = submux_first_pids(sm, p);
   if (svc == NULL || n == 0) {
     tvhwarn(LS_DECAP, "%s - %s: its PIDs are taken as they are, not descrambled",
             sm->sm_name, svc ? "its first stage names no PIDs for a service to carry"
-                             : "the service of its parent is not there");
+                             : "the service of its parent is not there, or switched off");
     return NULL;
   }
   mpegts_service_carry(svc, p, n);
