@@ -66,6 +66,8 @@ OPTIONS=(
   "pcre2:auto"
   "uriparser:auto"
   "decap:auto"
+  "sdr:auto"
+  "sdr_usb:auto"
   "ccache:auto"
   "tvhcsa:auto"
   "bundle:no"
@@ -630,6 +632,32 @@ if enabled_or_auto decap; then
 fi
 
 #
+# Software defined radios (RTL-SDR): an input that delivers the I/Q samples
+# of a window of the spectrum. What is in a window the stages know, so it
+# needs them.
+# sdr_usb: librtlsdr, for the sticks at this computer; without it only sticks
+# that an rtl_tcp server serves. (Not "rtlsdr": enabling the option sdr
+# would rewrite every option whose name ends with it.)
+#
+if enabled decap && enabled_or_auto sdr; then
+  enable sdr
+else
+  enabled sdr && die "software defined radios need tvh-decap (use --disable-sdr)"
+  disable sdr
+fi
+if enabled sdr && enabled_or_auto sdr_usb; then
+  if check_pkg librtlsdr; then
+    enable sdr_usb
+  elif enabled sdr_usb; then
+    die "librtlsdr not found (use --disable-sdr_usb)"
+  else
+    disable sdr_usb
+  fi
+else
+  disable sdr_usb
+fi
+
+#
 # Bundling
 #
 if enabled bundle; then
@@ -929,11 +957,12 @@ fi
 disable mpegts
 disable mpegts_dvb
 if enabled linuxdvb || enabled iptv || enabled tsfile || enabled satip_client || \
-   enabled hdhomerun_client || enabled satip_server;
+   enabled hdhomerun_client || enabled satip_server || enabled sdr;
 then
   enable mpegts
 fi
-if enabled linuxdvb || enabled satip_client || enabled hdhomerun_client || enabled satip_server; then
+if enabled linuxdvb || enabled satip_client || enabled hdhomerun_client || enabled satip_server || \
+   enabled sdr; then
   enable mpegts_dvb
 fi
 # the stages of sub-muxes know DVB muxes (a transponder tuned for its

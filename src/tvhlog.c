@@ -170,6 +170,7 @@ tvhlog_subsys_t tvhlog_subsystems[] = {
   [LS_SATIPS]        = { "satips",        N_("SAT>IP Server") },
   [LS_DECAP]         = { "decap",         N_("Sub-mux stages") },
   [LS_TVHDHOMERUN]   = { "tvhdhomerun",   N_("TVHDHomeRun Client") },
+  [LS_SDR]           = { "sdr",           N_("Software Defined Radio") },
   [LS_PSIP]          = { "psip",          N_("ATSC PSIP EPG") },
   [LS_OPENTV]        = { "opentv",        N_("OpenTV EPG") },
   [LS_PYEPG]         = { "pyepg",         N_("PyEPG Import") },

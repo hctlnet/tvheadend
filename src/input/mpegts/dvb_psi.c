@@ -2370,6 +2370,7 @@ psi_tables_install ( mpegts_input_t *mi, mpegts_mux_t *mm,
       psi_tables_atsc_c(mm);
     break;
   case DVB_SYS_NONE:
+  case DVB_SYS_SDR:
   case DVB_SYS_DVBH:
   case DVB_SYS_DTMB:
   case DVB_SYS_CMMB:

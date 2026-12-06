@@ -1,0 +1,141 @@
+/*
+ *  Tvheadend - software defined radios (RTL-SDR) as an input of I/Q samples
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU General Public License as published by
+ *  the Free Software Foundation, either version 3 of the License, or
+ *  (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef __TVH_SDR_PRIVATE_H__
+#define __TVH_SDR_PRIVATE_H__
+
+#include "input.h"
+#include "sdr.h"
+
+typedef struct sdr_device   sdr_device_t;
+typedef struct sdr_frontend sdr_frontend_t;
+typedef struct sdr_source   sdr_source_t;
+
+/*
+ * A radio: an RTL-SDR stick at this computer (librtlsdr), or one that an
+ * rtl_tcp server at another computer serves. It has one frontend.
+ */
+struct sdr_device
+{
+  tvh_hardware_t;
+
+  int             sd_tcp;        /* served by rtl_tcp */
+  char           *sd_serial;     /* USB: its serial number */
+  int             sd_serial_nth; /* USB: which of the sticks with that
+                                    number (0 the first, sdr_discover_usb) */
+  char           *sd_host;       /* rtl_tcp: the server */
+  int             sd_port;
+  int64_t         sd_tcp_retry;  /* rtl_tcp: no new try before (mclk) */
+  char           *sd_name;       /* what it calls itself */
+
+  sdr_frontend_t *sd_frontend;
+};
+
+/*
+ * Its frontend tunes the muxes of SDR networks: a mux there is a window of
+ * the spectrum, and what the frontend delivers of it are the samples, in
+ * the packets of a PID (DECAP_IQ_PID). What is in a window - a DAB block,
+ * FM stations - the stages of its sub-muxes know, not the frontend.
+ */
+struct sdr_frontend
+{
+  mpegts_input_t;
+
+  sdr_device_t          *sf_device;
+
+  /* settings */
+  int                    sf_gain;       /* tuner gain in tenths of a dB, 0: automatic */
+  int                    sf_ppm;        /* frequency correction of its crystal */
+  int                    sf_hf_input;   /* below SDR_DIRECT_BELOW: the input of the converter, 1 I, 2 Q */
+
+  /* reception */
+  sdr_source_t          *sf_source;
+  mpegts_mux_instance_t *sf_mmi;        /* of the mux that is tuned, for the input thread */
+  pthread_t              sf_thread;
+  int                    sf_running;    /* the input thread is to go on (atomic) */
+  int                    sf_thread_started;
+  mtimer_t               sf_monitor_timer;
+  mtimer_t               sf_close_timer;  /* the radio is closed when no mux follows */
+  uint32_t               sf_centre;     /* where the radio is tuned */
+  int                    sf_looks;      /* of the monitor at this mux */
+
+  /* what the input thread last found, for the monitor */
+  tvh_mutex_t            sf_stats_lock;
+  uint64_t               sf_bytes;      /* samples delivered, in bytes */
+  int                    sf_level;      /* of the samples, 0..65535 of full scale */
+  int                    sf_clipped;    /* of 10000 samples, at the limits of the converter */
+  int                    sf_gain_index; /* the gain the level control chose, -1: none */
+  int                    sf_gain_now;   /* in tenths of a dB, -1: not known */
+  int                    sf_failed;     /* the radio stopped delivering */
+};
+
+extern const idclass_t sdr_device_class;
+extern const idclass_t sdr_frontend_class;
+
+static inline void sdr_device_changed ( sdr_device_t *sd )
+  { idnode_changed(&sd->th_id); }
+
+sdr_frontend_t *sdr_frontend_create ( sdr_device_t *sd, htsmsg_t *conf );
+void sdr_frontend_delete ( sdr_frontend_t *sf );
+void sdr_frontend_save ( sdr_frontend_t *sf, htsmsg_t *m );
+
+/*
+ * The radio itself (sdr_source.c): opened for a frequency, read in blocks of
+ * unsigned 8-bit I/Q pairs
+ */
+#define SDR_SAMPLE_RATE 2048000
+/* The tuner of a stick starts at about 24 MHz. Below, the converter of the
+ * RTL2832 takes the antenna itself, at one of its two inputs ("direct
+ * sampling"): long, medium and short wave. */
+#define SDR_DIRECT_BELOW 24000000
+
+/* the seconds after an rtl_tcp server did not answer before it is asked again */
+#define SDR_TCP_RETRY 30
+
+/* how many sticks librtlsdr sees, and the serial number and name of one
+ * (0, -1 without librtlsdr) */
+int sdr_usb_count ( void );
+int sdr_usb_info ( int index, char *serial, size_t serial_size, char *name, size_t name_size );
+
+/* gain: of the tuner in tenths of a dB; 0: the highest it has, to be
+ * controlled by sdr_source_gain_set() (its own gain control where the gains
+ * are not known). direct: 0 the tuner, 1 or 2 the input of the converter
+ * that is sampled directly (no gain then, but the gain control of the
+ * RTL2832, which lifts weak signals over the 8 bits of its output). err:
+ * why it failed */
+sdr_source_t *sdr_source_open
+  ( const sdr_device_t *sd, uint32_t freq, int gain, int ppm, int direct, char *err, size_t errsize );
+/* up to len bytes, waiting timeout_ms at most: the number read, 0 when none
+ * came in that time, -1 when the radio is gone */
+/* lost: the bytes lost before what was read (a stick whose samples were not
+ * fetched in time), 0 none */
+ssize_t sdr_source_read ( sdr_source_t *ss, uint8_t *buf, size_t len, int timeout_ms, uint64_t *lost );
+/* the gains the tuner has (0: not known), rising with their index; one of
+ * them set: what it is in tenths of a dB, -1 where that is not known */
+int sdr_source_gain_count ( const sdr_source_t *ss );
+int sdr_source_gain_set ( sdr_source_t *ss, int index );
+/* ... what the gain of an index is, in tenths of a dB, without setting it;
+ * -1 where that is not known (a radio served by rtl_tcp) */
+int sdr_source_gain_value ( const sdr_source_t *ss, int index );
+void sdr_source_close ( sdr_source_t *ss );
+/* A radio that stays open between muxes (a scan of a band tunes one after
+ * the other): idle, its samples are dropped; tuned again as it was opened.
+ * -1: this one cannot, it is closed and opened anew. */
+int sdr_source_idle ( sdr_source_t *ss );
+int sdr_source_retune ( sdr_source_t *ss, uint32_t freq, int gain, int ppm, int direct );
+
+#endif /* __TVH_SDR_PRIVATE_H__ */

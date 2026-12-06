@@ -88,6 +88,11 @@ mpegts_init ( int linuxdvb_mask, int nosatip, str_list_t *satip_client,
   tvhdhomerun_init();
 #endif
 
+  /* Software defined radios */
+#if ENABLE_SDR
+  sdr_init();
+#endif
+
   /* Mux schedulers */
 #if ENABLE_MPEGTS
   mpegts_mux_sched_init();
@@ -114,6 +119,9 @@ mpegts_done ( void )
 #endif
 #if ENABLE_HDHOMERUN_CLIENT
   tvhftrace(LS_MAIN, tvhdhomerun_done);
+#endif
+#if ENABLE_SDR
+  tvhftrace(LS_MAIN, sdr_done);
 #endif
 #if ENABLE_TSFILE
   tvhftrace(LS_MAIN, tsfile_done);

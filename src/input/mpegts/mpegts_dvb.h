@@ -80,6 +80,7 @@ extern const idclass_t dvb_network_isdb_c_class;
 extern const idclass_t dvb_network_isdb_s_class;
 extern const idclass_t dvb_network_dtmb_class;
 extern const idclass_t dvb_network_dab_class;
+extern const idclass_t dvb_network_sdr_class;
 
 void dvb_network_init ( void );
 void dvb_network_done ( void );
@@ -119,6 +120,7 @@ extern const idclass_t dvb_mux_isdb_c_class;
 extern const idclass_t dvb_mux_isdb_s_class;
 extern const idclass_t dvb_mux_dtmb_class;
 extern const idclass_t dvb_mux_dab_class;
+extern const idclass_t dvb_mux_sdr_class;
 
 dvb_mux_t *dvb_mux_create0
   (dvb_network_t *ln, uint32_t onid, uint32_t tsid,

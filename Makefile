@@ -451,6 +451,15 @@ SRCS-DECAP = \
 SRCS-${CONFIG_DECAP} += $(SRCS-DECAP)
 I18N-C += $(SRCS-DECAP)
 
+# Software defined radios (RTL-SDR): an input of I/Q samples, for the
+# stages that take them
+SRCS-SDR = \
+	src/input/mpegts/sdr/sdr.c \
+	src/input/mpegts/sdr/sdr_frontend.c \
+	src/input/mpegts/sdr/sdr_source.c
+SRCS-${CONFIG_SDR} += $(SRCS-SDR)
+I18N-C += $(SRCS-SDR)
+
 # SATIP Client
 SRCS-SATIP-CLIENT = \
 	src/input/mpegts/satip/satip.c \

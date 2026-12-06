@@ -45,9 +45,10 @@
 
 /* bytes the queue of a sub-mux takes before it drops (the tuner of the
  * parent does not wait for the thread of the sub-mux); with BBFrames the
- * whole transponder comes: some seconds of it */
+ * whole transponder comes, with samples the whole window: some seconds of
+ * either */
 #define SUBMUX_QUEUE_SIZE     (4 * 1024 * 1024)
-#define SUBMUX_QUEUE_SIZE_GS  (32 * 1024 * 1024)
+#define SUBMUX_QUEUE_SIZE_RAW (32 * 1024 * 1024)
 
 /* what the subscription on the parent takes from the clients of the
  * sub-mux besides their weight: the inputs keep tuners from the EPG and
@@ -83,6 +84,7 @@ struct mpegts_submux {
   int                    sm_nlinks;
   submux_link_t          sm_links[SUBMUX_CHAIN_MAX];
   decap_gs_source_t     *sm_source; /* the parent delivers BBFrames: the frames out of its packets */
+  decap_iq_source_t     *sm_iq;     /* the parent delivers I/Q samples: out of its packets */
   sbuf_t                 sm_out;    /* what the last stage gave */
   /* the PIDs the clients of the sub-mux take, for the thread that feeds the
    * last stage (which then need not make all of its TS): count -1, all */
@@ -162,10 +164,14 @@ submux_parent ( const mpegts_mux_t *mm )
 static decap_kind_t
 submux_parent_kind ( mpegts_mux_t *parent )
 {
-  if (!mpegts_mux_is_submux(parent) &&
-      idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class) &&
+  if (mpegts_mux_is_submux(parent))
+    return DECAP_TS;
+  if (idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class) &&
       ((dvb_mux_t *)parent)->lm_frames)
     return DECAP_GS;
+  /* a window of the spectrum: the samples of a radio */
+  if (idnode_is_instance(&parent->mm_id, &dvb_mux_sdr_class))
+    return DECAP_IQ;
   return DECAP_TS;
 }
 
@@ -187,7 +193,7 @@ submux_link_out ( void *opaque, const decap_unit_t *u )
   }
 }
 
-/* a frame of the parent, for the first stage */
+/* a frame or samples of the parent, for the first stage */
 static void
 submux_source_out ( void *opaque, const decap_unit_t *u )
 {
@@ -277,6 +283,10 @@ submux_parent_pids ( const mpegts_submux_t *sm, mpegts_apids_t *pids )
 
   if (sm->sm_source) {
     mpegts_pid_add(pids, DVB_BBFRAMES_PID, MPS_WEIGHT_RAW);
+    return;
+  }
+  if (sm->sm_iq) {
+    mpegts_pid_add(pids, DECAP_IQ_PID, MPS_WEIGHT_RAW);
     return;
   }
   n = submux_first_pids(sm, p);
@@ -430,6 +440,10 @@ submux_packets ( mpegts_submux_t *sm, const uint8_t *data, size_t len )
         sm->sm_in_packets++;
         decap_gs_source_packet(sm->sm_source, data);
       }
+  } else if (sm->sm_iq) {
+    sm->sm_in_packets += len / 188;
+    for ( ; len >= 188; data += 188, len -= 188)
+      decap_iq_source_packet(sm->sm_iq, data);
   } else {
     submux_ts_packets(sm, l, data, len - len % 188);
   }
@@ -527,6 +541,7 @@ submux_free ( mpegts_submux_t *sm )
               "one stream", sm->sm_name);
     decap_gs_source_destroy(sm->sm_source);
   }
+  decap_iq_source_destroy(sm->sm_iq);
   if (sm->sm_scrambled)
     tvhlog(sm->sm_in_packets ? LOG_DEBUG : LOG_WARNING, LS_DECAP,
            "%s - %"PRIu64" packets of its parent came scrambled, %"PRIu64" clear",
@@ -723,9 +738,11 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
   sm->sm_pids_count = -1;
   tvh_mutex_init(&sm->sm_pids_lock, NULL);
   sbuf_init(&sm->sm_out);
-  streaming_queue_init(&sm->sm_sq, 0, kind == DECAP_GS ? SUBMUX_QUEUE_SIZE_GS : SUBMUX_QUEUE_SIZE);
+  streaming_queue_init(&sm->sm_sq, 0, kind == DECAP_TS ? SUBMUX_QUEUE_SIZE : SUBMUX_QUEUE_SIZE_RAW);
   if (kind == DECAP_GS)
     sm->sm_source = decap_gs_source_create(submux_source_out, sm);
+  if (kind == DECAP_IQ)
+    sm->sm_iq = decap_iq_source_create(submux_source_out, sm);
   if (submux_chain_open(sm, mm, kind)) {
     submux_free(sm);
     return SM_CODE_TUNING_FAILED;
@@ -753,7 +770,8 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
     return error ?: SM_CODE_TUNING_FAILED;
   }
   tvhdebug(LS_DECAP, "%s - from the %s of %s%s by \"%s\"", mm->mm_nicename,
-           kind == DECAP_GS ? "BBFrames" : "transport stream", parent->mm_nicename,
+           kind == DECAP_GS ? "BBFrames" : kind == DECAP_IQ ? "samples" : "transport stream",
+           parent->mm_nicename,
            svc ? ", through its service" : "", mm->mm_sub_chain);
 
   /* the tables of the sub-mux open their PIDs before the stream comes */

@@ -812,7 +812,8 @@ static const struct strtab delsystab[] = {
   { "CMMB",         DVB_SYS_CMMB },
   { "DAB",          DVB_SYS_DAB },
   { "DSS",          DVB_SYS_DSS },
-  { "TURBO",        DVB_SYS_TURBO }
+  { "TURBO",        DVB_SYS_TURBO },
+  { "SDR",          DVB_SYS_SDR }
 };
 dvb_str2val(delsys);
 
@@ -850,6 +851,8 @@ dvb_delsys2type ( mpegts_network_t *ln, dvb_fe_delivery_system_t delsys )
       return DVB_TYPE_DTMB;
     case DVB_SYS_DAB:
       return DVB_TYPE_DAB;
+    case DVB_SYS_SDR:
+      return DVB_TYPE_SDR;
     default:
       return DVB_TYPE_NONE;
   }
@@ -1061,6 +1064,7 @@ static const struct strtab typetab[] = {
   {"ISDB-C",    DVB_TYPE_ISDB_C},
   {"ISDB-S",    DVB_TYPE_ISDB_S},
   {"DAB",       DVB_TYPE_DAB},
+  {"SDR",       DVB_TYPE_SDR},
   {"DVBT",      DVB_TYPE_T},
   {"DVBC",      DVB_TYPE_C},
   {"DVBS",      DVB_TYPE_S},

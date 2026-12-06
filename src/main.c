@@ -161,7 +161,7 @@ const tvh_caps_t tvheadend_capabilities[] = {
 #if ENABLE_CWC || ENABLE_CAPMT || ENABLE_CONSTCW || ENABLE_CCCAM || ENABLE_LINUXDVB_CA
   { "caclient", NULL },
 #endif
-#if ENABLE_LINUXDVB || ENABLE_SATIP_CLIENT || ENABLE_HDHOMERUN_CLIENT
+#if ENABLE_LINUXDVB || ENABLE_SATIP_CLIENT || ENABLE_HDHOMERUN_CLIENT || ENABLE_SDR
   { "tvadapters", NULL },
 #endif
   { "dvbids", NULL }, /* HTSP: onid, tsid and sid in the sourceinfo */

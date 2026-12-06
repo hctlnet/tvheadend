@@ -1851,6 +1851,7 @@ config_boot
   config.label_formatting = 0;
   config.dvr_show_seconds = 1;
   config.hdhomerun_ip = tvh_strdup("");
+  config.rtltcp_servers = tvh_strdup("");
   config.local_ip = tvh_strdup("");
   config.local_port = 0;
   config.page_size_ui = 50;
@@ -2000,6 +2001,7 @@ void config_done ( void )
   free(config.cors_origin);
   free(config.date_mask);
   free(config.hdhomerun_ip);
+  free(config.rtltcp_servers);
   free(config.local_ip);
   file_unlock(config_lock, config_lock_fd);
 }
@@ -2681,6 +2683,20 @@ const idclass_t config_class = {
       .opts   = PO_EXPERT,
       .group  = 5
     },
+#if ENABLE_SDR
+    {
+      .type   = PT_STR,
+      .id     = "rtltcp_servers",
+      .name   = N_("RTL-TCP servers"),
+      .desc   = N_("RTL-SDR sticks at other computers, served by rtl_tcp: "
+                   "host or host:port (the port is 1234 otherwise) of each, "
+                   "separated by spaces or commas. They appear with the "
+                   "TV adapters after a restart of Tvheadend."),
+      .off    = offsetof(config_t, rtltcp_servers),
+      .opts   = PO_EXPERT,
+      .group  = 6
+    },
+#endif
 #if ENABLE_HDHOMERUN_CLIENT
     {
       .type   = PT_STR,
