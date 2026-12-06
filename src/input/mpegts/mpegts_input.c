@@ -1601,10 +1601,9 @@ mpegts_input_recv_raw(const mpegts_pid_sub_t *mps, const uint8_t *backlog,
  * services just started, live: not for them before it */
 static void
 mpegts_input_recv_service(service_t *s, const mpegts_pid_sub_t *mps,
-                          const uint8_t *backlog, int type,
+                          const uint8_t *backlog, int type, uint16_t pid,
                           uint64_t tspos, const uint8_t *tsb, int llen)
 {
-  uint16_t pid = ((tsb[1] & 0x1f) << 8) | tsb[2];
   int f;
 
   if (mps) {
@@ -1622,6 +1621,9 @@ mpegts_input_recv_service(service_t *s, const mpegts_pid_sub_t *mps,
       (pid == s->s_components.set_pcr_pid);
   ts_recv_packet1((mpegts_service_t*)s, tspos, pid, tsb, llen, f);
 }
+
+/* the ring content of slow tables is queued up to this, half the queue */
+#define MPEGTS_BACKLOG_TABLE_QUEUE (1024 * 1024)
 
 /*
  * backlog != NULL: ring content for the marked subscriptions only (no CC
@@ -1753,14 +1755,14 @@ mpegts_input_process
       /* Stream service data */
       if (type & MPS_SERVICE) {
         LIST_FOREACH(mps, &mp->mp_svc_subs, mps_svcraw_link) {
-          mpegts_input_recv_service(mps->mps_owner, mps, backlog, type, tspos, tsb, llen);
+          mpegts_input_recv_service(mps->mps_owner, mps, backlog, type, pid, tspos, tsb, llen);
         }
       } else
       /* Stream table data (PAT, SDT, ... for the raw stream of the
        * services) - ring content: only for the services just started */
       if (type & MPS_STREAM) {
         LIST_FOREACH(s, &mm->mm_transports, s_active_link) {
-          mpegts_input_recv_service(s, NULL, backlog, type, tspos, tsb, llen);
+          mpegts_input_recv_service(s, NULL, backlog, type, pid, tspos, tsb, llen);
         }
       }
 
@@ -1777,7 +1779,17 @@ mpegts_input_process
           if (type & MPS_FTABLE)
             mpegts_input_table_dispatch(mm, mm->mm_nicename, tsb, llen, 1, ft);
           if (type & MPS_TABLE) {
-            if (mi->mi_table_queue_size >= 2*1024*1024) {
+            if (backlog && mi->mi_table_queue_size >= MPEGTS_BACKLOG_TABLE_QUEUE) {
+              /* the ring content of a slow table at a high rate (EIT,
+               * carousels) fills half the queue at most: the table thread
+               * waits for the end of the pass (mi_output_lock), the rest is
+               * room for the live sections of the other tables. The table
+               * gets the rest live, its sections repeat */
+              if (tvhlog_limit(&mi->mi_table_queue_loglimit, 10))
+                tvhdebug(LS_DVBBUFFER, "%s: ring content for slow tables over %d kB, "
+                         "the rest of PID %d is not queued", mm->mm_nicename,
+                         MPEGTS_BACKLOG_TABLE_QUEUE / 1024, pid);
+            } else if (mi->mi_table_queue_size >= 2*1024*1024) {
               if (tvhlog_limit(&mi->mi_input_queue_loglimit, 10)) {
                 tvhwarn(LS_MPEGTS, "too much queued table input data (over 2MB) for %s, discarding new", mi->mi_name);
                 if (tvhtrace_enabled())
@@ -1970,35 +1982,84 @@ mpegts_input_backlog_capids(mpegts_mux_t *mm, uint8_t *capids)
 }
 
 /*
+ * The PIDs a pass has takers for (bitmap want): those of the marked
+ * subscriptions, and - for the raw stream of a service just started
+ * (mpegts_input_recv_service() without a subscription) - the PIDs of the
+ * tables recorded with it (MPS_STREAM: PAT, SDT, ...). The pass takes no
+ * other packets: there is nobody to give them to. -1 = all of them (a
+ * marked subscription to all PIDs; none is marked today), else the number
+ */
+static int
+mpegts_input_backlog_pids(mpegts_mux_t *mm, uint8_t *want)
+{
+  mpegts_pid_t *mp;
+  mpegts_pid_sub_t *mps;
+  service_t *s;
+  int stream = 0, n = 0;
+
+  LIST_FOREACH(mps, &mm->mm_all_subs, mps_svcraw_link)
+    if (mps->mps_backlog)
+      return -1;
+  LIST_FOREACH(s, &mm->mm_transports, s_active_link)
+    if (s->s_dvbbuffer_backlog) {
+      stream = 1;
+      break;
+    }
+  memset(want, 0, 8192 / 8);
+  RB_FOREACH(mp, &mm->mm_pids, mp_link) {
+    if (mp->mp_pid < 0 || mp->mp_pid >= 8192)
+      continue;
+    if (!stream || !(mp->mp_type & MPS_STREAM)) {
+      RB_FOREACH(mps, &mp->mp_subs, mps_link)
+        if (mps->mps_backlog)
+          break;
+      if (mps == NULL)
+        continue;
+    }
+    want[mp->mp_pid >> 3] |= 1 << (mp->mp_pid & 7);
+    n++;
+  }
+  return n;
+}
+
+/*
  * PID subscriptions opened since the last chunk (marked in
- * mpegts_input_open_pid()) get the whole ring content in one pass, in
- * stream order, through the same dispatch as live data; then the marks go
+ * mpegts_input_open_pid()) get the whole ring content of their PIDs in one
+ * pass, in stream order, through the same dispatch as live data; then the
+ * marks go
  */
 static void
 mpegts_input_backlog(mpegts_input_t *mi, mpegts_mux_t *mm)
 {
   dvbbuffer_span_t sp;
-  uint8_t started[8192 / 8], capids[8192 / 8];
+  uint8_t started[8192 / 8], capids[8192 / 8], want[8192 / 8];
   const uint8_t *data;
+  char npids[16];
   int64_t t0 = getfastmonoclock();
   uint64_t bytes = 0;
-  int len, subs, ca;
+  int len, subs, ca, pids;
 
   if (!mpegts_input_backlog_waiting(mm)) {
     mpegts_input_backlog_done(mm);
     return;
   }
   ca = mpegts_input_backlog_capids(mm, capids);
+  pids = mpegts_input_backlog_pids(mm, want);
   memset(started, 0, sizeof(started));
   dvbbuffer_mux_backlog(mm, &sp, ca ? capids : NULL);
-  while ((len = dvbbuffer_mux_span(mm, &sp, &data)) > 0) {
+  while ((len = pids < 0 ? dvbbuffer_mux_span(mm, &sp, &data) :
+                           dvbbuffer_mux_span_pids(mm, &sp, want, &data)) > 0) {
     bytes += len;
     mpegts_input_process(mi, mm, data, len, 0, started);
   }
   subs = mpegts_input_backlog_done(mm);
+  if (pids < 0)
+    strcpy(npids, "all");
+  else
+    snprintf(npids, sizeof(npids), "%d", pids);
   tvhdebug(LS_DVBBUFFER, "%s: ring content to %d new PID subscription(s): %"PRIu64" kB "
-           "scanned in %"PRId64" ms", mm->mm_nicename, subs, bytes / 1024,
-           (getfastmonoclock() - t0) / 1000);
+           "of %s PID(s) scanned in %"PRId64" ms", mm->mm_nicename, subs, bytes / 1024,
+           npids, (getfastmonoclock() - t0) / 1000);
 }
 #endif
 
@@ -2028,8 +2089,7 @@ mpegts_input_process_packet
 
   /* a warm mux: the chunk goes into its ring buffer first, tvh processes
    * it from there */
-  if (mm && mm->mm_active && dvbbuffer_mux_feed(mm, mpkt->mp_data, mpkt->mp_len,
-                                                cc_restart, &sp)) {
+  if (mm && mm->mm_active && dvbbuffer_mux_feed(mm, mpkt->mp_data, mpkt->mp_len, &sp)) {
     while ((len = dvbbuffer_mux_span(mm, &sp, &data)) > 0) {
       bytes += mpegts_input_process(mi, mm, data, len, cc_restart, NULL);
       cc_restart = 0;

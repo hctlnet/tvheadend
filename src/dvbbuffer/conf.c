@@ -45,12 +45,32 @@ dvbbuffer_conf_fixup(void)
     dvbbuffer_conf.lru_weight = SUBSCRIPTION_PRIO_MIN - 1;
   if (dvbbuffer_conf.warm_max > 16)     /* one field per warm mux on the page */
     dvbbuffer_conf.warm_max = 16;
+  if (dvbbuffer_conf.lru_max > 16)      /* each holds a tuner (or waits for one) */
+    dvbbuffer_conf.lru_max = 16;
+  if (dvbbuffer_conf.start_lag_ms > 60000)
+    dvbbuffer_conf.start_lag_ms = 60000;
 }
 
 /* the descrambler queue of a service started from the ring holds its
  * backlog and the live packets until the first key: room for these many
  * seconds of them (the round trip to the CA server, a slow card) */
 #define DVBBUFFER_KEY_WAIT_SEC 3
+
+int64_t
+dvbbuffer_backlog_time(void)
+{
+  return dvbbuffer_running ? sec2mono(dvbbuffer_conf.buffer_sec + DVBBUFFER_KEY_WAIT_SEC) : 0;
+}
+
+/* how long a live start (start.c, tsstart.c) holds a start from the ring
+ * at most: the key's way and a second for the burst after it. Counted from
+ * the first held packet of any stream - a clear one (tables, teletext, AIT)
+ * comes at once, the scrambled lead only with the first key */
+int64_t
+dvbbuffer_hold_time(void)
+{
+  return sec2mono(DVBBUFFER_KEY_WAIT_SEC + 1);
+}
 
 uint32_t
 dvbbuffer_backlog_packets(void)
@@ -78,7 +98,9 @@ dvbbuffer_conf_class_changed(idnode_t *self)
  * while tvh runs, muxes marked elsewhere fill the free fields by name;
  * muxes marked beyond the 16 fields are not shown and keep their flag.
  * IPTV networks have thousands of muxes: their muxes are offered only
- * once marked at the mux.
+ * once marked at the mux. A sub-mux unpacked from its parent is never
+ * kept warm (dvbbuffer_mux_own()): neither offered nor shown, also when
+ * it is marked (a copy of its parent's flag from an older tvheadend).
  */
 #define DVBBUFFER_MUX_SLOTS 16
 
@@ -89,9 +111,14 @@ static char dvbbuffer_conf_slot_old[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
 static char dvbbuffer_conf_slot_new[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE];
 static uint32_t dvbbuffer_conf_slot_changed;    /* one bit per field */
 
+/* offered: not a sub-mux unpacked from its parent (its transponder is kept
+ * warm, dvbbuffer_mux_prebuffer() says no to it), not a mux shown nowhere
+ * (the windows of an SDR) - unless marked already, so it can be removed */
 static int
 dvbbuffer_conf_mux_offered(mpegts_mux_t *mm, const idclass_t *iptv)
 {
+  if (!dvbbuffer_mux_own(mm))
+    return 0;
   if (mm->mm_prebuffer)
     return 1;
   if (mm->mm_hidden || !dvbbuffer_mux_own(mm))
@@ -107,7 +134,7 @@ dvbbuffer_conf_slot_mux(const char *uuid)
   if (uuid == NULL || uuid[0] == '\0')
     return NULL;
   mm = mpegts_mux_find(uuid);
-  return mm && mm->mm_prebuffer ? mm : NULL;
+  return mm && mm->mm_prebuffer && dvbbuffer_mux_own(mm) ? mm : NULL;
 }
 
 static int
@@ -139,7 +166,7 @@ dvbbuffer_conf_slots_view(char view[DVBBUFFER_MUX_SLOTS][UUID_HEX_SIZE])
   LIST_FOREACH(mn, &mpegts_network_all, mn_global_link)
     LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
       char ubuf[UUID_HEX_SIZE];
-      if (!mm->mm_prebuffer)
+      if (!mm->mm_prebuffer || !dvbbuffer_mux_own(mm))
         continue;
       count++;
       idnode_uuid_as_str(&mm->mm_id, ubuf);
@@ -352,6 +379,7 @@ const idclass_t dvbbuffer_conf_class = {
   .ic_groups     = (const property_group_t[]) {
     { .name = N_("General"),                 .number = 1 },
     { .name = N_("Recently used muxes"),     .number = 2 },
+    { .name = N_("Live start"),              .number = 3 },
     {}
   },
   .ic_properties = (const property_t[]){
@@ -678,9 +706,10 @@ const idclass_t dvbbuffer_conf_class = {
                    "while watching), so zapping back starts from the "
                    "buffer. A scan asked for by a user and the first scan "
                    "of a mux count like watching it: the transponder stays "
-                   "tuned for what follows. A mux behind a rotor stays warm only while "
+                   "tuned for what follows (of a scan of many muxes, the "
+                   "last one). A mux behind a rotor stays warm only while "
                    "the dish stands at its position: keeping a mux warm "
-                   "never moves a dish. 0 disables it."),
+                   "never moves a dish. 0 disables it, at most 16."),
       .off    = offsetof(dvbbuffer_conf_t, lru_max),
       .group  = 2,
     },
@@ -694,6 +723,18 @@ const idclass_t dvbbuffer_conf_class = {
       .off    = offsetof(dvbbuffer_conf_t, lru_weight),
       .opts   = PO_ADVANCED,
       .group  = 2,
+    },
+    {
+      .type   = PT_U32,
+      .id     = "start_lag_ms",
+      .name   = N_("Live start behind live (ms)"),
+      .desc   = N_("After zapping, live clients (profiles with \"Instant "
+                   "zapping: start live\") get the stream from the newest "
+                   "keyframe at least this far behind live instead of the "
+                   "whole backlog. 0 = the newest keyframe; more gives the "
+                   "player that much buffer at once."),
+      .off    = offsetof(dvbbuffer_conf_t, start_lag_ms),
+      .group  = 3,
     },
     {}
   }

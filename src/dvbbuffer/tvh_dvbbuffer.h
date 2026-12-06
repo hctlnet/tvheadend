@@ -42,11 +42,14 @@ typedef struct dvbbuffer_span {
 /* 1 = process the chunk from the ring, piece by piece (dvbbuffer_mux_span),
    0 = process the chunk itself (no ring, or the chunk is too large) */
 int dvbbuffer_mux_feed0(struct mpegts_mux *mm, const uint8_t *tsb, int len,
-                        int cc_restart, dvbbuffer_span_t *sp);
-#define dvbbuffer_mux_feed(mm, tsb, len, cc_restart, sp) \
-  ((mm)->mm_dvbbuffer ? dvbbuffer_mux_feed0(mm, tsb, len, cc_restart, sp) : 0)
+                        dvbbuffer_span_t *sp);
+#define dvbbuffer_mux_feed(mm, tsb, len, sp) \
+  ((mm)->mm_dvbbuffer ? dvbbuffer_mux_feed0(mm, tsb, len, sp) : 0)
 /* the next piece in one piece of ring memory: bytes, 0 = done */
 int dvbbuffer_mux_span(struct mpegts_mux *mm, dvbbuffer_span_t *sp, const uint8_t **data);
+/* the same, only the packets of the PIDs in the bitmap pids (8192 bits) */
+int dvbbuffer_mux_span_pids(struct mpegts_mux *mm, dvbbuffer_span_t *sp,
+                            const uint8_t *pids, const uint8_t **data);
 /* the ring holds a backlog for new PID subscriptions (not just tuned) */
 int dvbbuffer_mux_backlog_ready(struct mpegts_mux *mm);
 /* the backlog for new PID subscriptions, oldest first (read with
@@ -73,12 +76,33 @@ void dvbbuffer_mux_scanned(struct mpegts_mux *mm, int flags);
  * the descrambler queues that many until the first key, and those of 3 s
  * more (the live packets while the key is on its way) */
 uint32_t dvbbuffer_backlog_packets(void);
+/* ... and how long that is (monoclock): the backlog and the key's way */
+int64_t dvbbuffer_backlog_time(void);
+/* how long a live start holds a start from the ring at most (monoclock) */
+int64_t dvbbuffer_hold_time(void);
+
+/* live start in front of tsfix (profile chains): after a service start the
+   client gets the stream from the newest keyframe at least start_lag_ms
+   behind live, not the whole backlog; live = 0: everything passes */
+struct streaming_target *dvbbuffer_start_create(struct streaming_target *output, int live);
+void dvbbuffer_start_destroy(struct streaming_target *st);
+/* the same for raw TS chains (pass profiles), in front of the queue */
+struct streaming_target *dvbbuffer_ts_start_create(struct streaming_target *output, int live);
+void dvbbuffer_ts_start_destroy(struct streaming_target *st);
 
 #else
 
 static inline void dvbbuffer_init(void) { }
 static inline void dvbbuffer_done(void) { }
+static inline struct streaming_target *
+dvbbuffer_start_create(struct streaming_target *output, int live) { return output; }
+static inline void dvbbuffer_start_destroy(struct streaming_target *st) { }
+static inline struct streaming_target *
+dvbbuffer_ts_start_create(struct streaming_target *output, int live) { return output; }
+static inline void dvbbuffer_ts_start_destroy(struct streaming_target *st) { }
 static inline uint32_t dvbbuffer_backlog_packets(void) { return 0; }
+static inline int64_t dvbbuffer_backlog_time(void) { return 0; }
+static inline int64_t dvbbuffer_hold_time(void) { return 0; }
 
 #endif
 

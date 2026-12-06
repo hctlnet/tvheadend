@@ -47,10 +47,16 @@ typedef struct dvbbuffer_warm {
                                        subscribed) */
 } dvbbuffer_warm_t;
 
-/* all tuners busy (scan, viewers): wait before the next try, doubled up to
- * the maximum while it keeps failing */
+/* no tuner for it now (all busy with scans or viewers, or its dish stands
+ * elsewhere): wait before the next try, doubled up to the maximum while it
+ * keeps failing */
 #define DVBBUFFER_WARM_BUSY_MIN  30
 #define DVBBUFFER_WARM_BUSY_MAX  300
+/* the tuner of the mux is being set up for someone else (switch, rotor):
+ * looked at this often (s) until the mux can be joined */
+#define DVBBUFFER_WARM_SETUP     2
+/* a warm subscription takes the whole mux and never moves a dish */
+#define DVBBUFFER_WARM_FLAGS     (SUBSCRIPTION_MINIMAL | SUBSCRIPTION_NOMOVE)
 /* a warm subscription not running for this long (s) failed: tvh retries a
  * failed tuning without a word (no SMT_NOSTART); checked this often (s) */
 #define DVBBUFFER_WARM_STUCK     60
@@ -70,9 +76,22 @@ static LIST_HEAD(, dvbbuffer_warm) dvbbuffer_warm_all;
 static LIST_HEAD(, dvbbuffer_used) dvbbuffer_used_all;
 static mtimer_t dvbbuffer_warm_timer;
 static mtimer_t dvbbuffer_warm_freed_timer;
+static uint32_t dvbbuffer_warm_freed_n;   /* tuners freed for the timer */
 
 static void dvbbuffer_warm_lru_dead(mpegts_mux_t *mm);
 static void dvbbuffer_warm_reconcile_cb(void *aux);
+
+/* the use entry of a mux, NULL = none */
+static dvbbuffer_used_t *
+dvbbuffer_used_find(mpegts_mux_t *mm)
+{
+  dvbbuffer_used_t *du;
+
+  LIST_FOREACH(du, &dvbbuffer_used_all, du_link)
+    if (du->du_mux == mm)
+      break;
+  return du;
+}
 
 /*
  * Subscription output: the data itself is taken in mpegts_input_process()
@@ -174,7 +193,7 @@ dvbbuffer_warm_subscribe(dvbbuffer_warm_t *dw)
   dw->dw_sub = subscription_create_from_mux(&dw->dw_prch, NULL,
                                             dvbbuffer_warm_weight(dw->dw_lru),
                                             dvbbuffer_warm_title(dw->dw_lru),
-                                            SUBSCRIPTION_MINIMAL,
+                                            DVBBUFFER_WARM_FLAGS,
                                             NULL, NULL, NULL, NULL);
   if (dw->dw_sub == NULL) {
     tvherror(LS_DVBBUFFER, "%s: unable to create warm subscription",
@@ -199,6 +218,56 @@ dvbbuffer_warm_subscribe(dvbbuffer_warm_t *dw)
   dvbbuffer_mux_attach(mm);
   dw->dw_running = mclk();
   return 0;
+}
+
+/*
+ * The inputs of the mux for a warm subscription now: 1 = one takes it (or
+ * none is known yet), 0 = none - the tuner the mux runs on is still being
+ * set up for someone else (switch, rotor: *setup = 1), or the dish of the
+ * mux stands elsewhere. Asked before another try: a subscription would
+ * only fail, with a log line
+ */
+static int
+dvbbuffer_warm_input_ready(dvbbuffer_warm_t *dw, int *setup)
+{
+  mpegts_mux_t *mm = dw->dw_mux;
+  mpegts_mux_instance_t *mmi;
+  int n = 0;
+
+  *setup = 0;
+  LIST_FOREACH(mmi, &mm->mm_instances, mmi_mux_link) {
+    n++;
+    if (mmi->mmi_input->mi_is_enabled(mmi->mmi_input, mm, DVBBUFFER_WARM_FLAGS,
+                                      dvbbuffer_warm_weight(dw->dw_lru)) == MI_IS_ENABLED_OK)
+      return 1;
+  }
+  *setup = mm->mm_active != NULL;
+  return n == 0;
+}
+
+/* the next try while busy: the wait doubles up to the maximum, starting
+ * with the shortest */
+static void
+dvbbuffer_warm_backoff(dvbbuffer_warm_t *dw, int64_t now)
+{
+  dw->dw_backoff = MIN(MAX(dw->dw_backoff * 2, DVBBUFFER_WARM_BUSY_MIN),
+                       DVBBUFFER_WARM_BUSY_MAX);
+  dw->dw_retry = now + sec2mono(dw->dw_backoff);
+}
+
+/* no input for the mux now: the next look, without a subscription */
+static void
+dvbbuffer_warm_wait(dvbbuffer_warm_t *dw, int setup, int64_t now)
+{
+  dw->dw_busy = 1;
+  dw->dw_failed = 0;
+  if (setup) {
+    dw->dw_retry = now + sec2mono(DVBBUFFER_WARM_SETUP);
+    return;
+  }
+  dvbbuffer_warm_backoff(dw, now);
+  tvhdebug(LS_DVBBUFFER, "%s: no input for it now, %s mux tried again in %d s",
+           dw->dw_mux->mm_nicename, dw->dw_lru ? "recently used" : "warm", dw->dw_backoff);
 }
 
 static void
@@ -230,82 +299,129 @@ dvbbuffer_warm_create(mpegts_mux_t *mm, int lru)
 }
 
 /*
- * Busy entries (reconciler, global_lock): release the subscription of a
- * newly busy one, subscribe again when its wait is over. Returns the
- * mclk() of the next retry, 0 = none
+ * A busy entry (reconciler, global_lock): the subscription of a newly busy
+ * one is released, and when its wait is over it subscribes again. It is
+ * not busy any more after that, or it has the time of its next try.
  */
+static void
+dvbbuffer_warm_busy_entry(dvbbuffer_warm_t *dw, int64_t now)
+{
+  int setup;
+
+  if (dw->dw_sub) {
+    subscription_unsubscribe(dw->dw_sub, UNSUBSCRIBE_FINAL);
+    dw->dw_sub = NULL;
+    /* the mux is being tuned for a viewer and its tuner is not set up
+     * yet (a rotor on its way): joined when that is done */
+    if (!dw->dw_failed && !dvbbuffer_warm_input_ready(dw, &setup) && setup) {
+      dvbbuffer_warm_wait(dw, 1, now);
+      tvhdebug(LS_DVBBUFFER, "%s: its tuner is being set up, %s mux joins it then",
+               dw->dw_mux->mm_nicename, dw->dw_lru ? "recently used" : "warm");
+      return;
+    }
+    dvbbuffer_warm_backoff(dw, now);
+    /* the first wait of a busy period: info, the longer ones: debug */
+    tvhlog(dw->dw_backoff == DVBBUFFER_WARM_BUSY_MIN ? LOG_INFO : LOG_DEBUG,
+           LS_DVBBUFFER, "%s: %s, %s mux tried again in %d s",
+           dw->dw_mux->mm_nicename, dw->dw_failed ? "does not start" : "no tuner for it now",
+           dw->dw_lru ? "recently used" : "warm", dw->dw_backoff);
+    return;
+  }
+  if (dw->dw_retry > now)
+    return;
+  if (!dvbbuffer_warm_input_ready(dw, &setup)) {
+    dvbbuffer_warm_wait(dw, setup, now);
+    return;
+  }
+  dw->dw_busy = 0;
+  tvhdebug(LS_DVBBUFFER, "%s: trying again to keep the mux warm",
+           dw->dw_mux->mm_nicename);
+  if (dvbbuffer_warm_subscribe(dw) == 0)
+    return;
+  /* no subscription possible: like busy, next wait */
+  dw->dw_busy = 1;
+  dvbbuffer_warm_backoff(dw, now);
+}
+
+/* the busy entries; returns the mclk() of the next retry, 0 = none;
+ * *subscribed: an entry is subscribed again (its check is due later) */
 static int64_t
-dvbbuffer_warm_busy_update(void)
+dvbbuffer_warm_busy_update(int *subscribed)
 {
   dvbbuffer_warm_t *dw;
-  int64_t now = mclk(), next = 0;
+  const int64_t now = mclk();
+  int64_t next = 0;
 
+  *subscribed = 0;
   LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link) {
     if (!dw->dw_busy)
       continue;
-    if (dw->dw_sub) {
-      subscription_unsubscribe(dw->dw_sub, UNSUBSCRIBE_FINAL);
-      dw->dw_sub = NULL;
-      dw->dw_backoff = dw->dw_backoff ?
-        MIN(dw->dw_backoff * 2, DVBBUFFER_WARM_BUSY_MAX) : DVBBUFFER_WARM_BUSY_MIN;
-      dw->dw_retry = now + sec2mono(dw->dw_backoff);
-      /* the first wait of a busy period: info, the longer ones: debug */
-      tvhlog(dw->dw_backoff == DVBBUFFER_WARM_BUSY_MIN ? LOG_INFO : LOG_DEBUG,
-             LS_DVBBUFFER, "%s: %s, %s mux tried again in %d s",
-             dw->dw_mux->mm_nicename, dw->dw_failed ? "does not start" : "all tuners busy",
-             dw->dw_lru ? "recently used" : "warm", dw->dw_backoff);
-    } else if (dw->dw_retry <= now) {
-      dw->dw_busy = 0;
-      tvhdebug(LS_DVBBUFFER, "%s: trying again to keep the mux warm",
-               dw->dw_mux->mm_nicename);
-      if (dvbbuffer_warm_subscribe(dw) == 0)
-        continue;
-      /* no subscription possible: like busy, next wait */
-      dw->dw_busy = 1;
-      dw->dw_backoff = MIN(MAX(dw->dw_backoff * 2, DVBBUFFER_WARM_BUSY_MIN),
-                           DVBBUFFER_WARM_BUSY_MAX);
-      dw->dw_retry = now + sec2mono(dw->dw_backoff);
-    }
-    if (next == 0 || dw->dw_retry < next)
+    dvbbuffer_warm_busy_entry(dw, now);
+    if (!dw->dw_busy)
+      *subscribed = 1;
+    else if (next == 0 || dw->dw_retry < next)
       next = dw->dw_retry;
   }
   return next;
 }
 
-/* a network scan is queued or running: tuners freed now go to the scan */
+/* a network scan heavier than a warm subscription of this weight is
+ * queued or running: tuners freed now go to the scan. A lighter one (an
+ * idle scan, a scheduled one below the warm weight) cannot take a tuner
+ * from a warm mux */
 static int
-dvbbuffer_warm_scanning(void)
+dvbbuffer_warm_scanning(uint32_t weight)
 {
   mpegts_network_t *mn;
+  mpegts_mux_t *mm;
 
-  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link)
-    if (TAILQ_FIRST(&mn->mn_scan_pend) || TAILQ_FIRST(&mn->mn_scan_active))
-      return 1;
+  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link) {
+    TAILQ_FOREACH(mm, &mn->mn_scan_pend, mm_scan_link)
+      if (mm->mm_scan_weight > (int)weight)
+        return 1;
+    TAILQ_FOREACH(mm, &mn->mn_scan_active, mm_scan_link)
+      if (mm->mm_scan_weight > (int)weight)
+        return 1;
+  }
   return 0;
 }
 
 /* checked shortly after a mux stop: the last scan mux is still queued
- * while it stops */
+ * while it stops. One waiting entry per freed tuner tries again at once,
+ * the heaviest first: each try is a subscription (and a log line when it
+ * finds no tuner), the others keep their wait */
 static void
 dvbbuffer_warm_freed_cb(void *aux)
 {
-  dvbbuffer_warm_t *dw;
-  int any = 0;
+  dvbbuffer_warm_t *dw, *best;
+  const int64_t now = mclk();
+  int any = 0, scanning[2];
+  uint32_t n = dvbbuffer_warm_freed_n;
 
-  if (dvbbuffer_warm_scanning())
-    return;
-  LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link)
-    if (dw->dw_busy && !dw->dw_failed && dw->dw_sub == NULL) {
-      dw->dw_retry = mclk();
-      any = 1;
-    }
+  dvbbuffer_warm_freed_n = 0;
+  scanning[0] = dvbbuffer_warm_scanning(dvbbuffer_warm_weight(0));
+  scanning[1] = dvbbuffer_warm_scanning(dvbbuffer_warm_weight(1));
+  for (; n > 0; n--) {
+    best = NULL;
+    LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link)
+      if (dw->dw_busy && !dw->dw_failed && dw->dw_sub == NULL && dw->dw_retry > now &&
+          !scanning[dw->dw_lru != 0] &&
+          (best == NULL ||
+           dvbbuffer_warm_weight(dw->dw_lru) > dvbbuffer_warm_weight(best->dw_lru)))
+        best = dw;
+    if (best == NULL)
+      break;
+    best->dw_retry = now;
+    any = 1;
+  }
   if (any)
     dvbbuffer_warm_reconcile();
 }
 
 /*
  * A mux stopped, its tuner is free (global_lock): busy entries try again
- * soon - not during a scan, where the next scan mux takes the tuner
+ * soon - not during a scan heavier than they are, where the next scan mux
+ * takes the tuner
  */
 void
 dvbbuffer_warm_tuner_freed(void)
@@ -315,6 +431,7 @@ dvbbuffer_warm_tuner_freed(void)
   lock_assert(&global_lock);
   LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link)
     if (dw->dw_busy && !dw->dw_failed && dw->dw_sub == NULL) {
+      dvbbuffer_warm_freed_n++;
       mtimer_arm_rel(&dvbbuffer_warm_freed_timer, dvbbuffer_warm_freed_cb, NULL, sec2mono(2));
       return;
     }
@@ -372,18 +489,66 @@ dvbbuffer_used_cmp(const void *a, const void *b)
 }
 
 /*
+ * The prebuffer muxes kept warm as such, up to warm_max (set): those kept
+ * so already, then those kept as recently used ones, then the others in
+ * the order of the networks - one marked over the limit and watched is
+ * kept as a recently used mux without taking the place of another. The
+ * number; *over: a marked mux left out with no entry, NULL = none
+ */
+static uint32_t
+dvbbuffer_warm_prebuffer_set(mpegts_mux_t **set, uint32_t size, mpegts_mux_t **over)
+{
+  dvbbuffer_warm_t *dw;
+  mpegts_network_t *mn;
+  mpegts_mux_t *mm;
+  uint32_t n = 0, max = MIN(dvbbuffer_conf.warm_max, size);
+  int lru;
+
+  *over = NULL;
+  for (lru = 0; lru < 2; lru++)
+    LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link)
+      if (n < max && !dw->dw_lru == !lru && dvbbuffer_mux_prebuffer(dw->dw_mux))
+        set[n++] = dw->dw_mux;
+  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link)
+    LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
+      if (!dvbbuffer_mux_prebuffer(mm) || dvbbuffer_warm_find(mm))
+        continue;
+      if (n < max)
+        set[n++] = mm;
+      else if (*over == NULL)
+        *over = mm;
+    }
+  return n;
+}
+
+static int
+dvbbuffer_warm_in_set(mpegts_mux_t **set, uint32_t n, mpegts_mux_t *mm)
+{
+  uint32_t i;
+
+  for (i = 0; i < n; i++)
+    if (set[i] == mm)
+      return 1;
+  return 0;
+}
+
+/*
  * Choose the recently used muxes kept warm
  */
 static int
-dvbbuffer_used_eligible(const dvbbuffer_used_t *du)
+dvbbuffer_used_eligible(const dvbbuffer_used_t *du, mpegts_mux_t **set, uint32_t nset)
 {
-  /* prebuffer muxes are warm anyway: they do not take LRU places */
+  /* the prebuffer muxes kept warm as such do not take LRU places; nor does
+   * a mux that became a sub-mux unpacked from its transponder (its warm
+   * subscription would hold a tuner with no ring) */
   return dvbbuffer_running && dvbbuffer_conf.enabled && !du->du_dead &&
-         !dvbbuffer_mux_prebuffer(du->du_mux) && du->du_mux->mm_is_enabled(du->du_mux);
+         dvbbuffer_mux_own(du->du_mux) &&
+         !dvbbuffer_warm_in_set(set, nset, du->du_mux) &&
+         du->du_mux->mm_is_enabled(du->du_mux);
 }
 
 static void
-dvbbuffer_used_select(void)
+dvbbuffer_used_select(mpegts_mux_t **set, uint32_t nset)
 {
   dvbbuffer_used_t *du, **v;
   uint32_t n = 0, i, sel;
@@ -402,7 +567,7 @@ dvbbuffer_used_select(void)
   }
   qsort(v, n, sizeof(*v), dvbbuffer_used_cmp);
   for (i = 0, sel = 0; i < n && sel < dvbbuffer_conf.lru_max; i++)
-    if (dvbbuffer_used_eligible(v[i])) {
+    if (dvbbuffer_used_eligible(v[i], set, nset)) {
       v[i]->du_sel = 1;
       sel++;
     }
@@ -424,29 +589,26 @@ dvbbuffer_used_forget(void)
   }
 }
 
-/* the existing entries that stay (up to warm_max prebuffer muxes, then the
- * selected recently used ones) are marked; the number of prebuffer ones */
-static uint32_t
-dvbbuffer_warm_mark(void)
+/* the existing entries that stay (the prebuffer muxes of the set, then the
+ * selected recently used ones) are marked */
+static void
+dvbbuffer_warm_mark(mpegts_mux_t **set, uint32_t nset)
 {
   dvbbuffer_warm_t *dw;
   dvbbuffer_used_t *du;
-  uint32_t count = 0;
 
   LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link)
     dw->dw_mark = 0;
   LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link)
-    if (dvbbuffer_mux_prebuffer(dw->dw_mux) && count < dvbbuffer_conf.warm_max) {
+    if (dvbbuffer_warm_in_set(set, nset, dw->dw_mux)) {
       dw->dw_mark = 1;
       dvbbuffer_warm_set_lru(dw, 0);
-      count++;
     }
   LIST_FOREACH(du, &dvbbuffer_used_all, du_link)
     if (du->du_sel && (dw = dvbbuffer_warm_find(du->du_mux)) != NULL && !dw->dw_mark) {
       dw->dw_mark = 1;
       dvbbuffer_warm_set_lru(dw, 1);
     }
-  return count;
 }
 
 /* every reconcile passes here: once an hour is enough */
@@ -460,24 +622,15 @@ dvbbuffer_warm_over_max(mpegts_mux_t *mm)
             "(more muxes are over it)", mm->mm_nicename, dvbbuffer_conf.warm_max);
 }
 
-/* prebuffer muxes without an entry get one, up to warm_max */
+/* the prebuffer muxes of the set without an entry get one */
 static void
-dvbbuffer_warm_add_prebuffer(uint32_t count)
+dvbbuffer_warm_add_prebuffer(mpegts_mux_t **set, uint32_t nset)
 {
-  mpegts_network_t *mn;
-  mpegts_mux_t *mm;
+  uint32_t i;
 
-  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link)
-    LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
-      if (!dvbbuffer_mux_prebuffer(mm) || dvbbuffer_warm_find(mm))
-        continue;
-      if (count >= dvbbuffer_conf.warm_max) {
-        dvbbuffer_warm_over_max(mm);
-        continue;
-      }
-      dvbbuffer_warm_create(mm, 0);
-      count++;
-    }
+  for (i = 0; i < nset; i++)
+    if (dvbbuffer_warm_find(set[i]) == NULL)
+      dvbbuffer_warm_create(set[i], 0);
 }
 
 /*
@@ -520,26 +673,32 @@ dvbbuffer_warm_reconcile_cb(void *aux)
 {
   dvbbuffer_warm_t *dw, *dw_next;
   dvbbuffer_used_t *du;
-  uint32_t count;
+  mpegts_mux_t *set[16], *over;  /* (warm_max is at most 16, conf.c) */
+  uint32_t nset;
   int64_t next;
   int check;
   int scanning;
   int later = 0;
+  int subscribed;
 
   lock_assert(&global_lock);
 
-  dvbbuffer_used_select();
-  count = dvbbuffer_warm_mark();
+  nset = dvbbuffer_warm_prebuffer_set(set, ARRAY_SIZE(set), &over);
+  dvbbuffer_used_select(set, nset);
+  dvbbuffer_warm_mark(set, nset);
   for (dw = LIST_FIRST(&dvbbuffer_warm_all); dw; dw = dw_next) {
     dw_next = LIST_NEXT(dw, dw_link);
     if (!dw->dw_mark)
       dvbbuffer_warm_destroy(dw);
   }
-  dvbbuffer_warm_add_prebuffer(count);
+  dvbbuffer_warm_add_prebuffer(set, nset);
+  if (over)
+    dvbbuffer_warm_over_max(over);
   /* a recently used mux that is not tuned (the one before, when the mux a
    * scan made the last used one is no good): tuners go to the scan while
-   * one is queued or running, it gets its place back after that */
-  scanning = dvbbuffer_warm_scanning();
+   * one heavier than it is queued or running, it gets its place back
+   * after that */
+  scanning = dvbbuffer_warm_scanning(dvbbuffer_conf.lru_weight);
   LIST_FOREACH(du, &dvbbuffer_used_all, du_link)
     if (du->du_sel && dvbbuffer_warm_find(du->du_mux) == NULL) {
       if (scanning && du->du_mux->mm_active == NULL)
@@ -552,8 +711,11 @@ dvbbuffer_warm_reconcile_cb(void *aux)
   /* busy entries keep their place; next try when the wait is over, the
    * others are checked now and then */
   check = dvbbuffer_warm_check(mclk());
-  next = dvbbuffer_warm_busy_update();
-  if ((check || later) && (next == 0 || next > mclk() + sec2mono(DVBBUFFER_WARM_CHECK)))
+  /* (one subscribed again is checked too: one that fails silently - no
+   * tuner start, no NOSTART - would stay cold for good) */
+  next = dvbbuffer_warm_busy_update(&subscribed);
+  if ((check || later || subscribed) &&
+      (next == 0 || next > mclk() + sec2mono(DVBBUFFER_WARM_CHECK)))
     next = mclk() + sec2mono(DVBBUFFER_WARM_CHECK);
   if (next)
     mtimer_arm_abs(&dvbbuffer_warm_timer, dvbbuffer_warm_reconcile_cb, NULL, next);
@@ -573,19 +735,20 @@ void
 dvbbuffer_warm_used(mpegts_mux_t *mm, int delta)
 {
   dvbbuffer_used_t *du;
+  dvbbuffer_warm_t *dw;
 
   lock_assert(&global_lock);
   /* only DVB muxes: an IPTV mux has no tuner to keep, a warm subscription
    * would only hold the stream open (or retry a dead one forever); not a
    * sub-mux unpacked from its parent (no transponder found for it): it has
-   * no ring of its own */
-  if (!dvbbuffer_mux_is_dvb(mm) || !dvbbuffer_mux_own(mm))
+   * no ring of its own. A viewer that stops gives back what it counted all
+   * the same: the mux may have become such a sub-mux meanwhile (an input
+   * stream the NIT made a sub-mux of its transponder) */
+  if (delta >= 0 && (!dvbbuffer_mux_is_dvb(mm) || !dvbbuffer_mux_own(mm)))
     return;
-  LIST_FOREACH(du, &dvbbuffer_used_all, du_link)
-    if (du->du_mux == mm)
-      break;
-  if (du == NULL) {
-    if (delta < 0)
+  if ((du = dvbbuffer_used_find(mm)) == NULL) {
+    /* (no recently used muxes kept: a scan has nobody to count) */
+    if (delta < 0 || (delta == 0 && !dvbbuffer_conf.lru_max))
       return;
     if ((du = calloc(1, sizeof(*du))) == NULL)
       return;
@@ -596,10 +759,24 @@ dvbbuffer_warm_used(mpegts_mux_t *mm, int delta)
   if (du->du_users < 0)
     du->du_users = 0;
   du->du_last = mclk();
-  if (delta > 0)
+  if (delta >= 0)
     du->du_dead = 0;    /* used again: another try */
-  if (dvbbuffer_conf.lru_max)
+  /* ... and one that waits (no tuner, dish elsewhere) looks again now: the
+   * mux is being tuned for the viewer */
+  dw = delta >= 0 ? dvbbuffer_warm_find(mm) : NULL;
+  if (dw && dw->dw_busy && dw->dw_sub == NULL) {
+    dw->dw_retry = mclk();
+    dw->dw_backoff = 0;
+  }
+  if (dvbbuffer_conf.lru_max || dw) {
     dvbbuffer_warm_reconcile();
+  } else if (du->du_users == 0 && !du->du_sel) {
+    /* no recently used muxes kept, the reconciler (which forgets the
+     * entries) does not run for it: an entry stays only while the mux is
+     * in use, so the count is right when lru_max is raised */
+    LIST_REMOVE(du, du_link);
+    free(du);
+  }
 }
 
 /*
@@ -664,11 +841,8 @@ dvbbuffer_mux_scanned(mpegts_mux_t *mm, int flags)
 static void
 dvbbuffer_warm_lru_dead(mpegts_mux_t *mm)
 {
-  dvbbuffer_used_t *du;
+  dvbbuffer_used_t *du = dvbbuffer_used_find(mm);
 
-  LIST_FOREACH(du, &dvbbuffer_used_all, du_link)
-    if (du->du_mux == mm)
-      break;
   if (du == NULL || du->du_dead)
     return;
   du->du_dead = 1;
@@ -691,18 +865,12 @@ dvbbuffer_warm_mux_delete(mpegts_mux_t *mm)
   dvbbuffer_warm_t *dw;
   dvbbuffer_used_t *du;
 
-  LIST_FOREACH(du, &dvbbuffer_used_all, du_link)
-    if (du->du_mux == mm) {
-      LIST_REMOVE(du, du_link);
-      free(du);
-      break;
-    }
-
-  LIST_FOREACH(dw, &dvbbuffer_warm_all, dw_link)
-    if (dw->dw_mux == mm) {
-      dvbbuffer_warm_destroy(dw);
-      break;
-    }
+  if ((du = dvbbuffer_used_find(mm)) != NULL) {
+    LIST_REMOVE(du, du_link);
+    free(du);
+  }
+  if ((dw = dvbbuffer_warm_find(mm)) != NULL)
+    dvbbuffer_warm_destroy(dw);
 }
 
 void

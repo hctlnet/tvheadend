@@ -46,26 +46,17 @@ struct dvbbuffer_ring {
   uint64_t      capacity;      /* packets */
   uint8_t      *data;          /* capacity * 188, mmap */
   ring_meta_t  *meta;          /* capacity, mmap */
-  /* positions: packets below head are complete; slots from claim_end -
-     capacity on are not being overwritten (all written in the feed context) */
+  /* packets below head are stored; feed and readers run in one context
+     (the input thread), a read never meets a feed half done */
   uint64_t      head;
-  uint64_t      claim_end;
-  uint64_t      pending_first;
   ring_index_t *index;         /* ring of index_size entries */
   size_t        index_size;
   size_t        index_head;    /* next write position */
   size_t        index_count;
-  /* feed state */
-  uint8_t       carry[188];
-  size_t        carry_len;
-  tvhlog_limit_t sync_log;     /* "sync lost" at most every 10 s */
 };
 
-/* oldest seq whose slot is not being overwritten */
+/* the oldest seq still stored */
 static inline uint64_t ring_floor(const dvbbuffer_ring_t *r)
-  { return r->claim_end > r->capacity ? r->claim_end - r->capacity : 0; }
-
-/* first seq whose chunk arrived at or after mono_us (clamped to floor..head) */
-uint64_t ring_seq_at_time(const dvbbuffer_ring_t *r, int64_t mono_us);
+  { return r->head > r->capacity ? r->head - r->capacity : 0; }
 
 #endif /* __TVH_DVBBUFFER_RING_PRIVATE_H__ */

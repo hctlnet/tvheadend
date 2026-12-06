@@ -37,12 +37,9 @@ size_t dvbbuffer_ring_memory(const dvbbuffer_ring_t *ring);
 /* packets the ring holds */
 uint64_t dvbbuffer_ring_capacity(const dvbbuffer_ring_t *ring);
 
-/* any length (a partial packet is carried to the next call); mono_us: the
-   arrival time */
+/* whole packets (len a multiple of 188); mono_us: the arrival time */
 void dvbbuffer_ring_feed(dvbbuffer_ring_t *ring, const uint8_t *ts, size_t len,
                          int64_t mono_us);
-/* input discontinuity (retune, overflow): a partial packet is dropped */
-void dvbbuffer_ring_mark_gap(dvbbuffer_ring_t *ring);
 /* seq of the next packet the feed stores */
 uint64_t dvbbuffer_ring_head(const dvbbuffer_ring_t *ring);
 /* arrival time of the oldest data, INT64_MAX = empty */
@@ -50,12 +47,18 @@ int64_t dvbbuffer_ring_oldest(const dvbbuffer_ring_t *ring);
 /* seq of the first packet that arrived at or after mono_us (floor..head) */
 uint64_t dvbbuffer_ring_seq_at(const dvbbuffer_ring_t *ring, int64_t mono_us);
 /* the first packet from seq on, below end, of a PID in the bitmap pids
-   (8192 bits) with a payload unit start; end = none */
+   (8192 bits) with a payload unit start (*pid: its PID); end = none */
 uint64_t dvbbuffer_ring_find_pusi(const dvbbuffer_ring_t *ring, uint64_t seq, uint64_t end,
-                                  const uint8_t *pids);
+                                  const uint8_t *pids, int *pid);
 /* the stored packets from seq on, below end, that lie in one piece of ring
    memory (*data): their number, 0 = none (seq >= end or overwritten) */
 uint32_t dvbbuffer_ring_span(const dvbbuffer_ring_t *ring, uint64_t seq, uint64_t end,
                              const uint8_t **data);
+
+/* the same for the packets of the PIDs in the bitmap pids (8192 bits): the
+   next run of them from *seq on (*seq is set to its first packet, the
+   packets of other PIDs before it are passed over), 0 = none */
+uint32_t dvbbuffer_ring_span_pids(const dvbbuffer_ring_t *ring, uint64_t *seq, uint64_t end,
+                                  const uint8_t *pids, const uint8_t **data);
 
 #endif /* __TVH_DVBBUFFER_RING_H__ */

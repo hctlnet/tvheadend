@@ -4541,8 +4541,11 @@ htsp_subscription_start(htsp_subscription_t *hs, const streaming_start_t *ss)
   tvhdebug(LS_HTSP, "%s - subscription start", hs->hs_htsp->htsp_logname);
 #if ENABLE_DVBBUFFER
   /* instant zapping: the stream starts with a burst from the ring buffer -
-   * not a slow client, the queue protection below gets room for it */
-  hs->hs_start_burst = ss->ss_dvbbuffer ? mclk() + sec2mono(2) : 0;
+   * not a slow client, the queue protection below gets room for it; for
+   * as long as a live start may hold it (a scrambled one: until the key).
+   * A restart in the burst (its start says no backlog) keeps the time */
+  if (ss->ss_dvbbuffer)
+    hs->hs_start_burst = mclk() + dvbbuffer_hold_time();
 #endif
 
   for(i = 0; i < ss->ss_num_components && !hs->hs_early_start; i++) {

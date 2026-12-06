@@ -212,43 +212,6 @@ descrambler_data_key_check(th_descrambler_runtime_t *dr, uint8_t key, int len)
   return len;
 }
 
-/* the parity of the scrambled packets of a queue entry, up to max of them */
-static void
-descrambler_data_count_parity(const sbuf_t *sb, int max, int *even, int *odd)
-{
-  int off;
-  uint8_t ki;
-
-  for (off = 0; off < sb->sb_ptr && *even + *odd < max; off += 188) {
-    ki = sb->sb_data[off + 3];
-    if ((ki & 0x80) == 0)
-      continue;
-    if (ki & 0x40)
-      (*odd)++;
-    else
-      (*even)++;
-  }
-}
-
-/* parity bits (0x80/0xc0) of the oldest scrambled packets in the queue: the
- * majority of the first ones (a stray packet does not decide), 0 = none */
-static uint8_t
-descrambler_data_first_parity(th_descrambler_runtime_t *dr, int max)
-{
-  th_descrambler_data_t *dd;
-  int even = 0, odd = 0;
-
-  TAILQ_FOREACH(dd, &dr->dr_queue, dd_link) {
-    if (dd->dd_sbuf.sb_data != NULL)
-      descrambler_data_count_parity(&dd->dd_sbuf, max, &even, &odd);
-    if (even + odd >= max)
-      break;
-  }
-  if (even + odd == 0)
-    return 0;
-  return odd > even ? 0xc0 : 0x80;
-}
-
 /*
  * Fill a temporary buffer until the keys are known to make streaming faster
  */
@@ -1029,6 +992,17 @@ key_valid ( th_descrambler_key_t *tk, uint8_t ki )
   return tk && (tk->key_valid & mask);
 }
 
+/* the service gets the packets of its ring backlog pass (dvbbuffer) */
+static inline int
+descrambler_ring_backlog( service_t *t )
+{
+#if ENABLE_DVBBUFFER
+  return t->s_dvbbuffer_backlog;
+#else
+  return 0;
+#endif
+}
+
 static inline int
 key_late( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t ki, int64_t timestamp )
 {
@@ -1039,15 +1013,16 @@ key_late( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t ki, in
   /* required key not sent since the stream changed to the other parity?
    * The key of the next period comes with the answer to the ECM of the
    * current one, after that change; a key sent before it is one or two
-   * periods old. (Changes are seen up to a margin late, hence the room.)
-   * Not compared: the timestamps repeated ECMs move on (key_timestamp). A
-   * service with several ECM PIDs per parity stops that refresh at the
-   * first of them to change, often a CA system no client answers for, a
-   * fraction of a second before the stream changes; the two keys of the
-   * first answer after a start are both refreshed until then, and the next
-   * one looked older than the current one: declared late, it was dropped,
-   * and a client that sends a key only when it changes - OSCam - did not
-   * send it again: no picture until the key changed, a period later */
+   * periods old. (Changes are seen up to a margin late - after a start
+   * from a ring backlog the whole margin - hence the room.) Not compared:
+   * the timestamps repeated ECMs move on (key_timestamp). A service with
+   * several ECM PIDs per parity stops that refresh at the first of them
+   * to change, often a CA system no client answers for, a fraction of a
+   * second before the stream changes; the two keys of the first answer
+   * after a start are both refreshed until then, and the next one looked
+   * older than the current one: declared late, it was dropped, and a
+   * client that sends a key only when it changes - OSCam - did not send
+   * it again: no picture until the key changed, a period later */
   if (tk->key_written[kidx] + 2 * dr->dr_ecm_key_margin < tk->key_start)
     goto late;
   /* ECM was sent, but no new key was received */
@@ -1166,7 +1141,7 @@ descrambler_descramble ( service_t *t,
   int len2, len3, r, flush_data, update_tk;
   const uint8_t *tsb2;
   int64_t now;
-  uint_fast8_t ki, ki0;
+  uint_fast8_t ki;
   sbuf_t *sb;
 
   lock_assert(&t->s_stream_mutex);
@@ -1187,10 +1162,17 @@ descrambler_descramble ( service_t *t,
    * live-only behaviour (drop until the ECM is out, parity from a check of
    * the newest packets) would cut that start; live again once the backlog
    * is out of the queue */
-  if (t->s_dvbbuffer_backlog)
+  /* (for as long as the backlog and the key's way take: without a key
+   * the queue would stay that big for as long as the service runs) */
+  if (t->s_dvbbuffer_backlog && dr->dr_ring_until == 0) {
     dr->dr_ring = 1;
-  else if (dr->dr_queue_total == 0)
+    dr->dr_ring_until = mclk() + dvbbuffer_backlog_time();
+  } else if (dr->dr_ring && mclk() >= dr->dr_ring_until) {
     dr->dr_ring = 0;
+  } else if (!t->s_dvbbuffer_backlog && dr->dr_queue_total == 0) {
+    dr->dr_ring = 0;
+    dr->dr_ring_until = 0;
+  }
 #endif
 
   if (!dr->dr_key_multipid) {
@@ -1382,16 +1364,29 @@ next:
       } else {
         tk = &dr->dr_keys[0];
       }
-      if (tk->key_start == 0 && dr->dr_ring &&
-          (ki0 = descrambler_data_first_parity(dr, dr->dr_initial_paritycheck / 188)) != 0) {
-        /* the first key belongs to the oldest queued packets: they came
-         * first, and their ECM before them (a backlog from a ring buffer
-         * holds a key change, the newest packet has the other parity) -
-         * nothing is cut, the change follows as with live data */
-        tvhtrace(LS_DESCRAMBLER, "initial stream key[%d] set to %s (oldest queued) for service \"%s\"",
-                                tk->key_pid, (ki0 & 0x40) ? "odd" : "even",
-                                ((mpegts_service_t *)t)->s_dvb_svcname);
-        key_update(t, tk, ki0, mclk());
+      if (tk->key_start == 0 && dr->dr_ring) {
+        /* a backlog from a ring buffer waits for its first key as a whole:
+         * the check below would cut its oldest packets when it holds a key
+         * change (the newest packets have the other parity). The parity
+         * starts with the first live packet and follows the packets that
+         * come next as with live data (the next branch); which key a packet
+         * needs the CSA engine takes from its own scrambling bits. Packets
+         * of the backlog only queue: its first ones, seconds old, may be of
+         * the period before - in about half of the starts on ORF - and the
+         * live packets "changed" the parity back when the margin was over,
+         * a change the stream never made: the next real one then looked as
+         * if no key had come since (key_late), and the key was dropped */
+        if (!descrambler_ring_backlog(t)) {
+          tvhtrace(LS_DESCRAMBLER, "initial stream key[%d] set to %s (ring backlog) for service \"%s\"",
+                                  tk->key_pid, (ki & 0x40) ? "odd" : "even",
+                                  ((mpegts_service_t *)t)->s_dvb_svcname);
+          key_update(t, tk, ki, mclk());
+          /* (its parity begins now, as far as the queue knows - not a
+           * minute ago, as a first update assumes: the queued backlog may
+           * hold the parity before it, and those packets would change the
+           * index to the old parity when the key comes) */
+          tk->key_start = mclk();
+        }
       } else if (tk->key_start == 0) {
         /* do not use the first TS packet to decide - it may be wrong */
         while (dr->dr_queue_total > dr->dr_initial_paritycheck) {

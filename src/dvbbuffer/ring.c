@@ -59,19 +59,16 @@ ring_classify(const uint8_t *p)
 }
 
 /* contiguous writable span at head: at most max packets, never across the
-   wrap; the slots count as overwritten (claim_end) from here on */
+   wrap */
 static uint32_t
-ring_claim(dvbbuffer_ring_t *r, uint32_t max, uint64_t *first)
+ring_claim(dvbbuffer_ring_t *r, uint32_t max)
 {
-  uint64_t h = r->head, room = r->capacity - h % r->capacity;
-  uint32_t n = room < max ? (uint32_t)room : max;
+  uint64_t room = r->capacity - r->head % r->capacity;
 
-  r->claim_end = h + n;
-  r->pending_first = h;
-  *first = h;
-  return n;
+  return room < max ? (uint32_t)room : max;
 }
 
+/* n packets written at head: stored, with an index entry */
 static void
 ring_commit(dvbbuffer_ring_t *r, uint32_t n, int64_t mono_us)
 {
@@ -80,13 +77,13 @@ ring_commit(dvbbuffer_ring_t *r, uint32_t n, int64_t mono_us)
   if (n == 0)
     return;
   e = &r->index[r->index_head];
-  e->seq = r->pending_first;
+  e->seq = r->head;
   e->count = n;
   e->mono_us = mono_us;
   r->index_head = (r->index_head + 1) % r->index_size;
   if (r->index_count < r->index_size)
     r->index_count++;
-  r->head = r->pending_first + n;
+  r->head += n;
 }
 
 static inline const ring_index_t *
@@ -96,7 +93,7 @@ ring_index_at(const dvbbuffer_ring_t *r, size_t oldest, size_t k)
 }
 
 uint64_t
-ring_seq_at_time(const dvbbuffer_ring_t *r, int64_t mono_us)
+dvbbuffer_ring_seq_at(const dvbbuffer_ring_t *r, int64_t mono_us)
 {
   uint64_t fl = ring_floor(r), hd = r->head, seq;
   size_t oldest, lo = 0, hi = r->index_count, mid;
@@ -173,22 +170,10 @@ dvbbuffer_ring_capacity(const dvbbuffer_ring_t *r)
   return r->capacity;
 }
 
-void
-dvbbuffer_ring_mark_gap(dvbbuffer_ring_t *r)
-{
-  r->carry_len = 0;
-}
-
 uint64_t
 dvbbuffer_ring_head(const dvbbuffer_ring_t *r)
 {
   return r->head;
-}
-
-uint64_t
-dvbbuffer_ring_seq_at(const dvbbuffer_ring_t *r, int64_t mono_us)
-{
-  return ring_seq_at_time(r, mono_us);
 }
 
 int64_t
@@ -204,7 +189,7 @@ dvbbuffer_ring_oldest(const dvbbuffer_ring_t *r)
 
 uint64_t
 dvbbuffer_ring_find_pusi(const dvbbuffer_ring_t *r, uint64_t seq, uint64_t end,
-                         const uint8_t *pids)
+                         const uint8_t *pids, int *found)
 {
   ring_meta_t m;
   uint16_t pid;
@@ -216,8 +201,10 @@ dvbbuffer_ring_find_pusi(const dvbbuffer_ring_t *r, uint64_t seq, uint64_t end,
   for (; seq < end; seq++) {
     m = r->meta[seq % r->capacity];
     pid = ring_meta_pid(m);
-    if (ring_meta_pusi(m) && (pids[pid >> 3] & (1 << (pid & 7))))
+    if (ring_meta_pusi(m) && (pids[pid >> 3] & (1 << (pid & 7)))) {
+      *found = pid;
       return seq;
+    }
   }
   return end;
 }
@@ -240,88 +227,60 @@ dvbbuffer_ring_span(const dvbbuffer_ring_t *r, uint64_t seq, uint64_t end,
   return (uint32_t)n;
 }
 
-/* complete a packet carried over from the previous call: bytes taken */
-static size_t
-ring_feed_carry(dvbbuffer_ring_t *r, const uint8_t *ts, size_t len, int64_t mono_us)
+uint32_t
+dvbbuffer_ring_span_pids(const dvbbuffer_ring_t *r, uint64_t *seq, uint64_t end,
+                         const uint8_t *pids, const uint8_t **data)
 {
-  size_t take = MIN(188 - r->carry_len, len);
-  uint64_t first;
-  uint8_t *dst;
+  uint64_t s = *seq, lim;
+  uint32_t n;
+  uint16_t pid;
 
-  memcpy(r->carry + r->carry_len, ts, take);
-  r->carry_len += take;
-  if (r->carry_len < 188)
-    return take;
-  /* the carry starts with a sync byte (dvbbuffer_ring_feed()); tvh's
-   * chunks are whole packets, a carry does not come up with them */
-  ring_claim(r, 1, &first);
-  dst = r->data + (first % r->capacity) * 188;
-  memcpy(dst, r->carry, 188);
-  r->meta[first % r->capacity] = ring_classify(dst);
-  ring_commit(r, 1, mono_us);
-  r->carry_len = 0;
-  return take;
-}
-
-/* store n packets */
-static void
-ring_feed_packets(dvbbuffer_ring_t *r, const uint8_t *ts, size_t n, int64_t mono_us)
-{
-  size_t done, max;
-  uint64_t first;
-  uint32_t cnt, k;
-  uint8_t *dst;
-
-  for (done = 0; done < n; done += cnt) {
-    max = MIN(n - done, RING_MAX_CHUNK);
-    cnt = ring_claim(r, (uint32_t)max, &first);
-    dst = r->data + (first % r->capacity) * 188;
-    memcpy(dst, ts + done * 188, (size_t)cnt * 188);
-    for (k = 0; k < cnt; k++)
-      r->meta[(first + k) % r->capacity] = ring_classify(dst + (size_t)k * 188);
-    ring_commit(r, cnt, mono_us);
+  if (end > r->head)
+    end = r->head;
+  if (s >= end || s < ring_floor(r))
+    return 0;
+  /* the packets of other PIDs are passed over by their metadata */
+  for (; s < end; s++) {
+    pid = ring_meta_pid(r->meta[s % r->capacity]);
+    if (pids[pid >> 3] & (1 << (pid & 7)))
+      break;
   }
+  *seq = s;
+  if (s >= end)
+    return 0;
+  lim = s + (r->capacity - s % r->capacity);
+  if (lim > end)
+    lim = end;
+  for (n = 1; s + n < lim; n++) {
+    pid = ring_meta_pid(r->meta[(s + n) % r->capacity]);
+    if (!(pids[pid >> 3] & (1 << (pid & 7))))
+      break;
+  }
+  *data = r->data + (s % r->capacity) * 188;
+  return n;
 }
 
-/* sync lost at i: the position of the next sync byte followed by another */
-static size_t
-ring_resync(dvbbuffer_ring_t *r, const uint8_t *ts, size_t len, size_t i)
-{
-  size_t j = i + 1;
-
-  while (j < len && !(ts[j] == 0x47 && (j + 188 >= len || ts[j + 188] == 0x47)))
-    j++;
-  if (tvhlog_limit(&r->sync_log, 10))
-    tvhwarn(LS_DVBBUFFER, "%s: sync lost, skipped %zu bytes (%zu times so far)",
-            r->name, j - i, r->sync_log.count);
-  return j;
-}
-
+/*
+ * Store a chunk of tvh's input: whole packets, each with its sync byte -
+ * mpegts_input_recv_packets() cuts the chunks at the sync bytes, and
+ * mpegts_input_process() takes the same chunk from the ring (it asserts
+ * whole packets too)
+ */
 void
 dvbbuffer_ring_feed(dvbbuffer_ring_t *r, const uint8_t *ts, size_t len, int64_t mono_us)
 {
-  size_t i = 0, n;
+  size_t n = len / 188, done, max;
+  uint32_t cnt, k;
+  uint8_t *dst;
 
-  if (r->carry_len > 0) {
-    i = ring_feed_carry(r, ts, len, mono_us);
-    if (r->carry_len > 0)
-      return;
-  }
-  while (i + 188 <= len) {
-    if (ts[i] != 0x47) {
-      i = ring_resync(r, ts, len, i);
-      continue;
-    }
-    /* contiguous in-sync packets */
-    n = 1;
-    while (i + (n + 1) * 188 <= len && ts[i + n * 188] == 0x47)
-      n++;
-    ring_feed_packets(r, ts + i, n, mono_us);
-    i += n * 188;
-  }
-
-  if (i < len && ts[i] == 0x47) {  /* keep the partial packet */
-    r->carry_len = len - i;
-    memcpy(r->carry, ts + i, r->carry_len);
+  assert((len % 188) == 0);
+  for (done = 0; done < n; done += cnt) {
+    max = MIN(n - done, RING_MAX_CHUNK);
+    cnt = ring_claim(r, (uint32_t)max);
+    dst = r->data + (r->head % r->capacity) * 188;
+    memcpy(dst, ts + done * 188, (size_t)cnt * 188);
+    for (k = 0; k < cnt; k++)
+      r->meta[(r->head + k) % r->capacity] = ring_classify(dst + (size_t)k * 188);
+    ring_commit(r, cnt, mono_us);
   }
 }

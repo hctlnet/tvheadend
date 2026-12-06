@@ -432,12 +432,14 @@ mpegts_submux_chain_new ( mpegts_mux_t *sub )
 }
 #endif
 
-/* (a mux that names itself as its parent has none: a walk up ends) */
+/* (a mux that names itself as its parent has none: a walk up ends; nor
+ * has one that names a mux of another network - the way down looks for
+ * the sub-muxes of a mux in its network only, mpegts_submux_child) */
 mpegts_mux_t *
 mpegts_submux_parent ( const mpegts_mux_t *mm )
 {
   mpegts_mux_t *p = mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
-  return p == mm ? NULL : p;
+  return p == mm || (p && p->mm_network != mm->mm_network) ? NULL : p;
 }
 
 /* (the muxes of its network: a mux is in the network of the mux it is in) */
@@ -604,8 +606,11 @@ scan_result_tab[] = {
 };
 
 /* the parent of a sub-mux: not the mux itself, nor one of its own sub-muxes
- * - the walks up to the root would never end. (An unknown uuid is taken:
- * at the start the parent may come later) */
+ * - the walks up to the root would never end -, nor a mux of another
+ * network: its sub-muxes are looked for in its network (stopped and
+ * deleted with it, mpegts_submux_child). (An unknown uuid is taken: at the
+ * start the parent may come later; mpegts_submux_parent() does not take
+ * one of another network then) */
 static int
 mpegts_mux_class_parent_set ( void *o, const void *v )
 {
@@ -615,7 +620,13 @@ mpegts_mux_class_parent_set ( void *o, const void *v )
 
   if (strcmp(s ?: "", mm->mm_sub_parent ?: "") == 0)
     return 0;
-  for (p = s ? mpegts_mux_find(s) : NULL, depth = 0; p && depth < 64; depth++) {
+  p = s ? mpegts_mux_find(s) : NULL;
+  if (p && p->mm_network != mm->mm_network) {
+    tvherror(LS_MPEGTS, "%s - the parent %s is a mux of another network, not taken",
+             mm->mm_nicename ?: "mux", s);
+    return 0;
+  }
+  for (depth = 0; p && depth < 64; depth++) {
     if (p == mm) {
       tvherror(LS_MPEGTS, "%s - the parent %s is the mux itself or in it, not taken",
                mm->mm_nicename ?: "mux", s);

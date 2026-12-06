@@ -63,11 +63,21 @@ dvbbuffer_mux_own(mpegts_mux_t *mm)
   return 0;
 }
 
+/* the mux that is tuned for mm: mm itself, or - for a sub-mux - the first
+ * one above it a tuner tunes. That is the transponder at the root, or an
+ * input stream on the way that is tuned directly: what the stages find in
+ * such a stream are sub-muxes of it, and they count for it (not for its
+ * transponder, which no tuner tunes for them). A cycle in the
+ * configuration ends the walk, as in mpegts_submux_root() */
 mpegts_mux_t *
 dvbbuffer_mux_tuned(mpegts_mux_t *mm)
 {
-  /* (a sub-mux in a sub-mux: the transponder at the root) */
-  return dvbbuffer_mux_own(mm) ? mm : mpegts_submux_root(mm);
+  mpegts_mux_t *p;
+  int depth = 0;
+
+  while (!dvbbuffer_mux_own(mm) && depth++ < 64 && (p = mpegts_submux_parent(mm)) != NULL)
+    mm = p;
+  return mm;
 }
 
 /* kept warm (prebuffer) */
@@ -449,12 +459,10 @@ dvbbuffer_mux_conf_changed(void)
  */
 int
 dvbbuffer_mux_feed0(mpegts_mux_t *mm, const uint8_t *tsb, int len,
-                    int cc_restart, dvbbuffer_span_t *sp)
+                    dvbbuffer_span_t *sp)
 {
   dvbbuffer_ring_t *r = mm->mm_dvbbuffer->dm_ring;
 
-  if (cc_restart)
-    dvbbuffer_ring_mark_gap(r);
   sp->seq = dvbbuffer_ring_head(r);
   dvbbuffer_ring_feed(r, tsb, len, getfastmonoclock());
   sp->end = dvbbuffer_ring_head(r);
@@ -490,7 +498,6 @@ dvbbuffer_mux_backlog(mpegts_mux_t *mm, dvbbuffer_span_t *sp, const uint8_t *cap
   int64_t from;
   uint8_t left[8192 / 8];
   uint64_t seq, lim, first = 0;
-  const uint8_t *p;
   int pid, n = 0;
 
   if (capids && win > DVBBUFFER_SCRAMBLED_MAX)
@@ -507,10 +514,7 @@ dvbbuffer_mux_backlog(mpegts_mux_t *mm, dvbbuffer_span_t *sp, const uint8_t *cap
   memcpy(left, capids, sizeof(left));
   seq = dvbbuffer_ring_seq_at(r, from + DVBBUFFER_ECM_MARGIN);
   lim = dvbbuffer_ring_seq_at(r, from + DVBBUFFER_ECM_MARGIN + DVBBUFFER_ECM_SEARCH);
-  for (; (seq = dvbbuffer_ring_find_pusi(r, seq, lim, left)) < lim; seq++) {
-    if (dvbbuffer_ring_span(r, seq, seq + 1, &p) == 0)
-      break;
-    pid = ((p[1] & 0x1f) << 8) | p[2];
+  for (; (seq = dvbbuffer_ring_find_pusi(r, seq, lim, left, &pid)) < lim; seq++) {
     left[pid >> 3] &= ~(1 << (pid & 7));
     first = seq;
     n++;
@@ -531,6 +535,18 @@ dvbbuffer_mux_span(mpegts_mux_t *mm, dvbbuffer_span_t *sp, const uint8_t **data)
 
   sp->seq += n;
   return (int)n * 188;  /* n <= ring capacity <= INT_MAX / 188 (ring.c) */
+}
+
+/* the same, only the packets of the PIDs in the bitmap pids (8192 bits) */
+int
+dvbbuffer_mux_span_pids(mpegts_mux_t *mm, dvbbuffer_span_t *sp, const uint8_t *pids,
+                        const uint8_t **data)
+{
+  uint32_t n = dvbbuffer_ring_span_pids(mm->mm_dvbbuffer->dm_ring, &sp->seq, sp->end,
+                                        pids, data);
+
+  sp->seq += n;
+  return (int)n * 188;
 }
 
 /*
