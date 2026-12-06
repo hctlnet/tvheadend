@@ -2331,7 +2331,7 @@ capmt_caid_change(th_descrambler_t *td)
         continue;
       /* search ecmpid in list */
       LIST_FOREACH(cce, &ct->ct_caid_ecm, cce_link)
-        if (c->use && cce->cce_caid == c->caid &&
+        if (cce->cce_caid == c->caid &&
             cce->cce_providerid == c->providerid &&
             st->es_pid == cce->cce_ecmpid)
           break;
