@@ -849,7 +849,7 @@ lb_in_the_way
 /* a Neumo DVB-S frontend with the network in its satconf that a blindscan
  * may have: for a DiSEqC/LNB path its RF input alone. A tuner (and what is
  * in its way) used only for what weighs less than a user scan - an EPG
- * grab, a background scan, a mux kept warm - counts as free and is emptied
+ * grab, a background scan - counts as free and is emptied
  * for it; a really free one is taken first. Without this the blindscan of
  * a tour found the tuners busy with the EPG grab of the very network */
 static linuxdvb_frontend_t *

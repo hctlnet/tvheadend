@@ -84,26 +84,6 @@ mpegts_network_scan_queue_del0 ( mpegts_mux_t *mm )
   }
 }
 
-/* whether everything that holds the tuned mux weighs less than its scan */
-static int
-mpegts_network_scan_outranks ( mpegts_mux_t *mm )
-{
-  mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
-  const service_t *s;
-  const th_subscription_t *ths;
-  int r = 1;
-
-  if (mi == NULL)
-    return 0;
-  tvh_mutex_lock(&mi->mi_output_lock);
-  LIST_FOREACH(s, &mm->mm_transports, s_active_link)
-    LIST_FOREACH(ths, &s->s_subscriptions, ths_service_link)
-      if (ths->ths_weight >= mm->mm_scan_weight)
-        r = 0;
-  tvh_mutex_unlock(&mi->mi_output_lock);
-  return r;
-}
-
 #if ENABLE_DECAP
 /* Whether the scan of a sub-mux has to wait for the scan of the mux it is
  * in. A sub-mux that is known needs nothing of that scan - but the service
@@ -140,6 +120,43 @@ mpegts_network_scan_parent_first ( const mpegts_mux_t *mm )
   return !MM_SCAN_CHECK_OK(parent);
 }
 #endif
+
+/*
+ * Whether the scan of a tuned mux joins it at once: everything that holds
+ * it weighs less than the scan (a keep; for a scan of a user also an EPG
+ * grab), or it runs for nobody but subscriptions that never move a dish
+ * (SUBSCRIPTION_NOMOVE: an OTA EPG grab). The scan joins those whatever
+ * they weigh: an OTA EPG grab weighs more than an idle or a planned scan,
+ * but it only reads tables of the stream that is tuned, as the scan does -
+ * the two do not disturb each other, and the scan need not have the mux
+ * tuned once more when the grab is over.
+ * Else the scan waits for the mux to be started again.
+ */
+static int
+mpegts_network_scan_may_join ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
+  const service_t *s;
+  const th_subscription_t *ths;
+  int join, warm = 0, other = 0;
+
+  if (mi == NULL)
+    return 0;
+  tvh_mutex_lock(&mi->mi_output_lock);
+  join = mpegts_mux_instance_weight(mm->mm_active) < mm->mm_scan_weight;
+  if (!join) {
+    LIST_FOREACH(s, &mm->mm_transports, s_active_link)
+      LIST_FOREACH(ths, &s->s_subscriptions, ths_service_link) {
+        if (ths->ths_flags & SUBSCRIPTION_NOMOVE)
+          warm = 1;
+        else
+          other = 1;
+      }
+    join = warm && !other;
+  }
+  tvh_mutex_unlock(&mi->mi_output_lock);
+  return join;
+}
 
 static int
 mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
@@ -182,12 +199,14 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
    * less weight than the scan holds (an EPG grab, a keep): the scan joins it
    * at once instead of waiting until it is let go */
   if (mm->mm_active) {
-    if (!mpegts_network_scan_outranks(mm)) {
+    /* (one held only by subscriptions that never move a dish stays as it
+     * is: its scan runs on it, it would wait for good otherwise) */
+    if (!mpegts_network_scan_may_join(mm)) {
       tvhtrace(LS_MPEGTS, "%s - scan skipped, mux is already tuned", mm->mm_nicename);
       return 0;
     }
-    tvhdebug(LS_MPEGTS, "%s - scan joins the tuned mux (only lighter work holds it)",
-             mm->mm_nicename);
+    tvhdebug(LS_MPEGTS, "%s - scan joins the tuned mux (only lighter work, a warm mux "
+             "or an EPG grab holds it)", mm->mm_nicename);
   }
 
 #if ENABLE_DECAP

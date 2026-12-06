@@ -715,11 +715,11 @@ linuxdvb_rotor_tune
    * (the voltage is set): its answer is looked for */
   pending = linuxdvb_rotor_extcmd_pending(ld, lsp);
 
-  /* a start that must not move the dish (a mux kept warm): the frontend
-   * keeps it away while the dish is known to stand elsewhere, this is for
-   * a dish that left between its check and the tune */
+  /* a start that must not move the dish (SUBSCRIPTION_NOMOVE: an OTA EPG
+   * grab): the frontend keeps it away while the dish is known to stand
+   * elsewhere, this is for a dish that left between its check and the tune */
   if (!pending && lsp->ls_mmi && (lsp->ls_mmi->mmi_start_flags & SUBSCRIPTION_NOMOVE)) {
-    tvhdebug(LS_DISEQC, "rotor not moved to %0.1f%c for a mux kept warm",
+    tvhdebug(LS_DISEQC, "rotor not moved to %0.1f%c for an EPG grab",
              fabs(lr->lr_sat_lon), (lr->lr_sat_lon > 0.0) ? 'E' : 'W');
     return -1;
   }

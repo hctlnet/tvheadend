@@ -766,13 +766,16 @@ next_one:
   /* Force the grabber */
   tvh_str_set(&om->om_force_modname, modname);
 
-  /* Subscribe */
+  /* Subscribe: never moving a dish (a mux behind a rotor is grabbed while
+   * the dish is known to stand there - moved for a viewer, a recording, a
+   * scan; else it waits as for a busy tuner) */
   om->om_requeue = 1;
   if ((r = mpegts_mux_subscribe(mm, NULL, "epggrab",
                                 SUBSCRIPTION_PRIO_EPG,
                                 SUBSCRIPTION_EPG |
                                 SUBSCRIPTION_ONESHOT |
-                                SUBSCRIPTION_TABLES))) {
+                                SUBSCRIPTION_TABLES |
+                                SUBSCRIPTION_NOMOVE))) {
     if (r != SM_CODE_NO_ADAPTERS) {
       tvhtrace(LS_EPGGRAB, "subscription failed for %s (result %d)", mm->mm_nicename, r);
       TAILQ_INSERT_TAIL(&epggrab_ota_pending, om, om_q_link);
