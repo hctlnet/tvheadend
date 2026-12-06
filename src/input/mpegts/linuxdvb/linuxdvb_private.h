@@ -158,6 +158,7 @@ struct linuxdvb_frontend
    * Set when RF input is configured, to include DTV_SET_SEC_CONFIGURED in tune
    */
   int                       lfe_sec_configured;
+  int                       lfe_rf_slave;           /* its reservation of the RF input is a slave's ("unchanged" keeps it) */
 
   /*
    * Neumo DVB driver detection (from FE_GET_EXTENDED_INFO)
@@ -680,5 +681,19 @@ int linuxdvb_frontend_rf_input_slave ( linuxdvb_frontend_t *lfe );
 /* close the idle demods still holding the RF input of the tuner (the driver
  * keeps a reservation until the device is closed); returns how many */
 int linuxdvb_frontend_rf_input_release ( linuxdvb_frontend_t *lfe, int except_own );
+
+/* the tuners of other demods that use the RF input of the tuner now */
+int linuxdvb_frontend_rf_input_others ( linuxdvb_frontend_t *lfe );
+
+/* the tuner gives its own reservation of the RF input back (its devices
+ * close, the driver frees it when the frontend thread sleeps) / opens its
+ * device again for the next try */
+void linuxdvb_frontend_rf_input_drop ( linuxdvb_frontend_t *lfe );
+int  linuxdvb_frontend_rf_input_reopen ( linuxdvb_frontend_t *lfe );
+
+/* a tuner of another demod with this satconf (own: the satconf of the tuner
+ * that would join it) can be joined on its RF input for mm */
+int linuxdvb_satconf_rf_input_fits
+  ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm );
 
 #endif /* __TVH_LINUXDVB_PRIVATE_H__ */

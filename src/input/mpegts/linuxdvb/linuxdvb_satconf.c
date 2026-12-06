@@ -1096,6 +1096,11 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
   tvhtrace(LS_DISEQC, "tune: lfe_rf_input=%d, neumo_supported=%d",
            lfe->lfe_rf_input, lfe->lfe_neumo_supported);
 
+  /* the device closed to give a slave's reservation back: open it again */
+  if (rf_input_to_use >= 0 && lfe->lfe_neumo_supported && lfe->lfe_fe_fd <= 0 &&
+      linuxdvb_frontend_rf_input_reopen(lfe))
+    return -1;
+
   /* Only attempt RF input selection if Neumo driver is supported and RF input is specified */
   if (rf_input_to_use >= 0 && lfe->lfe_fe_fd > 0 && lfe->lfe_neumo_supported) {
     struct dtv_property prop;
@@ -1138,13 +1143,22 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
      * open - close it - or it was closed a moment ago: the driver frees the
      * input only when the frontend thread of a closed device has gone to
      * sleep, some 10 ms later (the last tuner on the input stopped and the
-     * next mux, of the other polarisation, starts at once). Reserve again
-     * either way: as a slave the tuner may not change the voltage, and every
-     * mux waiting for the input would fail within that moment. With Unicable
-     * a slave is normal */
-    if (rf_result == FE_RESERVATION_SLAVE && !lse->lse_en50494 &&
-        ls->ls_rf_retries < LINUXDVB_RF_RETRIES) {
+     * next mux, of the other band or polarisation, starts at once). Reserve
+     * again either way: as a slave the tuner may not change the voltage or
+     * the tone, it would listen to the wrong band. With Unicable a slave is
+     * normal */
+    /* (a device that stays open between tunes keeps its reservation: the
+     * driver tells "unchanged", and a slave's stays a slave's) */
+    if (rf_result == FE_RESERVATION_MASTER || rf_result == FE_RESERVATION_SLAVE)
+      lfe->lfe_rf_slave = rf_result == FE_RESERVATION_SLAVE;
+    if ((rf_result == FE_RESERVATION_SLAVE ||
+         (rf_result == FE_RESERVATION_UNCHANGED && lfe->lfe_rf_slave)) && !lse->lse_en50494 &&
+        ls->ls_rf_retries < LINUXDVB_RF_RETRIES && linuxdvb_frontend_rf_input_others(lfe) == 0) {
       int closed = linuxdvb_frontend_rf_input_release(lfe, 1);
+      /* its own reservation is a slave's now, a second one with the same
+       * values only tells "unchanged": it gives it back, the next try opens
+       * the device anew */
+      linuxdvb_frontend_rf_input_drop(lfe);
       ls->ls_rf_retries++;
       tvhdebug(LS_DISEQC, "RF input %d still held by an idle tuner (%d device(s) closed now), "
                "trying again (%d/%d)", rf_input_to_use, closed, ls->ls_rf_retries,
@@ -1217,6 +1231,19 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
   } else {
     vol  = 0; /* 13V */
   }
+
+#if ENABLE_LINUXDVB_NEUMO
+  /* the driver's slave on an input another tuner set up and uses now (its
+   * setup fits the mux, linuxdvb_frontend_is_enabled() saw to it): voltage,
+   * tone and switch are the master's - nothing to send, the driver refuses
+   * a change (the tone off before DiSEqC fails the tune). With Unicable each
+   * tuner sends for its own user band */
+  if (lfe->lfe_rf_slave && !lse->lse_en50494 && linuxdvb_frontend_rf_input_others(lfe) > 0) {
+    tvhdebug(LS_DISEQC, "RF input %d is set up by another tuner: tuning as its slave, "
+             "no LNB or DiSEqC commands", lfe->lfe_rf_input);
+    return linuxdvb_frontend_tune1(lfe, mmi, freq);
+  }
+#endif
 
   /*
    * Disable tone (en50494 don't use tone)
@@ -1424,6 +1451,29 @@ linuxdvb_satconf_reset
  * return 0 if passed mux cannot be used simultanously with given
  * diseqc config
  */
+/*
+ * A tuner of another demod with satconf ls on the same RF input can be
+ * joined for mm: it is set up for a mux of the same position, band and
+ * polarisation (in its satconf). With Unicable every tuner has its own user
+ * band: nothing to fit. Not while it is being set up.
+ */
+int
+linuxdvb_satconf_rf_input_fits
+  ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm )
+{
+  linuxdvb_satconf_ele_t *lse;
+
+  if (ls->ls_mmi == NULL || ls->ls_mmi->mmi_mux == NULL)
+    return 0;
+  lse = linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux);
+  if (lse && lse->lse_en50494)
+    return 1;
+  lse = own ? linuxdvb_satconf_find_ele(own, mm) : NULL;
+  if (lse && lse->lse_en50494)
+    return 1;
+  return linuxdvb_satconf_match_mux(ls, mm);
+}
+
 int
 linuxdvb_satconf_match_mux
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )

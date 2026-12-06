@@ -555,6 +555,12 @@ linuxdvb_frontend_close_fd ( linuxdvb_frontend_t *lfe, const char *name )
            name, lfe->lfe_fe_path, lfe->lfe_fe_fd);
   close(lfe->lfe_fe_fd);
   lfe->lfe_fe_fd = -1;
+#if ENABLE_LINUXDVB_NEUMO
+  /* the RF input this device reserved went with it: the next tune reserves
+   * anew before it tells the driver the input is set up */
+  lfe->lfe_sec_configured = 0;
+  lfe->lfe_rf_slave = 0;
+#endif
   if (lfe->lfe_satconf)
     linuxdvb_satconf_reset(lfe->lfe_satconf);
 }
@@ -683,6 +689,98 @@ linuxdvb_frontend_rf_input_in_setup ( linuxdvb_frontend_t *master )
   linuxdvb_satconf_t *ls = master->lfe_satconf;
 
   return ((linuxdvb_frontend_t *)(ls->ls_drive ?: ls->ls_frontend))->lfe_in_setup;
+}
+#endif
+
+#if ENABLE_LINUXDVB_NEUMO
+/* lfe and lfe2 are master and slave, or slaves of one master: the loop of
+ * linuxdvb_frontend_is_enabled() looks after them */
+static int
+linuxdvb_frontend_linked ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
+{
+  char u1[UUID_HEX_SIZE], u2[UUID_HEX_SIZE];
+
+  idnode_uuid_as_str(&lfe->ti_id, u1);
+  idnode_uuid_as_str(&lfe2->ti_id, u2);
+  return (lfe->lfe_master && !strcmp(lfe->lfe_master, u2)) ||
+         (lfe2->lfe_master && !strcmp(lfe2->lfe_master, u1)) ||
+         (lfe->lfe_master && lfe2->lfe_master && !strcmp(lfe->lfe_master, lfe2->lfe_master));
+}
+
+/*
+ * Another tuner of the card on the same RF input that sets the input up by
+ * itself (each with its own satconf, no master tuner between them): it can
+ * be joined only for a mux its present setup fits - the same position, band
+ * and polarisation. The second demod on an input is the driver's slave and
+ * cannot change the voltage, the tone or the switch: it would listen to the
+ * wrong band or satellite. 1 = nothing in the way.
+ */
+static int
+linuxdvb_frontend_rf_input_fits ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+{
+  tvh_hardware_t *th;
+  linuxdvb_adapter_t *la;
+  linuxdvb_frontend_t *lfe2;
+
+  LIST_FOREACH(th, &tvh_hardware, th_link) {
+    if (!idnode_is_instance(&th->th_id, &linuxdvb_adapter_class)) continue;
+    la = (linuxdvb_adapter_t*)th;
+    LIST_FOREACH(lfe2, &la->la_frontends, lfe_link) {
+      if (lfe2 == lfe || lfe_group(lfe, lfe2) || lfe2->lfe_refcount <= 0 ||
+          lfe2->lfe_satconf == NULL || !linuxdvb_frontend_same_rf_input(lfe, lfe2) ||
+          linuxdvb_frontend_linked(lfe, lfe2))
+        continue;
+      if (linuxdvb_frontend_rf_input_in_setup(lfe2) ||
+          !linuxdvb_satconf_rf_input_fits(lfe2->lfe_satconf, lfe->lfe_satconf, mm))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+/* the tuners of other demods that use the RF input of lfe now */
+int
+linuxdvb_frontend_rf_input_others ( linuxdvb_frontend_t *lfe )
+{
+  tvh_hardware_t *th;
+  linuxdvb_adapter_t *la;
+  linuxdvb_frontend_t *lfe2;
+  int n = 0;
+
+  if (!linuxdvb_frontend_rf_port(lfe))
+    return 0;
+  LIST_FOREACH(th, &tvh_hardware, th_link) {
+    if (!idnode_is_instance(&th->th_id, &linuxdvb_adapter_class)) continue;
+    la = (linuxdvb_adapter_t*)th;
+    /* a tuner that has a mux of its own or tunes one: a master whose count
+     * only comes from lfe (the slave that sets the input up itself) does
+     * not use the input with its demod */
+    LIST_FOREACH(lfe2, &la->la_frontends, lfe_link)
+      if (lfe2 != lfe && !lfe_group(lfe, lfe2) &&
+          (LIST_FIRST(&lfe2->mi_mux_active) != NULL || lfe2->lfe_in_setup) &&
+          linuxdvb_frontend_same_rf_input(lfe, lfe2))
+        n++;
+  }
+  return n;
+}
+
+/* lfe gives its own reservation of the RF input back: the devices of its
+ * demod close (the driver keeps a reservation until then) */
+void
+linuxdvb_frontend_rf_input_drop ( linuxdvb_frontend_t *lfe )
+{
+  linuxdvb_frontend_t *lfe2;
+
+  LIST_FOREACH(lfe2, &lfe->lfe_adapter->la_frontends, lfe_link)
+    if (lfe2 == lfe || lfe_group(lfe, lfe2))
+      linuxdvb_frontend_close_fd(lfe2, NULL);
+}
+
+/* ... and opens its own for the next try */
+int
+linuxdvb_frontend_rf_input_reopen ( linuxdvb_frontend_t *lfe )
+{
+  return linuxdvb_frontend_open_fd(lfe, NULL);
 }
 #endif
 
@@ -895,6 +993,10 @@ linuxdvb_frontend_is_enabled
       }
     }
   }
+#if ENABLE_LINUXDVB_NEUMO
+  if (linuxdvb_frontend_rf_port(lfe) && !linuxdvb_frontend_rf_input_fits(lfe, mm))
+    return MI_IS_ENABLED_RETRY;
+#endif
 
 
 ok:
@@ -1136,6 +1238,8 @@ linuxdvb_frontend_rf_input_slave ( linuxdvb_frontend_t *lfe )
   switch (r) {
   case FE_RESERVATION_MASTER:
   case FE_RESERVATION_SLAVE:
+    lfe->lfe_rf_slave = r == FE_RESERVATION_SLAVE;
+    /* fall through */
   case FE_RESERVATION_UNCHANGED:
   case FE_RESERVATION_NOT_SUPPORTED:
     tvhtrace(LS_LINUXDVB, "%s - slave tuner on RF input %d (result=%d)",
