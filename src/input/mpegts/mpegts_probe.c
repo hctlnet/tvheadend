@@ -99,6 +99,11 @@ struct probe_find {
   int                  pf_depth;      /* of its node (which may be freed before the find) */
   uint16_t             pf_sid;        /* the service of the mux it came through, 0: none */
   int64_t              pf_time;       /* mono, when it was found */
+  int                  pf_told;       /* told only (DECAP_FOUND_TOLD): the stage would make
+                                       * nothing of it here - it is listed, no sub-mux of it */
+  int                  pf_wrap;       /* a TS that only wraps what a stage after it unpacks
+                                       * (DECAP_FOUND_WRAP): looked into like what is no TS,
+                                       * no sub-mux of its own */
   void                *pf_inst;       /* the stage at the address: not for a TS */
   probe_node_t        *pf_child;      /* the probes of its output */
 };
@@ -294,6 +299,8 @@ probe_found ( void *opaque, const decap_found_t *f )
   pf->pf_address = strdup(address);
   pf->pf_label = f->label && f->label[0] ? strdup(f->label) : NULL;
   pf->pf_info = f->info && f->info[0] ? strdup(f->info) : NULL;
+  pf->pf_told = (f->flags & DECAP_FOUND_TOLD) != 0;
+  pf->pf_wrap = (f->flags & DECAP_FOUND_WRAP) != 0 && st->out == DECAP_TS;
   snprintf(chain, sizeof(chain), "%s%s%s%s%s",
            n->pn_parent ? n->pn_parent->pf_chain : "", n->pn_parent ? " / " : "",
            st->name, address[0] ? " " : "", address);
@@ -306,8 +313,10 @@ probe_found ( void *opaque, const decap_found_t *f )
   pr->pr_last_find = pf->pf_time;
   tvh_mutex_unlock(&pr->pr_lock);
 
-  /* what is no TS is opened, and its output goes to the next probes */
-  if (st->out == DECAP_TS || pr->pr_closing || n->pn_depth + 1 >= PROBE_DEPTH_MAX)
+  /* what is no TS is opened, and its output goes to the next probes - also
+   * a TS that only wraps what the next stage unpacks */
+  if ((st->out == DECAP_TS && !pf->pf_wrap) || pf->pf_told || pr->pr_closing ||
+      n->pn_depth + 1 >= PROBE_DEPTH_MAX)
     return;
   pf->pf_child = probe_node_create(pr, pf, st->out, n->pn_depth + 1);
   pf->pf_child->pn_sid = n->pn_sid;
@@ -550,7 +559,8 @@ probe_found_chain ( const mpegts_probe_t *pr, const char *chain )
   int i;
 
   for (i = 0; i < pr->pr_nfinds; i++)
-    if (pr->pr_finds[i]->pf_stage->out == DECAP_TS && !strcmp(pr->pr_finds[i]->pf_chain, chain))
+    if (pr->pr_finds[i]->pf_stage->out == DECAP_TS && !pr->pr_finds[i]->pf_told &&
+        !pr->pr_finds[i]->pf_wrap && !strcmp(pr->pr_finds[i]->pf_chain, chain))
       return 1;
   return 0;
 }
@@ -584,7 +594,11 @@ probe_apply ( mpegts_probe_t *pr )
   int i;
 
   for (i = 0; i < pr->pr_nfinds; i++) {
-    if (pr->pr_finds[i]->pf_stage->out != DECAP_TS)
+    /* (what a stage only tells - nothing here unpacks it - makes no sub-mux:
+     * it stays a line of the finds; nor does a TS that only wraps what is
+     * found in it) */
+    if (pr->pr_finds[i]->pf_stage->out != DECAP_TS || pr->pr_finds[i]->pf_told ||
+        pr->pr_finds[i]->pf_wrap)
       continue;
     found++;
     made += probe_apply_find(pr, pr->pr_finds[i]);
@@ -693,6 +707,10 @@ probe_finds_msg ( mpegts_probe_t *pr )
       htsmsg_add_str(e, "label", pf->pf_label);
     if (pf->pf_info)
       htsmsg_add_str(e, "info", pf->pf_info);
+    if (pf->pf_told)
+      htsmsg_add_bool(e, "told", 1);
+    if (pf->pf_wrap)
+      htsmsg_add_bool(e, "wrap", 1);
     htsmsg_add_s32(e, "depth", pf->pf_depth);
     if (probe_find_sid(pf))
       htsmsg_add_u32(e, "service", probe_find_sid(pf));
@@ -806,9 +824,10 @@ probe_end ( mpegts_probe_t *pr, const char *why )
             pr->pr_packets, pr->pr_nfinds);
   for (i = 0; i < pr->pr_nfinds; i++) {
     pf = pr->pr_finds[i];
-    tvhdebug(LS_DECAP, "%s -   %s%s%s%s%s", pr->pr_name, pf->pf_chain,
+    tvhdebug(LS_DECAP, "%s -   %s%s%s%s%s%s", pr->pr_name, pf->pf_chain,
              pf->pf_label ? " \"" : "", pf->pf_label ?: "", pf->pf_label ? "\"" : "",
-             probe_find_sid(pf) ? " (in a service)" : "");
+             probe_find_sid(pf) ? " (in a service)" : "",
+             pf->pf_told ? " (told only)" : pf->pf_wrap ? " (a wrapper)" : "");
     if (pf->pf_info)
       tvhdebug(LS_DECAP, "%s -     %s", pr->pr_name, pf->pf_info);
   }

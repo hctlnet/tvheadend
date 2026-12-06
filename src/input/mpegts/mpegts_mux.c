@@ -771,8 +771,9 @@ const idclass_t mpegts_mux_class =
       .name     = N_("Streams found"),
       .desc     = N_("What the last scan of the mux found in it that is "
                      "no sub-mux of its own - an input stream or a PID "
-                     "that carries IP, no transport stream: a line each, "
-                     "with the chain, the label and what it carries, "
+                     "that carries IP, no transport stream, or a stream "
+                     "that was told but nothing installed decodes: a line "
+                     "each, with the chain, the label and what it carries, "
                      "separated by tabs."),
       .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT | PO_HIDDEN,
       .get      = mpegts_mux_class_get_found_streams,

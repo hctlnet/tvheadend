@@ -100,6 +100,7 @@ struct mpegts_submux {
   int                    sm_parent_delivers;
   int                    sm_parent_code;
   int                    sm_scan_looks;    /* (global lock) */
+  decap_host_t           sm_host;          /* what its stages are given: the host, and what it knows of this sub-mux */
   int                    sm_signal_link;   /* the stage, -1: none tells */
   int64_t                sm_signal_next;   /* the thread: when to ask again */
   tvh_mutex_t            sm_signal_lock;
@@ -306,7 +307,11 @@ mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
       continue;
     chain = htsmsg_get_str(e, "chain");
     out = htsmsg_get_str(e, "out");
-    if (chain == NULL || out == NULL || !strcmp(out, "TS"))
+    /* (a TS is a sub-mux - but one that was only told, or only wraps what is
+     * found in it: none is made of it) */
+    if (chain == NULL || out == NULL ||
+        (!strcmp(out, "TS") && !htsmsg_get_bool_or_default(e, "told", 0) &&
+         !htsmsg_get_bool_or_default(e, "wrap", 0)))
       continue;
     label = htsmsg_get_str(e, "label");
     info = htsmsg_get_str(e, "info");
@@ -547,6 +552,33 @@ submux_source_out ( void *opaque, const decap_unit_t *u )
   sm->sm_links[0].sl_stage->feed(sm->sm_links[0].sl_inst, u);
 }
 
+/* what a stage is told of the stream the sub-mux is unpacked from (decap_host_t
+ * info(), from open(): the global lock is held): "service", the name of the
+ * service of the parent mux that carries it, and "provider", its provider -
+ * what a stage gives what it makes of the stream, or hands to its command */
+static int
+submux_host_info ( void *ctx, const char *key, char *buf, size_t len )
+{
+  const mpegts_submux_t *sm = ctx;
+  mpegts_mux_t *mm = sm->sm_mmi->mmi_mux;
+  mpegts_mux_t *parent;
+  mpegts_service_t *svc;
+  const char *text;
+  int provider = !strcmp(key, "provider");
+
+  if ((!provider && strcmp(key, "service")) || mm->mm_sub_service == 0 ||
+      (parent = submux_parent(mm)) == NULL)
+    return 0;
+  svc = mpegts_service_find(parent, mm->mm_sub_service, 0, 0, NULL);
+  if (svc == NULL)
+    return 0;
+  text = provider ? svc->s_dvb_provider : svc->s_dvb_svcname;
+  if (text == NULL || text[0] == '\0')
+    return 0;
+  strlcpy(buf, text, len);
+  return 1;
+}
+
 /* the stages of the chain of mm, opened, from an input of this kind;
  * 0, else the log says what is wrong with the chain */
 static int
@@ -592,9 +624,12 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
     return -1;
   }
   sm->sm_nlinks = n;
+  sm->sm_host = mpegts_decap_host;
+  sm->sm_host.ctx = sm;
+  sm->sm_host.info = submux_host_info;
   for (i = 0; i < n; i++) {
     l = &sm->sm_links[i];
-    l->sl_inst = l->sl_stage->open(&mpegts_decap_host, l->sl_address, submux_link_out, l);
+    l->sl_inst = l->sl_stage->open(&sm->sm_host, l->sl_address, submux_link_out, l);
     if (l->sl_inst == NULL) {
       tvherror(LS_DECAP, "%s - the stage %s does not take the address '%s'",
                sm->sm_name, l->sl_stage->name, l->sl_address);
