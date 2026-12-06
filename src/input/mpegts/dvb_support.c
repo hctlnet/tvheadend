@@ -257,7 +257,7 @@ static inline size_t dvb_convert(int conv,
  */
 
 /* conversion of a charset name, -1 if unknown */
-static int
+int
 dvb_charset_conv ( const char *name )
 {
   int i;

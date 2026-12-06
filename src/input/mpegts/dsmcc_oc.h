@@ -46,6 +46,10 @@ typedef struct dsmcc_oc_ops {
 dsmcc_oc_t *dsmcc_oc_create ( const dsmcc_oc_ops_t *ops, void *opaque,
                               size_t probe_limit );
 void dsmcc_oc_destroy ( dsmcc_oc_t *oc );
+/* several carousels share one limit for what they hold - the module
+ * buffers being collected and the objects unpacked from them: *used counts
+ * it, max is the most (besides the own limits of each) */
+void dsmcc_oc_budget ( dsmcc_oc_t *oc, size_t *used, size_t max );
 
 /* one whole section (table_id 0x3B or 0x3C, with header, without CRC) */
 void dsmcc_oc_section ( dsmcc_oc_t *oc, const uint8_t *sec, size_t len );

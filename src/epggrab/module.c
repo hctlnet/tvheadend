@@ -750,6 +750,7 @@ epggrab_module_ota_t *epggrab_module_ota_create
   skel->tune         = ops->tune;
   skel->process_data = ops->process_data;
   skel->opaque       = ops->opaque;
+  skel->supplement   = ops->supplement;
 
   return skel;
 }

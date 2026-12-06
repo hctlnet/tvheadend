@@ -68,6 +68,7 @@ typedef struct eit_private
   LIST_HEAD(, eit_nit) nit;
   LIST_HEAD(, eit_sdt) sdt;
   epggrab_ota_module_ops_t *ops;
+  void *carousel;     /* EIT in the files of an object carousel (eitoc.c) */
 } eit_private_t;
 
 #define EIT_CONV_HUFFMAN            1
@@ -1164,7 +1165,8 @@ _eit_section
   ( epggrab_module_t *mod, epggrab_ota_map_t *map, epggrab_ota_mux_t *ota,
     mpegts_mux_t *mm, const char *name, uint32_t hacks,
     const uint8_t *ptr, int len, int tableid, int sect,
-    uint16_t onid, uint16_t tsid, uint16_t sid )
+    uint16_t onid, uint16_t tsid, uint16_t sid, const char *charset_src,
+    int carousel )
 {
   mpegts_service_t     *svc;
   eit_data_t           *data;
@@ -1236,6 +1238,11 @@ svc_ok:
   int processing = svc->s_dvb_eit_processing;
   if (processing == EIT_PROCESSING_DEFAULT)
     processing = epggrab_conf.eit_processing_default;
+  /* the sections of a carousel (eitoc.c) are no EIT of another TS that
+   * would overwrite the one of the service: they go to their own module,
+   * a schedule "other" for services of this TS too - only "none" holds */
+  if (carousel && processing != EIT_PROCESSING_NONE)
+    processing = EIT_PROCESSING_EITHER;
 
   switch (processing) {
   case EIT_PROCESSING_NONE:
@@ -1283,7 +1290,11 @@ svc_ok:
     if (!cridauth)
       cridauth = svc->s_dvb_mux->mm_crid_authority;
     cridauth_len = cridauth ? strlen(cridauth) + 1 : 0;
+    /* a character table set for the service, its mux or network, or in
+     * the list of tvheadend, goes before the default of a carousel */
     charset = dvb_charset_find(NULL, NULL, svc);
+    if (charset_src && (charset == NULL || !strcmp(charset, "AUTO")))
+      charset = charset_src;
     charset_len = charset ? strlen(charset) + 1 : 0;
     data_len = sizeof(*data) + cridauth_len + charset_len;
     data = alloca(data_len);
@@ -1315,19 +1326,45 @@ svc_ok:
 
 }
 
+/* the ids of an EIT section (ptr after its table id and length): of its
+ * service, transport stream and network */
+static void
+_eit_ids ( const uint8_t *ptr, uint32_t hacks, mpegts_mux_t *mm,
+           uint16_t *sid, uint16_t *tsid, uint16_t *onid )
+{
+  *sid  = ptr[0] << 8 | ptr[1];
+  *tsid = ptr[5] << 8 | ptr[6];
+
+  //If the 'EIT_HACK_USE_MUX_TSID_FOR_EIT' / 'use-mux-tsid-for-eit' hack is enabled
+  //via the EIT grabber config file, overwrite the EIT TSID with the Mux TSID.
+  //For this to work, 'EIT_HACK_SVCNETLOOKUP' / 'svc-net-lookup' also needs to be set.
+  //Used for NZ because EPG in areas outside of Auckland still use Auckland's TSID in the EIT.
+  //https://freeviewnz.tv/Media/o4pp5qwe/freeview-specification-2022-v15.pdf
+
+  if((hacks & EIT_HACK_USE_MUX_TSID_FOR_EIT) !=0)
+  {
+    *tsid = mm->mm_tsid;
+  }
+
+  *onid = ptr[7] << 8 | ptr[8];
+}
+
 /*
  * EIT sections that come inside other data, e.g. the files of a DSM-CC object
  * carousel (eitoc.c): a whole section with header and CRC, processed for the
- * module of map like a received one
+ * module of map like a received one; charset: for its strings where the
+ * service, its mux or network have none set (NULL: none)
  */
 void
 eit_carousel_section
-  ( epggrab_ota_map_t *map, mpegts_mux_t *mm, const uint8_t *sec, int len )
+  ( epggrab_ota_map_t *map, mpegts_mux_t *mm, const uint8_t *sec, int len,
+    const char *charset )
 {
   epggrab_module_t *mod;
   eit_private_t *priv;
   const uint8_t *ptr;
   int tableid, slen;
+  uint16_t sid, tsid, onid;
 
   lock_assert(&global_lock);
 
@@ -1344,9 +1381,17 @@ eit_carousel_section
   if (tableid < 0x50 || tableid > 0x6f || slen + 3 > len || slen < 11 + 4)
     return;
   ptr = sec + 3;
+  _eit_ids(ptr, priv->hacks, mm, &sid, &tsid, &onid);
   _eit_section(mod, map, NULL, mm, mod->id, priv->hacks, ptr, slen - 4,
-               tableid, ptr[3], ptr[7] << 8 | ptr[8], ptr[5] << 8 | ptr[6],
-               ptr[0] << 8 | ptr[1]);
+               tableid, ptr[3], onid, tsid, sid, charset, 1);
+}
+
+/* the carousel configuration of an EIT module (eitoc.c), NULL without one */
+void *
+eit_module_carousel ( epggrab_module_ota_t *m )
+{
+  eit_private_t *priv = m ? m->opaque : NULL;
+  return priv ? priv->carousel : NULL;
 }
 
 static int
@@ -1391,21 +1436,7 @@ _eit_callback
   }
 
   /* Basic info */
-  sid     = ptr[0] << 8 | ptr[1];
-  tsid    = ptr[5] << 8 | ptr[6];
-  
-  //If the 'EIT_HACK_USE_MUX_TSID_FOR_EIT' / 'use-mux-tsid-for-eit' hack is enabled
-  //via the EIT grabber config file, overwrite the EIT TSID with the Mux TSID.
-  //For this to work, 'EIT_HACK_SVCNETLOOKUP' / 'svc-net-lookup' also needs to be set.
-  //Used for NZ because EPG in areas outside of Auckland still use Auckland's TSID in the EIT.
-  //https://freeviewnz.tv/Media/o4pp5qwe/freeview-specification-2022-v15.pdf
-
-  if((hacks & EIT_HACK_USE_MUX_TSID_FOR_EIT) !=0)
-  {
-    tsid = mt->mt_mux->mm_tsid;
-  }
-
-  onid    = ptr[7] << 8 | ptr[8];
+  _eit_ids(ptr, hacks, mm, &sid, &tsid, &onid);
   seg     = ptr[9];
   extraid = ((uint32_t)tsid << 16) | sid;
   // TODO: extra ID should probably include onid
@@ -1438,7 +1469,7 @@ _eit_callback
   }
 
   _eit_section(mod, map, ota, mm, mt->mt_name, hacks, ptr, len, tableid, sect,
-               onid, tsid, sid);
+               onid, tsid, sid, NULL, 0);
 
   r = dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
 complete:
@@ -1650,6 +1681,8 @@ void eit_nit_callback
            dm->mm_tsid, dm->mm_tsid, dm->mm_onid, dm->mm_onid, nbid, nbid, name, nitpriv);
 
   TAILQ_FOREACH(priv, &eit_private_list, link) {
+    if (priv->carousel)
+      continue;
     if (priv->priv && priv->priv != nitpriv)
       continue;
     if (LIST_FIRST(&priv->nit)) {
@@ -1687,7 +1720,7 @@ void eit_sdt_callback(mpegts_table_t *mt, uint32_t sdtpriv)
            dm->mm_tsid, dm->mm_tsid, dm->mm_onid, dm->mm_onid, sdtpriv);
 
   TAILQ_FOREACH(priv, &eit_private_list, link) {
-    if (!priv->sdt_enable)
+    if (!priv->sdt_enable || priv->carousel)
       continue;
     if (priv->priv && priv->priv != sdtpriv)
       continue;
@@ -1807,6 +1840,9 @@ static void _eit_done0( eit_private_t *priv )
     free(nit->name);
     free(nit);
   }
+#if ENABLE_ZLIB
+  eitoc_config_free(priv->carousel);
+#endif
   free(priv->ops);
   lang_str_destroy(priv->name);
   free(priv);
@@ -1942,6 +1978,31 @@ static void eit_init_one ( const char *id, htsmsg_t *conf )
     }
   }
   priv->sdt_enable = htsmsg_get_u32_or_default(conf, "sdt_enable", 0);
+  /* EIT in the files of an object carousel: found on any transponder. A
+   * module for that which cannot read one is left out - it would be one
+   * for the broadcast EIT of every mux, with no "nit" to keep it to some */
+  if ((map = htsmsg_get_map(conf, "carousel")) != NULL) {
+#if ENABLE_ZLIB
+    priv->carousel = eitoc_config_load(map);
+#endif
+    if (priv->carousel == NULL) {
+#if ENABLE_ZLIB
+      tvherror(LS_TBL_EIT, "%s: its \"carousel\" names no directory (\"dirs\": a list), "
+               "the module is left out", id);
+#else
+      tvherror(LS_TBL_EIT, "%s: an object carousel needs zlib, the module is left out", id);
+#endif
+      lang_str_destroy(name_str);
+      _eit_done0(priv);
+      return;
+    }
+#if ENABLE_ZLIB
+    ops->stop = eitoc_stop;
+    ops->handlers = eitoc_handlers;
+    ops->tune = eitoc_tune;
+    ops->supplement = 1;
+#endif
+  }
   map = htsmsg_get_map(conf, "sdt");
   if (map) {
     HTSMSG_FOREACH(f, map) {
@@ -2015,6 +2076,9 @@ htsmsg_t *eit_module_id_list( const char *lang )
       if (strcmp(priv2->slave, priv->module->id) == 0)
         break;
     if (priv2) continue; /* show only parents */
+    /* not a module that supplements the EPG (EIT in a carousel): it is
+     * never the EPG module of a mux (epggrab_ota_check_module_id) */
+    if (priv->module->supplement) continue;
     e = htsmsg_create_key_val(priv->module->id, lang_str_get(priv->name, lang));
     htsmsg_add_msg(l, NULL, e);
   }

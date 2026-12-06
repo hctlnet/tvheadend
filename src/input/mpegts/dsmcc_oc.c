@@ -22,6 +22,7 @@
 #if ENABLE_ZLIB
 
 #include <zlib.h>
+#include "uuid.h"
 #include "dsmcc_oc.h"
 
 #define OC_MAX_MODULES   1024
@@ -33,6 +34,21 @@
  * larger legitimate carousel still makes progress across repetitions. */
 #define OC_MAX_BYTES     (256 * 1024 * 1024)
 #define OC_MAX_KEY       16
+/* the objects of the modules read (bindings, file contents until they are
+ * delivered): a carousel can hold that many, their bodies that many bytes */
+#define OC_MAX_OBJECTS   65536
+#define OC_MAX_OBJ_BYTES (256 * 1024 * 1024)
+/* the buckets of the objects, by module and key: so many at first, twice as
+ * many whenever there are more objects than buckets (the keys are the
+ * broadcast's: a table that stayed small made every lookup a walk over
+ * dozens of objects, and a hash it can foresee puts them all in one
+ * bucket - so the hash has a seed of its own for each carousel) */
+#define OC_HASH_MIN      1024
+/* the bindings one walk of the tree looks at: four for each object a
+ * carousel may hold (a walk runs after every module; directories that
+ * bind the same objects over and over made it as long as the broadcast
+ * liked, with the global lock held) */
+#define OC_MAX_WALK      (4 * OC_MAX_OBJECTS)
 #define OC_MAX_NAME      128
 #define OC_MAX_DEPTH     16
 #define OC_MAX_PATH      1024
@@ -67,7 +83,7 @@ typedef struct oc_module {
 } oc_module_t;
 
 typedef struct oc_object {
-  struct oc_object *next;
+  struct oc_object *next;  /* in its hash bucket */
   oc_ref_t ref;
   char     kind[4];        /* "srg", "dir", "fil", ... */
   uint8_t *body;           /* dir/srg: the bindings; fil: content until delivered */
@@ -85,9 +101,16 @@ struct dsmcc_oc {
   int            missing;       /* objects of the tree not read yet (last walk) */
   uint32_t       walk;          /* generation of the current/last tree walk */
   size_t         bytes;         /* module buffers allocated right now */
+  size_t        *shared;        /* what all carousels of a budget hold: module
+                                 * buffers and objects (dsmcc_oc_budget) */
+  size_t         shared_max;
   int            nmodules;
   oc_module_t    modules[OC_MAX_MODULES];
-  oc_object_t   *objects;
+  oc_object_t  **objects;       /* nbuckets of them (a power of two) */
+  size_t         nbuckets;
+  uint32_t       seed;          /* of the hash */
+  size_t         nobjects;
+  size_t         obj_bytes;     /* the objects and their bodies */
 };
 
 static inline uint16_t get16(const uint8_t *p) { return (p[0] << 8) | p[1]; }
@@ -106,26 +129,103 @@ static int ref_eq ( const oc_ref_t *a, const oc_ref_t *b )
          !memcmp(a->key, b->key, a->keylen);
 }
 
+/* (FNV-1a from the seed, then mixed so that every bit reaches the low ones
+ * the bucket is taken from) */
+static uint32_t ref_hash ( const dsmcc_oc_t *oc, const oc_ref_t *ref )
+{
+  uint32_t h = 2166136261u ^ oc->seed;
+  uint8_t i;
+  h = (h ^ (ref->module & 0xff)) * 16777619u;
+  h = (h ^ (ref->module >> 8)) * 16777619u;
+  for (i = 0; i < ref->keylen; i++)
+    h = (h ^ ref->key[i]) * 16777619u;
+  h ^= h >> 16; h *= 0x85ebca6bu;
+  h ^= h >> 13; h *= 0xc2b2ae35u;
+  h ^= h >> 16;
+  return h;
+}
+
+static oc_object_t **object_bucket ( const dsmcc_oc_t *oc, const oc_ref_t *ref )
+{
+  return &oc->objects[ref_hash(oc, ref) & (oc->nbuckets - 1)];
+}
+
 static oc_object_t *object_find ( dsmcc_oc_t *oc, const oc_ref_t *ref )
 {
   oc_object_t *o;
-  for (o = oc->objects; o; o = o->next)
+  for (o = *object_bucket(oc, ref); o; o = o->next)
     if (ref_eq(&o->ref, ref))
       return o;
   return NULL;
 }
 
+/* a new object, into a table that keeps up with their number (one that
+ * cannot grow stays as it is: slower, not wrong) */
+static void object_insert ( dsmcc_oc_t *oc, oc_object_t *obj )
+{
+  oc_object_t **t, **b, *o;
+  size_t n = oc->nbuckets * 2, i;
+  if (oc->nobjects >= oc->nbuckets && oc->nbuckets < OC_MAX_OBJECTS &&
+      (t = calloc(n, sizeof(*t))) != NULL) {
+    for (i = 0; i < oc->nbuckets; i++)
+      while ((o = oc->objects[i]) != NULL) {
+        oc->objects[i] = o->next;
+        b = &t[ref_hash(oc, &o->ref) & (n - 1)];
+        o->next = *b;
+        *b = o;
+      }
+    free(oc->objects);
+    oc->objects = t;
+    oc->nbuckets = n;
+  }
+  b = object_bucket(oc, &obj->ref);
+  obj->next = *b;
+  *b = obj;
+}
+
+/* What a carousel holds counts twice: against its own limits (oc->bytes
+ * for the module buffers, oc->obj_bytes for the objects), and - buffers and
+ * objects as one sum - against the budget it shares with the other
+ * carousels of its mux. Each limit alone left the other open: buffers are
+ * freed as modules complete, the objects unpacked from them stay. */
+static int shared_room ( const dsmcc_oc_t *oc, size_t n )
+{
+  return !oc->shared || (*oc->shared <= oc->shared_max && n <= oc->shared_max - *oc->shared);
+}
+
+static void shared_add ( dsmcc_oc_t *oc, size_t n )
+{
+  if (oc->shared) *oc->shared += n;
+}
+
+static void shared_sub ( dsmcc_oc_t *oc, size_t n )
+{
+  if (oc->shared) *oc->shared -= n;
+}
+
+static void object_free ( dsmcc_oc_t *oc, oc_object_t *o )
+{
+  oc->obj_bytes -= sizeof(*o) + (o->body ? o->len : 0);
+  shared_sub(oc, sizeof(*o) + (o->body ? o->len : 0));
+  oc->nobjects--;
+  free(o->body);
+  free(o);
+}
+
 /* the objects of a module go when the module changes */
 static void objects_drop_module ( dsmcc_oc_t *oc, uint16_t module )
 {
-  oc_object_t **pp = &oc->objects, *o;
-  while ((o = *pp) != NULL) {
-    if (o->ref.module == module) {
-      *pp = o->next;
-      free(o->body);
-      free(o);
-    } else {
-      pp = &o->next;
+  oc_object_t **pp, *o;
+  size_t i;
+  for (i = 0; i < oc->nbuckets; i++) {
+    pp = &oc->objects[i];
+    while ((o = *pp) != NULL) {
+      if (o->ref.module == module) {
+        *pp = o->next;
+        object_free(oc, o);
+      } else {
+        pp = &o->next;
+      }
     }
   }
 }
@@ -219,6 +319,11 @@ static void parse_module_objects ( dsmcc_oc_t *oc, uint16_t module,
     if (q + 1 > end) break;
     kl = d[q]; q++;
     if (kl > OC_MAX_KEY || q + kl + 4 > end) break;
+    /* a carousel from the broadcast: its objects are bounded in number and
+     * in bytes, whatever its modules unpack to */
+    if (oc->nobjects >= OC_MAX_OBJECTS ||
+        oc->obj_bytes + sizeof(*obj) > OC_MAX_OBJ_BYTES ||
+        !shared_room(oc, sizeof(*obj))) break;
     obj = calloc(1, sizeof(*obj));
     if (!obj) break;
     obj->ref.valid = 1;
@@ -243,17 +348,23 @@ static void parse_module_objects ( dsmcc_oc_t *oc, uint16_t module,
       /* content_length + content */
       if (blen >= 4) {
         size_t cl = get32(d + q);
-        if (cl <= blen - 4) {
+        if (cl <= blen - 4 &&
+            cl <= OC_MAX_OBJ_BYTES - oc->obj_bytes - sizeof(*obj) &&
+            shared_room(oc, sizeof(*obj) + cl)) {
           obj->body = malloc(cl ? cl : 1);
           if (obj->body) { memcpy(obj->body, d + q + 4, cl); obj->len = cl; }
         }
       }
-    } else if (!strcmp(obj->kind, "srg") || !strcmp(obj->kind, "dir")) {
+    } else if ((!strcmp(obj->kind, "srg") || !strcmp(obj->kind, "dir")) &&
+               blen <= OC_MAX_OBJ_BYTES - oc->obj_bytes - sizeof(*obj) &&
+               shared_room(oc, sizeof(*obj) + blen)) {
       obj->body = malloc(blen ? blen : 1);
       if (obj->body) { memcpy(obj->body, d + q, blen); obj->len = blen; }
     }
-    obj->next = oc->objects;
-    oc->objects = obj;
+    object_insert(oc, obj);
+    oc->nobjects++;
+    oc->obj_bytes += sizeof(*obj) + (obj->body ? obj->len : 0);
+    shared_add(oc, sizeof(*obj) + (obj->body ? obj->len : 0));
     o = end;
   }
 }
@@ -262,8 +373,9 @@ static void parse_module_objects ( dsmcc_oc_t *oc, uint16_t module,
  * Directory tree
  * ----------------------------------------------------------------------*/
 
-typedef void (*binding_cb)(dsmcc_oc_t *oc, void *aux, const char *name,
-                           const char *kind, const oc_ref_t *ref);
+/* (returns non-zero to end the walk over the bindings of the directory) */
+typedef int (*binding_cb)(dsmcc_oc_t *oc, void *aux, const char *name,
+                          const char *kind, const oc_ref_t *ref);
 
 static void dir_bindings ( dsmcc_oc_t *oc, const oc_object_t *dir,
                            binding_cb cb, void *aux )
@@ -306,7 +418,8 @@ static void dir_bindings ( dsmcc_oc_t *oc, const oc_object_t *dir,
     /* names with a path separator or "." / ".." are not followed */
     if (!name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
       continue;
-    cb(oc, aux, name, kind, &ref);
+    if (cb(oc, aux, name, kind, &ref))
+      return;
   }
 }
 
@@ -317,37 +430,42 @@ typedef struct root_names {
   int    count, size;
 } root_names_t;
 
-static void root_cb ( dsmcc_oc_t *oc, void *aux, const char *name,
-                      const char *kind, const oc_ref_t *ref )
+static int root_cb ( dsmcc_oc_t *oc, void *aux, const char *name,
+                     const char *kind, const oc_ref_t *ref )
 {
   root_names_t *rn = aux;
   char **n;
   if (rn->count == rn->size) {
     int size = rn->size ? 2 * rn->size : 64;
-    if ((n = realloc(rn->names, size * sizeof(*n))) == NULL) return;
+    if ((n = realloc(rn->names, size * sizeof(*n))) == NULL) return 0;
     rn->names = n;
     rn->size = size;
   }
   if ((rn->names[rn->count] = strdup(name)) != NULL)
     rn->count++;
+  return 0;
 }
 
 typedef struct walk {
   char path[OC_MAX_PATH];
   int  depth;
   int  missing;   /* reachable objects not read yet */
+  int  bindings;  /* looked at in this walk */
 } walk_t;
 
-static void walk_cb ( dsmcc_oc_t *oc, void *aux, const char *name,
-                      const char *kind, const oc_ref_t *ref )
+static int walk_cb ( dsmcc_oc_t *oc, void *aux, const char *name,
+                     const char *kind, const oc_ref_t *ref )
 {
   walk_t *w = aux;
   oc_object_t *o;
   size_t l = strlen(w->path);
-  if (!ref->valid) return;
-  if (l + 1 + strlen(name) + 1 > sizeof(w->path)) return;
+  /* more bindings than a carousel can have objects for: the walk ends, the
+   * tree counts as not read (the read ends with the time its caller has) */
+  if (++w->bindings > OC_MAX_WALK) { w->missing++; return 1; }
+  if (!ref->valid) return 0;
+  if (l + 1 + strlen(name) + 1 > sizeof(w->path)) return 0;
   o = object_find(oc, ref);
-  if (!o) { w->missing++; return; }
+  if (!o) { w->missing++; return 0; }
   if (l) w->path[l++] = '/';
   strcpy(w->path + l, name);
   if (!strcmp(o->kind, "dir")) {
@@ -364,10 +482,13 @@ static void walk_cb ( dsmcc_oc_t *oc, void *aux, const char *name,
     o->delivered = 1;
     if (oc->ops.file)
       oc->ops.file(oc->opaque, w->path, o->body, o->len);
+    oc->obj_bytes -= o->len;
+    shared_sub(oc, o->len);
     free(o->body);
     o->body = NULL;
   }
   w->path[l ? l - 1 : 0] = '\0';
+  return w->bindings > OC_MAX_WALK;
 }
 
 /* look at the root once it is there, deliver what is complete */
@@ -405,8 +526,7 @@ static void module_free_data ( dsmcc_oc_t *oc, oc_module_t *m )
 {
   if (m->data) {
     oc->bytes -= m->size;
-    if (oc->shared)
-      *oc->shared -= m->size;
+    shared_sub(oc, m->size);
     free(m->data);
     m->data = NULL;
   }
@@ -434,7 +554,9 @@ static int module_wanted ( dsmcc_oc_t *oc, const oc_module_t *m )
 {
   if (oc->root < 0) return 0;
   if (oc->root > 0) return 1;
-  return m->size <= oc->probe_limit;
+  /* the probe looks for the root: small modules only, also unpacked */
+  return m->size <= oc->probe_limit &&
+         (!m->compressed || m->orig_size <= oc->probe_limit);
 }
 
 static void module_complete ( dsmcc_oc_t *oc, oc_module_t *m )
@@ -456,6 +578,8 @@ static void module_complete ( dsmcc_oc_t *oc, oc_module_t *m )
     len = olen - z.avail_out;
     inflateEnd(&z);
     d = out;
+    /* (unpacked: its blocks make room for its objects in the budget) */
+    module_free_data(oc, m);
   }
   objects_drop_module(oc, m->id);
   parse_module_objects(oc, m->id, d, len);
@@ -590,14 +714,14 @@ static void handle_ddb ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
      * not started here and is retried on the next carousel repetition once
      * others have completed and freed theirs */
     if (oc->bytes + mod->size > OC_MAX_BYTES) return;
+    if (!shared_room(oc, mod->size)) return;
     data = malloc(mod->size);
     got = calloc(mod->nblocks, 1);
     if (!data || !got) { free(data); free(got); return; }
     mod->data = data;
     mod->got = got;
     oc->bytes += mod->size;
-    if (oc->shared)
-      *oc->shared += mod->size;
+    shared_add(oc, mod->size);
   }
   if (mod->got[bno]) return;
   memcpy(mod->data + off, m + 6, n);
@@ -665,6 +789,12 @@ dsmcc_oc_create ( const dsmcc_oc_ops_t *ops, void *opaque, size_t probe_limit )
 {
   dsmcc_oc_t *oc = calloc(1, sizeof(*oc));
   if (!oc) return NULL;
+  oc->nbuckets = OC_HASH_MIN;
+  if ((oc->objects = calloc(oc->nbuckets, sizeof(*oc->objects))) == NULL) {
+    free(oc);
+    return NULL;
+  }
+  uuid_random((uint8_t *)&oc->seed, sizeof(oc->seed));
   if (ops) oc->ops = *ops;
   oc->opaque = opaque;
   oc->probe_limit = probe_limit;
@@ -672,18 +802,29 @@ dsmcc_oc_create ( const dsmcc_oc_ops_t *ops, void *opaque, size_t probe_limit )
 }
 
 void
+dsmcc_oc_budget ( dsmcc_oc_t *oc, size_t *used, size_t max )
+{
+  if (oc) {
+    oc->shared = used;
+    oc->shared_max = max;
+  }
+}
+
+void
 dsmcc_oc_destroy ( dsmcc_oc_t *oc )
 {
   oc_object_t *o;
+  size_t b;
   int i;
   if (!oc) return;
   for (i = 0; i < oc->nmodules; i++)
     module_reset(oc, &oc->modules[i]);
-  while ((o = oc->objects) != NULL) {
-    oc->objects = o->next;
-    free(o->body);
-    free(o);
-  }
+  for (b = 0; b < oc->nbuckets; b++)
+    while ((o = oc->objects[b]) != NULL) {
+      oc->objects[b] = o->next;
+      object_free(oc, o);
+    }
+  free(oc->objects);
   free(oc);
 }
 
