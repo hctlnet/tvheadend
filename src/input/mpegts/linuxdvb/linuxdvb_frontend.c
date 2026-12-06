@@ -40,6 +40,17 @@ linuxdvb_frontend_monitor ( void *aux );
 static void *
 linuxdvb_frontend_input_thread ( void *aux );
 
+#if ENABLE_LINUXDVB_NEUMO
+/* a demux filter on the stream of the frontend itself (Neumo driver): tuned
+ * for BBFrames, the frames of all streams of the transponder in the packets
+ * of DVB_BBFRAMES_PID */
+#ifndef DMX_SET_FE_STREAM
+#define DMX_SET_FE_STREAM _IO('o', 55)
+#endif
+/* the dvr buffer then: the whole transponder comes */
+#define LINUXDVB_BBFRAMES_DVR_BUFFER (16 * 1024 * 1024)
+#endif
+
 /*
  *
  */
@@ -633,6 +644,10 @@ linuxdvb_frontend_is_enabled
     return MI_IS_ENABLED_NEVER;
   if (mm == NULL)
     return MI_IS_ENABLED_OK;
+  /* a mux tuned for its BBFrames: only a frontend whose driver puts them out */
+  if (idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) && ((dvb_mux_t *)mm)->lm_frames &&
+      !lfe->lfe_supports_bbframes)
+    return MI_IS_ENABLED_NEVER;
   if (lfe->lfe_in_setup)
     return MI_IS_ENABLED_RETRY;
   if (lfe->lfe_type != DVB_TYPE_S)
@@ -1330,6 +1345,14 @@ linuxdvb_frontend_open_pid0
     return;
   }
 
+#if ENABLE_LINUXDVB_NEUMO
+  /* tuned for BBFrames: the filter reads the stream of the frontend, which
+   * has them; set before the filter itself */
+  if (lfe->lfe_bbframes && ioctl(fd, DMX_SET_FE_STREAM) < 0)
+    tvherror(LS_LINUXDVB, "%s - DMX_SET_FE_STREAM failed for pid %d [e=%s]",
+             name, pid, strerror(errno));
+#endif
+
   /* Install filter */
   tvhtrace(LS_LINUXDVB, "%s - open PID %04X (%d) fd %d", name, pid, pid, fd);
   memset(&dmx_param, 0, sizeof(dmx_param));
@@ -1458,6 +1481,11 @@ linuxdvb_frontend_input_thread ( void *aux )
     tvherror(LS_LINUXDVB, "%s - failed to open %s", name, lfe->lfe_dvr_path);
     return NULL;
   }
+#if ENABLE_LINUXDVB_NEUMO
+  if (lfe->lfe_bbframes &&
+      ioctl(dvr, DMX_SET_BUFFER_SIZE, LINUXDVB_BBFRAMES_DVR_BUFFER) < 0)
+    tvhwarn(LS_LINUXDVB, "%s - dvr buffer for BBFrames not set [e=%s]", name, strerror(errno));
+#endif
 
   /* Setup poll */
   efd = tvhpoll_create(2);
@@ -1971,6 +1999,13 @@ linuxdvb_frontend_tune0
 
   /* DVB-S */
   } else if (lfe->lfe_type == DVB_TYPE_S) {
+#if ENABLE_LINUXDVB_NEUMO
+    /* the BBFrames of the transponder in place of a transport stream; the
+     * driver keeps the setting across DTV_CLEAR, so every tune sets it */
+    lfe->lfe_bbframes = lfe->lfe_supports_bbframes && lm->lm_frames;
+    if (lfe->lfe_supports_bbframes)
+      S2CMD(DTV_OUTPUT_BBFRAMES, lfe->lfe_bbframes);
+#endif
     S2CMD(DTV_SYMBOL_RATE,       p.u.qpsk.symbol_rate);
     S2CMD(DTV_INNER_FEC,         p.u.qpsk.fec_inner);
     S2CMD(DTV_MODULATION,        TR(modulation, mod_tbl, QPSK));
@@ -1982,6 +2017,20 @@ linuxdvb_frontend_tune0
       r = dmc->dmc_fe_stream_id != DVB_NO_STREAM_ID_FILTER ? (dmc->dmc_fe_stream_id & 0xFF) |
           ((dmc->dmc_fe_pls_code & 0x3FFFF)<<8) | ((dmc->dmc_fe_pls_mode & 0x3)<<26) :
           DVB_NO_STREAM_ID_FILTER;
+#if ENABLE_LINUXDVB_NEUMO
+      if (lfe->lfe_bbframes) {
+        /* the frames of all streams: no stream filter, the PLS on its own
+         * (the stream id has no room for it without a stream) */
+        r = DVB_NO_STREAM_ID_FILTER;
+        S2CMD(DTV_PLS_MODE,      dmc->dmc_fe_pls_mode);
+        S2CMD(DTV_PLS_CODE,      dmc->dmc_fe_pls_code);
+      } else if (lfe->lfe_neumo_supported && r == DVB_NO_STREAM_ID_FILTER) {
+        /* a single stream: the Neumo driver takes the PLS from here or from
+         * the stream id only, not from DTV_SCRAMBLING_SEQUENCE_INDEX */
+        S2CMD(DTV_PLS_MODE,      dmc->dmc_fe_pls_mode);
+        S2CMD(DTV_PLS_CODE,      dmc->dmc_fe_pls_code);
+      }
+#endif
 #if DVB_VER_ATLEAST(5,9)
       S2CMD(DTV_STREAM_ID,       r);
 #if DVB_VER_ATLEAST(5,11)
@@ -2309,8 +2358,10 @@ linuxdvb_frontend_create
         lfe->lfe_neumo_supported = 1;
         lfe->lfe_num_rf_inputs = ext_info.num_rf_inputs;
         lfe->lfe_default_rf_input = ext_info.default_rf_input;
-        tvhinfo(LS_LINUXDVB, "%s Neumo driver detected: %d RF inputs, default=%d",
-                fe_path, ext_info.num_rf_inputs, ext_info.default_rf_input);
+        lfe->lfe_supports_bbframes = ext_info.supports_bbframes;
+        tvhinfo(LS_LINUXDVB, "%s Neumo driver detected: %d RF inputs, default=%d%s",
+                fe_path, ext_info.num_rf_inputs, ext_info.default_rf_input,
+                ext_info.supports_bbframes ? ", BBFrames" : "");
       } else {
         tvhtrace(LS_LINUXDVB, "%s - FE_GET_EXTENDED_INFO: supports_neumo=0", fe_path);
       }

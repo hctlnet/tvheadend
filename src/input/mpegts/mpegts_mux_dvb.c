@@ -530,6 +530,19 @@ const idclass_t dvb_mux_dvbs_class =
       .opts     = PO_EXPERT
     },
     {
+      .type     = PT_BOOL,
+      .id       = "frames",
+      .name     = N_("Tune for BBFrames"),
+      .desc     = N_("The tuner delivers the baseband frames of the "
+                     "transponder in place of a transport stream: what "
+                     "its sub-muxes are unpacked from (the input streams "
+                     "of a multistream transponder, GSE, a transport "
+                     "stream in generic frames). Needs a tuner whose "
+                     "driver puts them out."),
+      .off      = offsetof(dvb_mux_t, lm_frames),
+      .opts     = PO_EXPERT
+    },
+    {
       .type     = PT_STR,
       .id       = "orbital",
       .name     = N_("Orbital position"),

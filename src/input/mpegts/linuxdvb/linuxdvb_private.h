@@ -159,6 +159,8 @@ struct linuxdvb_frontend
   int                       lfe_neumo_supported;    /* 1 if driver supports Neumo extensions */
   uint8_t                   lfe_num_rf_inputs;      /* Number of RF inputs available */
   int8_t                    lfe_default_rf_input;   /* Default RF input */
+  int                       lfe_supports_bbframes;  /* the driver puts out the BBFrames of a transponder */
+  int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
 
   /*
    * Satconf (DVB-S only)
