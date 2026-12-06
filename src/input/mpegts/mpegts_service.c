@@ -994,6 +994,36 @@ mpegts_service_create0
 }
 
 /*
+ * The PIDs of its PMT a service carries for sub-muxes
+ */
+void
+mpegts_service_carry ( mpegts_service_t *s, const uint16_t *pids, int n )
+{
+  int i;
+
+  tvh_mutex_lock(&s->s_stream_mutex);
+  for (i = 0; i < n; i++)
+    if (!mpegts_service_carries(s, pids[i]) && s->s_carried_count < MPEGTS_SERVICE_CARRIED)
+      s->s_carried_pids[s->s_carried_count++] = pids[i];
+  /* a data service has no audio or video its PMT would verify it by: what
+   * it carries does, from now on (its PMT is read when it starts) */
+  if (s->s_carried_count)
+    s->s_verified = 1;
+  tvh_mutex_unlock(&s->s_stream_mutex);
+}
+
+int
+mpegts_service_carries ( const mpegts_service_t *s, uint16_t pid )
+{
+  int i;
+
+  for (i = 0; i < s->s_carried_count; i++)
+    if (s->s_carried_pids[i] == pid)
+      return 1;
+  return 0;
+}
+
+/*
  * Find service
  */
 mpegts_service_t *

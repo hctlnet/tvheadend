@@ -141,6 +141,7 @@ struct mpegts_pcr {
 
 #define MPEGTS_DATA_CC_RESTART		(1<<0)
 #define MPEGTS_DATA_REMOVE_SCRAMBLED	(1<<1)
+#define MPEGTS_DATA_NO_HOLD		(1<<2)  /* the caller holds a slow stream back itself */
 
 typedef int (*mpegts_table_callback_t)
   ( mpegts_table_t*, const uint8_t *buf, int len, int tableid );
@@ -536,6 +537,17 @@ struct mpegts_mux
   int      mm_enabled;
   int      mm_epg;
   char    *mm_epg_module_id;
+
+  /*
+   * A sub-mux: a transport stream inside another mux. It is not tuned, it is
+   * unpacked from the stream of its parent by a chain of stages
+   * (mpegts_submux.c)
+   */
+  char    *mm_sub_parent;   /* the uuid of the mux it is in */
+  uint16_t mm_sub_service;  /* the service of that mux its PIDs are streams
+                             * of (descrambled with it), 0: taken as they are */
+  char    *mm_sub_chain;    /* "stage [address] / stage [address] ...": from
+                             * the stream of the parent to this TS */
   char    *mm_charset;
   int      mm_pmt_ac3;
   int      mm_eit_tsid_nocheck;
@@ -552,9 +564,20 @@ struct mpegts_mux
 #define SVC_PROCESS_SUBTITLE_PREPEND  3
 
 /* Service */
+#define MPEGTS_SERVICE_CARRIED 8
+
 struct mpegts_service
 {
   service_t; // Parent
+
+  /*
+   * PIDs of its PMT that sub-muxes are unpacked from (mpegts_submux.c): from
+   * the next PMT on they are streams of the service whatever is in them
+   * (SCT_PRIVATE) - carried and descrambled with it, not decoded. With
+   * s_stream_mutex
+   */
+  uint16_t s_carried_pids[MPEGTS_SERVICE_CARRIED];
+  int      s_carried_count;
 
   int (*s_update_pids)(mpegts_service_t *t, struct mpegts_apids *pids);
   int (*s_link)(mpegts_service_t *master, mpegts_service_t *slave);
@@ -658,6 +681,8 @@ struct mpegts_mux_instance
 
   int             mmi_start_weight;
   int             mmi_tune_failed;
+
+  void           *mmi_submux;   /* running on the sub-mux input */
 };
 
 struct mpegts_mux_sub
@@ -1107,6 +1132,22 @@ int atsc_stt_callback
 void psi_tables_install
   (mpegts_input_t *mi, mpegts_mux_t *mm, dvb_fe_delivery_system_t delsys);
 
+/*
+ * Sub-muxes (mpegts_submux.c)
+ */
+static inline int mpegts_mux_is_submux ( const mpegts_mux_t *mm )
+{
+  return mm->mm_sub_chain != NULL && mm->mm_sub_chain[0] != '\0';
+}
+
+/* what follows the name of the parent in the name of a sub-mux: the address
+ * of the last stage of its chain, or that stage; "" for no sub-mux */
+void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
+
+void mpegts_submux_init ( void );
+void mpegts_submux_done ( void );
+void mpegts_submux_create_instance ( mpegts_mux_t *mm );
+
 mpegts_service_t *mpegts_service_create0
   ( mpegts_service_t *ms, const idclass_t *class, const char *uuid,
     mpegts_mux_t *mm, uint16_t sid, uint16_t pmt_pid, htsmsg_t *conf );
@@ -1123,6 +1164,11 @@ mpegts_service_t *mpegts_service_create_raw(mpegts_mux_t *mm);
 
 mpegts_service_t *mpegts_service_find 
   ( mpegts_mux_t *mm, uint16_t sid, uint16_t pmt_pid, int create, int *save );
+
+/* the service carries these PIDs of its PMT for a sub-mux (as many as it
+ * has room for); whether it carries one (with s_stream_mutex) */
+void mpegts_service_carry ( mpegts_service_t *s, const uint16_t *pids, int n );
+int mpegts_service_carries ( const mpegts_service_t *s, uint16_t pid );
 
 service_t *
 mpegts_service_find_e2

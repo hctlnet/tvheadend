@@ -48,6 +48,11 @@ mpegts_init ( int linuxdvb_mask, int nosatip, str_list_t *satip_client,
   mpegts_network_scan_init();
 #endif
 
+  /* The input of sub-muxes */
+#if ENABLE_DECAP
+  mpegts_submux_init();
+#endif
+
   /* Setup DVB networks */
 #if ENABLE_MPEGTS_DVB
   dvb_network_init();
@@ -112,6 +117,9 @@ mpegts_done ( void )
 #endif
 #if ENABLE_TSFILE
   tvhftrace(LS_MAIN, tsfile_done);
+#endif
+#if ENABLE_DECAP
+  tvhftrace(LS_MAIN, mpegts_submux_done);
 #endif
   dvb_fastscan_done();
 }

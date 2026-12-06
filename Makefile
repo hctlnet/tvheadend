@@ -446,6 +446,7 @@ I18N-C += $(SRCS-LINUXDVB)
 # that library was installed with them (configure: TVH_DECAP_PLUGINDIR)
 SRCS-DECAP = \
 	src/input/mpegts/mpegts_decap.c \
+	src/input/mpegts/mpegts_submux.c \
 	src/api/api_decap.c
 SRCS-${CONFIG_DECAP} += $(SRCS-DECAP)
 I18N-C += $(SRCS-DECAP)
