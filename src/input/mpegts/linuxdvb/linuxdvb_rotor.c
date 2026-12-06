@@ -29,7 +29,13 @@
 #include <fcntl.h>
 #include <assert.h>
 #include <math.h>
+#include <poll.h>
 #include <linux/dvb/frontend.h>
+
+/* ms the external command has to answer in: it answers at once (in about
+ * half a second) with the time the move takes; one that hangs must not
+ * hold global_lock for good */
+#define ROTOR_EXTCMD_TIMEOUT_MS 10000
 
 #else /* ROTOR_TEST */
 
@@ -342,7 +348,7 @@ sat_angle( linuxdvb_rotor_t *lr, linuxdvb_satconf_ele_t *ls )
  * *************************************************************************/
 
 static int
-linuxdvb_rotor_extcmd
+linuxdvb_rotor_extcmd_run
   (linuxdvb_rotor_t *lr, linuxdvb_satconf_ele_t *lse)
 {
   int outlen = -1, rd = -1;
@@ -355,12 +361,31 @@ linuxdvb_rotor_extcmd
   int ret = -1;
   int angle=sat_angle(lr,lse);
 
+  /* (the type is set at the element, the command at the satconf - in the
+   * advanced satconf only: a rotor of this type can be without one) */
+  if (lse->lse_parent->ls_rotor_extcmd == NULL || *lse->lse_parent->ls_rotor_extcmd == '\0') {
+    tvherror(LS_DISEQC, "external rotor: no command is set (\"External rotor command\" "
+             "of the satellite configuration)");
+    return -1;
+  }
   snprintf(satpos, sizeof(satpos), "%u", lr->lr_position);
   snprintf(satlon, sizeof(satlon), "%.1f", lr->lr_sat_lon);
   snprintf(satangle, sizeof(satangle), "%d", angle);
   if (spawn_and_give_stdout(lse->lse_parent->ls_rotor_extcmd, argv, NULL, &rd, NULL, 1) >= 0) {
-    outlen = read(rd, outbuf, 99);
-    if (outlen>0) {
+    struct pollfd pfd = { .fd = rd, .events = POLLIN };
+    int pr;
+    do {
+      pr = poll(&pfd, 1, ROTOR_EXTCMD_TIMEOUT_MS);
+    } while (pr < 0 && errno == EINTR);
+    if (pr == 0) {
+      tvherror(LS_DISEQC, "external command did not answer within %d s", ROTOR_EXTCMD_TIMEOUT_MS / 1000);
+      outlen = -2;
+    } else {
+      outlen = read(rd, outbuf, 99);
+    }
+    if (outlen == -2) {
+      /* (said above) */
+    } else if (outlen>0) {
       outbuf[outlen]=0;
       tvhdebug(LS_DISEQC, "external command replied %s",outbuf);
       if (outbuf[0]>='0' && outbuf[0]<='9')
@@ -377,6 +402,36 @@ linuxdvb_rotor_extcmd
   if (rd>=0)
     close(rd);
   tvhinfo(LS_DISEQC, "linuxdvb_rotor_extcmd moving to %d returned %d", lr->lr_position, ret);
+  return ret;
+}
+
+/*
+ * The external command drives the dish to the position and tells how long
+ * that takes. It is run once for a position while a tuner works there: what
+ * follows - the tune after the grace time was asked, each client that joins
+ * the running mux - gets what is left of that time. The command takes a
+ * good half second with the global lock held; run for each of the sub-muxes
+ * of a transponder, it kept the tuner from being looked at until the grace
+ * time of the first one was over. The answer is forgotten when the tuner
+ * stops (linuxdvb_satconf_post_stop_mux): the dish may be moved from
+ * elsewhere then.
+ */
+static int
+linuxdvb_rotor_extcmd
+  (linuxdvb_rotor_t *lr, linuxdvb_satconf_ele_t *lse)
+{
+  linuxdvb_satconf_t *ls = lse->lse_parent;
+  int64_t left;
+  int ret;
+
+  if (ls->ls_ext_valid && ls->ls_mmi && ls->ls_ext_position == lr->lr_position) {
+    left = ls->ls_ext_arrival - mclk();
+    return left > 0 ? (int)((left + sec2mono(1) - 1) / sec2mono(1)) : 0;
+  }
+  ret = linuxdvb_rotor_extcmd_run(lr, lse);
+  ls->ls_ext_valid = ret >= 0;
+  ls->ls_ext_position = lr->lr_position;
+  ls->ls_ext_arrival = mclk() + sec2mono(ret > 0 ? ret : 0);
   return ret;
 }
 
@@ -511,6 +566,9 @@ linuxdvb_rotor_usals_tune
 
   return linuxdvb_rotor_grace((linuxdvb_diseqc_t*)lr,lm);
 }
+
+static int linuxdvb_rotor_post
+  ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp, linuxdvb_satconf_ele_t *ls );
 
 static int
 linuxdvb_rotor_tune

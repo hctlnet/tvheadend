@@ -285,6 +285,11 @@ struct linuxdvb_satconf
   int                    ls_last_tone_off;
   int                    ls_last_orbital_pos;
   int                    ls_last_queued_pos;
+  /* what the external rotor command answered for a position, while a tuner
+   * works there: it is not run again for each client that joins */
+  int                    ls_ext_valid;
+  uint32_t               ls_ext_position;
+  int64_t                ls_ext_arrival;
 };
 
 /*

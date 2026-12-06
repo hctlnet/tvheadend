@@ -971,6 +971,9 @@ linuxdvb_satconf_post_stop_mux
   ( linuxdvb_satconf_t *ls )
 {
   ls->ls_mmi = NULL;
+  /* the dish may be moved from elsewhere now: the external rotor command is
+   * asked anew */
+  ls->ls_ext_valid = 0;
 }
 
 int
