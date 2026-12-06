@@ -24,6 +24,7 @@ typedef struct dvb_charset {
  uint16_t onid;
  uint16_t tsid;
  uint16_t sid;
+ uint8_t  network;    /* no tsid: the whole original network */
  const char *charset;
 } dvb_charset_t;
 

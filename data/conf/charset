@@ -1,0 +1,12 @@
+[
+	{
+		"onid": 83,
+		"charset": "ISO-8859-1",
+		"description": "Hispasat 30W PT Comunicacoes (MEO): Latin-1 without the character set told"
+	},
+	{
+		"onid": 54,
+		"charset": "ISO-8859-1",
+		"description": "Hispasat 30W TV Cabo Satelite: Latin-1 without the character set told"
+	}
+]

@@ -1506,7 +1506,10 @@ dvb_nit_callback
 
   /* Network Descriptors */
   *name   = 0;
-  charset = dvb_charset_find(mn, NULL, NULL);
+  /* (the character set told for the mux counts for the names of its NIT
+   * too: an operator that sends Latin-1 without saying so does it there
+   * as in its SDT) */
+  charset = dvb_charset_find(mn, mm, NULL);
   DVB_DESC_FOREACH(mt, ptr, len, 5, lptr, llen, dtag, dlen, dptr) {
     tvhtrace(mt->mt_subsys, "%s:  dtag %02X dlen %d", mt->mt_name, dtag, dlen);
 
