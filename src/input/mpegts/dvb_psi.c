@@ -579,7 +579,16 @@ dvb_desc_service_list
     tvhdebug(mt->mt_subsys, "%s:    service %04X (%d) type %02X (%d)", mt->mt_name, sid, sid, stype, stype);
     if (mm) {
       int save = 0;
-      s = mpegts_service_find(mm, sid, 0, 1, &save);
+      /* the service list of a NIT or of a bouquet is a table of contents
+       * the operator keeps, not what the transport stream carries: it makes
+       * no service (PAT and SDT do - a service the list alone knows is not
+       * there; a bouquet that lists the services of all regional variants
+       * of a transport stream left them all on the one that is received). A
+       * bouquet takes up its services when it is read after they are
+       * scanned */
+      s = mpegts_service_find(mm, sid, 0, 0, &save);
+      if (s == NULL)
+        continue;
       if (bi)
         dvb_bat_find_service(bi, s, 0, UINT_MAX);
       if (save)
