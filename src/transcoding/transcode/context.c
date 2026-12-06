@@ -716,7 +716,7 @@ tvh_context_handle(TVHContext *self, th_pkt_t *pkt)
             if ((ret = av_packet_from_data(&avpkt, data, size))) { // takes ownership of data
                 tvh_context_log(self, LOG_ERR,
                                 "failed to allocate AVPacket buffer");
-                av_freep(data);
+                av_freep(&data);
             }
             else {
                 if (!self->input_gh && pkt->pkt_meta) {
