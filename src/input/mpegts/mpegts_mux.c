@@ -630,6 +630,17 @@ const idclass_t mpegts_mux_class =
     },
     {
       .type     = PT_STR,
+      .id       = "label",
+      .name     = N_("Label"),
+      .desc     = N_("What the stage that ends the chain of a sub-mux "
+                     "calls what it found: the name of a DAB ensemble, an "
+                     "input stream. It is part of the name of the sub-mux; "
+                     "a scan sets it."),
+      .off      = offsetof(mpegts_mux_t, mm_sub_label),
+      .opts     = PO_EXPERT,
+    },
+    {
+      .type     = PT_STR,
       .id       = "network",
       .name     = N_("Network"),
       .desc     = N_("The network the mux is on."),
@@ -842,6 +853,8 @@ mpegts_mux_free ( mpegts_mux_t *mm )
   free(mm->mm_epg_module_id);
   free(mm->mm_sub_parent);
   free(mm->mm_sub_chain);
+  free(mm->mm_sub_label);
+  htsmsg_destroy(mm->mm_probe_finds);
   free(mm->mm_nicename);
   free(mm);
 }
@@ -855,6 +868,12 @@ mpegts_mux_delete ( mpegts_mux_t *mm, int delconf )
 
   /* Tell the listeners while the mux is still complete */
   mpegts_fire_event(mm, ml_mux_delete);
+
+#if ENABLE_DECAP
+  /* what the stages look at in it */
+  mtimer_disarm(&mm->mm_probe_scan_timer);
+  mpegts_probe_stop(mm);
+#endif
 
   /* Stop */
   mm->mm_stop(mm, 1, SM_CODE_ABORTED);
@@ -1397,6 +1416,9 @@ mpegts_mux_save ( mpegts_mux_t *mm, htsmsg_t *c, int refs )
     }
   }
   htsmsg_add_msg(root, "services", services);
+  /* what the stages found in it at the last probe: its content */
+  if (mm->mm_probe_finds)
+    htsmsg_add_msg(root, "probe_finds", htsmsg_copy(mm->mm_probe_finds));
   if (!refs)
     htsmsg_add_msg(c, "config", root);
 }

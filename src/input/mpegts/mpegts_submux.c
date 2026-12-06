@@ -154,7 +154,10 @@ mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
   char *chain = strdup(mm->mm_sub_chain ?: "");
   const int n = submux_chain_cut(chain, name, address, SUBMUX_CHAIN_MAX);
 
-  if (n <= 0)
+  /* what the probe that found it calls it */
+  if (mm->mm_sub_label && mm->mm_sub_label[0])
+    snprintf(buf, len, "%s", mm->mm_sub_label);
+  else if (n <= 0)
     snprintf(buf, len, "%s", mm->mm_sub_chain ?: "");
   else
     snprintf(buf, len, "%s", address[n - 1][0] ? address[n - 1] : name[n - 1]);
@@ -695,6 +698,9 @@ submux_reweight ( mpegts_mux_instance_t *mmi, int opening_weight, int opening_fl
 
   lock_assert(&global_lock);
   if (sm == NULL || sm->sm_sub == NULL)
+    return;
+  /* a zombie is out of the list of subscriptions: it must not get in again */
+  if (atomic_get(&sm->sm_sub->ths_state) == SUBSCRIPTION_ZOMBIE)
     return;
   tvh_mutex_lock(&mmi->mmi_input->mi_output_lock);
   LIST_FOREACH(s, &mmi->mmi_mux->mm_transports, s_active_link)

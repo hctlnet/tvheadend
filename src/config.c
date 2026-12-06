@@ -2305,6 +2305,12 @@ const idclass_t config_class = {
          .name   = N_("HDHomeRun"),
          .number = 6,
       },
+#if ENABLE_SDR
+      {
+         .name   = N_("Software Defined Radio"),
+         .number = 9,
+      },
+#endif
       {
          .name   = N_("Ports settings"),
          .number = 7,
@@ -2694,7 +2700,7 @@ const idclass_t config_class = {
                    "TV adapters after a restart of Tvheadend."),
       .off    = offsetof(config_t, rtltcp_servers),
       .opts   = PO_EXPERT,
-      .group  = 6
+      .group  = 9
     },
 #endif
 #if ENABLE_HDHOMERUN_CLIENT

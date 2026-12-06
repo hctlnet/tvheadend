@@ -1343,6 +1343,11 @@ dvb_mux_create0
   /* No config */
   if (!conf) return lm;
 
+  /* What the stages found in it at the last probe */
+  c = htsmsg_get_list(conf, "probe_finds");
+  if (c != NULL)
+    mm->mm_probe_finds = htsmsg_copy(c);
+
   /* Services */
   c2 = NULL;
   c = htsmsg_get_map(conf, "services");

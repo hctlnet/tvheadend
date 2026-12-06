@@ -373,6 +373,7 @@ struct mpegts_network
   uint16_t mn_nid;
   uint16_t mn_satip_source;
   int      mn_autodiscovery;
+  int      mn_submux_find;   /* a scan looks for the sub-muxes of a mux */
   int      mn_skipinitscan;
   int      mn_bouquet;
   int      mn_epgauto_default;
@@ -549,6 +550,14 @@ struct mpegts_mux
                              * of (descrambled with it), 0: taken as they are */
   char    *mm_sub_chain;    /* "stage [address] / stage [address] ...": from
                              * the stream of the parent to this TS */
+  char    *mm_sub_label;    /* what the probe that found it calls it */
+  /* what the stages find in it (mpegts_probe.c): a probe running, what the
+   * last one found (for the API), one about to start with a scan */
+  struct mpegts_probe *mm_probe;
+  htsmsg_t           *mm_probe_finds;
+  int                 mm_probe_scan_pending;
+  int                 mm_probe_scan_fail; /* its scan failed while the probe looked */
+  mtimer_t            mm_probe_scan_timer;
   char    *mm_charset;
   int      mm_pmt_ac3;
   int      mm_eit_tsid_nocheck;
@@ -1147,6 +1156,15 @@ void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
 
 void mpegts_submux_init ( void );
 void mpegts_submux_done ( void );
+
+/* what the stages find in a mux: its sub-muxes (mpegts_probe.c). start: 0
+ * or why not; apply: make the sub-muxes of what is found. scan: a scan of
+ * the mux has started, a probe looks alongside (where its network finds
+ * sub-muxes). stop: the mux goes away */
+int  mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply );
+int  mpegts_probe_scan_result ( mpegts_mux_t *mm, int result );
+void mpegts_probe_stop ( mpegts_mux_t *mm );
+void mpegts_probe_scan ( mpegts_mux_t *mm );
 void mpegts_submux_create_instance ( mpegts_mux_t *mm );
 
 mpegts_service_t *mpegts_service_create0

@@ -230,6 +230,11 @@ mpegts_network_scan_mux_done0
   mpegts_network_t *mn = mm->mm_network;
   mpegts_mux_scan_state_t state = mm->mm_scan_state;
 
+#if ENABLE_DECAP
+  /* what the stages find in it counts too */
+  result = mpegts_probe_scan_result(mm, result);
+#endif
+
   if (result == MM_SCAN_OK || result == MM_SCAN_PARTIAL) {
     mm->mm_scan_last_seen = gclk();
     if (mm->mm_scan_first == 0)
@@ -321,6 +326,11 @@ mpegts_network_scan_mux_active ( mpegts_mux_t *mm )
   mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
   mm->mm_scan_init  = 0;
   TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
+
+#if ENABLE_DECAP
+  /* what the stages find in it: its sub-muxes */
+  mpegts_probe_scan(mm);
+#endif
 }
 
 /* Mux has been reactivated */
@@ -379,8 +389,8 @@ scan_kick_cmp ( const void *a, const void *b )
 }
 
 /*
- * A tuner may be free now (a scan ended, a sub-mux let its transponder
- * go): the queues of the networks that wait for one go on at
+ * A tuner may be free now (a scan ended, a sub-mux or a probe let its
+ * transponder go): the queues of the networks that wait for one go on at
  * once, not at their next timer - networks that share tuners, the sub-muxes
  * a scan made. Not the one given, it goes on by itself (a network finishes
  * first: no switch of LNB, DiSEqC or rotor for each mux). The others by the

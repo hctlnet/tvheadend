@@ -20,6 +20,8 @@
 #include "tvheadend.h"
 #include "access.h"
 #include "api.h"
+#include "input.h"
+#include "subscriptions.h"
 #include "input/mpegts/mpegts_decap.h"
 
 /* the stages there are, in the order they were registered: built in first */
@@ -51,11 +53,59 @@ api_decap_stage_list
   return 0;
 }
 
+/* a probe of a mux, by hand: "apply" (default 1) makes the sub-muxes of
+ * what it finds; it ends by itself, decap/probe/result tells the finds */
+static int
+api_decap_probe_start
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid = htsmsg_get_str(args, "uuid");
+  mpegts_mux_t *mm;
+  int r;
+
+  if (uuid == NULL)
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  mm = mpegts_mux_find(uuid);
+  r = mm ? mpegts_probe_start(mm, SUBSCRIPTION_PRIO_SCAN_USER, htsmsg_get_bool_or_default(args, "apply", 1))
+         : ENOENT;
+  tvh_mutex_unlock(&global_lock);
+  if (r == 0)
+    *resp = htsmsg_create_map();
+  return r ? EINVAL : 0;
+}
+
+/* what the last probe of a mux found; "running" while one looks */
+static int
+api_decap_probe_result
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid = htsmsg_get_str(args, "uuid");
+  mpegts_mux_t *mm;
+
+  if (uuid == NULL)
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  mm = mpegts_mux_find(uuid);
+  if (mm == NULL) {
+    tvh_mutex_unlock(&global_lock);
+    return ENOENT;
+  }
+  *resp = htsmsg_create_map();
+  htsmsg_add_bool(*resp, "running", mm->mm_probe != NULL);
+  htsmsg_add_msg(*resp, "entries", mm->mm_probe_finds ? htsmsg_copy(mm->mm_probe_finds)
+                                                       : htsmsg_create_list());
+  tvh_mutex_unlock(&global_lock);
+  return 0;
+}
+
 void
 api_decap_init ( void )
 {
   static api_hook_t ah[] = {
-    { "decap/stage/list", ACCESS_ADMIN, api_decap_stage_list, NULL },
+    { "decap/stage/list",   ACCESS_ADMIN, api_decap_stage_list, NULL },
+    { "decap/probe/start",  ACCESS_ADMIN, api_decap_probe_start, NULL },
+    { "decap/probe/result", ACCESS_ADMIN, api_decap_probe_result, NULL },
     { NULL },
   };
 

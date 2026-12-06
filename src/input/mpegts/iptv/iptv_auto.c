@@ -428,11 +428,13 @@ iptv_auto_network_process(void *aux, const char *last_url,
 
   if (r == 0) {
     count = 0;
+    /* (a mux deletes its sub-muxes with it: the walk starts over) */
     for (mm = LIST_FIRST(&in->mn_muxes); mm; mm = mm2) {
       mm2 = LIST_NEXT(mm, mm_network_link);
       if (((iptv_mux_t *)mm)->im_delete_flag) {
         mm->mm_delete(mm, 1);
         count++;
+        mm2 = LIST_FIRST(&in->mn_muxes);
       }
     }
     if (count > 0)
