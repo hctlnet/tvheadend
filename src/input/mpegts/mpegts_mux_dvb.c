@@ -1696,6 +1696,8 @@ dvb_mux_delete ( mpegts_mux_t *mm, int delconf )
     delconf = 1;
   }
 
+  mtimer_disarm(&((dvb_mux_t *)mm)->lm_twin_timer);
+
   /* Remove config */
   if (delconf)
     hts_settings_remove("input/dvb/networks/%s/muxes/%s",

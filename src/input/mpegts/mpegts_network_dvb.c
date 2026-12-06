@@ -660,12 +660,14 @@ dvb_network_check_symbol_rate( dvb_mux_t *lm, dvb_mux_conf_t *dmc, int deltar )
   }
 }
 
+/* positions (0.1 degree) up to this far apart are one (1W and 0.8W) */
+#define DVB_POS_SAME 2
+
 static int
 dvb_network_check_orbital_pos ( int satpos1, int satpos2 )
 {
   if (satpos1 != INT_MAX && satpos2 != INT_MAX) {
-    /* 1W and 0.8W */
-    if (abs(satpos1 - satpos2) > 2)
+    if (abs(satpos1 - satpos2) > DVB_POS_SAME)
       return 1;
   }
   return 0;
@@ -2114,6 +2116,234 @@ idnode_set_t *dvb_network_list_by_fe_type(dvb_fe_type_t type)
     return NULL;
 
   return idnode_find_all(idc, NULL);
+}
+
+/******************************************************************************
+ * Transponders of a neighbouring satellite
+ *
+ * A dish aimed between two satellites, or out of their coverage, may lock
+ * transponders of the neighbour: a scan or a blindscan makes muxes of them
+ * in the wrong network. Positions in 0.1 degree.
+ *****************************************************************************/
+
+#define DVB_TWIN_SAME   DVB_POS_SAME /* one position, as everywhere (0.8W, 1W) */
+#define DVB_TWIN_NEAR   15    /* up to 1.5 degree: a neighbour */
+#define DVB_TWIN_SNR    3000  /* better reception: by 3 dB at least (dB * 1000) */
+#define DVB_TWIN_FREQ   5000  /* kHz: one transponder seen from both */
+
+static void
+dvb_network_twin_pos_str ( int pos, char *buf, size_t len )
+{
+  if (pos == INT_MAX)
+    snprintf(buf, len, "?");
+  else
+    dvb_sat_position_to_str(pos, buf, len);
+}
+
+/* the DVB-S network at a position (not that of the mux) */
+static mpegts_network_t *
+dvb_network_twin_net_at ( mpegts_network_t *own, int pos )
+{
+  mpegts_network_t *mn;
+  int p;
+
+  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link) {
+    if (mn == own || !idnode_is_instance(&mn->mn_id, &dvb_network_dvbs_class))
+      continue;
+    p = dvb_network_get_orbital_pos(mn);
+    if (p != INT_MAX && abs(p - pos) <= DVB_TWIN_SAME)
+      return mn;
+  }
+  return NULL;
+}
+
+/* the mux of a network with the ids of mm (a sub-mux is none) */
+static mpegts_mux_t *
+dvb_network_twin_mux_in ( mpegts_network_t *mn, mpegts_mux_t *mm )
+{
+  mpegts_mux_t *m;
+
+  LIST_FOREACH(m, &mn->mn_muxes, mm_network_link)
+    if (m != mm && !mpegts_mux_is_submux(m) &&
+        m->mm_onid == mm->mm_onid && m->mm_tsid == mm->mm_tsid)
+      return m;
+  return NULL;
+}
+
+static void
+dvb_network_twin_ignore ( mpegts_mux_t *mm, const char *why )
+{
+  tvhwarn(LS_MPEGTS, "%s - a transponder of a neighbouring satellite (%s): ignored",
+          mm->mm_nicename, why);
+  mpegts_mux_ignore(mm);
+}
+
+int
+dvb_network_twin_nit
+  ( mpegts_mux_t *mm, uint16_t onid, uint16_t tsid, const uint8_t *ptr, int len )
+{
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  int pos, netpos;
+
+  if (len < 11 || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) ||
+      mpegts_mux_is_submux(mm))
+    return 0;
+  /* the entry of the mux itself (its ids from its PAT and SDT) */
+  if (mm->mm_tsid == MPEGTS_TSID_NONE || tsid != mm->mm_tsid ||
+      (mm->mm_onid != MPEGTS_ONID_NONE && onid != mm->mm_onid))
+    return 0;
+  pos = bcdtoint(ptr[4]) * 100 + bcdtoint(ptr[5]);
+  if (pos == 0)
+    return 0;
+  if ((ptr[6] & 0x80) == 0)
+    pos = -pos;
+  lm->lm_nit_pos = pos;
+  lm->lm_nit_pos_read = 1;
+  netpos = dvb_network_get_orbital_pos(mm->mm_network);
+  /* (a position farther away than a neighbour: the NIT is wrong, rather) */
+  return netpos != INT_MAX && abs(pos - netpos) > DVB_TWIN_SAME &&
+         abs(pos - netpos) <= DVB_TWIN_NEAR;
+}
+
+/* where a mux is: its network's position confirmed by its NIT (1), the
+ * position of a neighbour by its NIT (-1), or nothing of use read (0: no
+ * NIT entry of its own, or one with a position farther away than a
+ * neighbour - wrong, rather) */
+static int
+dvb_network_twin_nit_says ( mpegts_mux_t *mm, int netpos )
+{
+  const dvb_mux_t *lm = (const dvb_mux_t *)mm;
+  int d;
+
+  if (!lm->lm_nit_pos_read || netpos == INT_MAX)
+    return 0;
+  d = abs(lm->lm_nit_pos - netpos);
+  return d <= DVB_TWIN_SAME ? 1 : d <= DVB_TWIN_NEAR ? -1 : 0;
+}
+
+static int
+dvb_network_twin_snr ( mpegts_mux_t *mm )
+{
+  return mm->mm_scan_result == MM_SCAN_OK &&
+         mm->mm_scan_snr_scale == SIGNAL_STATUS_SCALE_DECIBEL ? mm->mm_scan_snr : INT_MIN;
+}
+
+static void
+dvb_network_twin_check ( void *aux )
+{
+  dvb_mux_t *lm = aux;
+  mpegts_mux_t *mm = (mpegts_mux_t *)lm, *m2;
+  mpegts_network_t *mn = mm->mm_network, *n2;
+  const dvb_mux_t *l2;
+  int netpos, pos2, says, says2, snr, snr2;
+  char b1[16], b2[16], b3[16], why[256];
+
+  if (mm->mm_enabled != MM_ENABLE)
+    return;
+  netpos = dvb_network_get_orbital_pos(mn);
+  if (netpos == INT_MAX)
+    return;
+  says = dvb_network_twin_nit_says(mm, netpos);
+  if (lm->lm_nit_pos_read && abs(lm->lm_nit_pos - netpos) > DVB_TWIN_NEAR) {
+    dvb_network_twin_pos_str(lm->lm_nit_pos, b1, sizeof(b1));
+    dvb_network_twin_pos_str(netpos, b2, sizeof(b2));
+    tvhinfo(LS_MPEGTS, "%s - its NIT gives the position %s, farther from the network (%s) "
+            "than a neighbour: not used", mm->mm_nicename, b1, b2);
+  }
+
+  /* 1. its own NIT places it at a neighbour */
+  if (says < 0) {
+    dvb_network_twin_pos_str(lm->lm_nit_pos, b1, sizeof(b1));
+    dvb_network_twin_pos_str(netpos, b2, sizeof(b2));
+    n2 = dvb_network_twin_net_at(mn, lm->lm_nit_pos);
+    m2 = n2 ? dvb_network_twin_mux_in(n2, mm) : NULL;
+    snprintf(why, sizeof(why), "its NIT places it at %s, the network is at %s; %s%s%s", b1, b2,
+             m2 ? "there: " : n2 ? "not yet a mux in " : "no network there",
+             m2 ? m2->mm_nicename : n2 ? n2->mn_network_name : "", "");
+    dvb_network_twin_ignore(mm, why);
+    return;
+  }
+
+  /* 2. one transponder in the network of a neighbour too (the same ids,
+   * polarisation, frequency): the one that is not where its NIT places it,
+   * else the one received worse - what is not clear is told only */
+  if (mm->mm_onid == MPEGTS_ONID_NONE || mm->mm_tsid == MPEGTS_TSID_NONE)
+    return;
+  LIST_FOREACH(n2, &mpegts_network_all, mn_global_link) {
+    if (n2 == mn || !idnode_is_instance(&n2->mn_id, &dvb_network_dvbs_class))
+      continue;
+    pos2 = dvb_network_get_orbital_pos(n2);
+    if (pos2 == INT_MAX || abs(pos2 - netpos) <= DVB_TWIN_SAME || abs(pos2 - netpos) > DVB_TWIN_NEAR)
+      continue;
+    LIST_FOREACH(m2, &n2->mn_muxes, mm_network_link) {
+      if (mpegts_mux_is_submux(m2) || m2->mm_enabled != MM_ENABLE ||
+          m2->mm_onid != mm->mm_onid || m2->mm_tsid != mm->mm_tsid)
+        continue;
+      l2 = (const dvb_mux_t *)m2;
+      /* (by the side of the LNB: a blindscan knows H and V only, also in a
+       * network of circular ones - as dvb_network_carrier_at) */
+      if (!dvb_polarisation_same_side(l2->lm_tuning.u.dmc_fe_qpsk.polarisation,
+                                      lm->lm_tuning.u.dmc_fe_qpsk.polarisation) ||
+          deltaU32(l2->lm_tuning.dmc_fe_freq, lm->lm_tuning.dmc_fe_freq) > DVB_TWIN_FREQ)
+        continue;
+      dvb_network_twin_pos_str(netpos, b1, sizeof(b1));
+      dvb_network_twin_pos_str(pos2, b2, sizeof(b2));
+      says2 = dvb_network_twin_nit_says(m2, pos2);
+      /* (both where their NITs place them: not clear, told below) */
+      if (says > 0 && says2 <= 0) {
+        snprintf(why, sizeof(why), "%s (%s) is where its NIT places it", mm->mm_nicename, b1);
+        dvb_network_twin_ignore(m2, why);
+        continue;
+      }
+      if (says2 < 0) {
+        dvb_network_twin_pos_str(l2->lm_nit_pos, b3, sizeof(b3));
+        snprintf(why, sizeof(why), "its NIT places it at %s, the network is at %s; there: %s",
+                 b3, b2, mm->mm_nicename);
+        dvb_network_twin_ignore(m2, why);
+        continue;
+      }
+      if (says2 > 0 && says <= 0) {
+        dvb_network_twin_pos_str(l2->lm_nit_pos, b3, sizeof(b3));
+        snprintf(why, sizeof(why), "%s (%s) is where its NIT places it (%s)",
+                 m2->mm_nicename, b2, b3);
+        dvb_network_twin_ignore(mm, why);
+        return;
+      }
+      if (says > 0 && says2 > 0) {
+        tvhinfo(LS_MPEGTS, "%s - also %s (%s), onid %04X tsid %04X: which satellite it is on "
+                "is not clear (the NITs of both place them where they are)", mm->mm_nicename,
+                m2->mm_nicename, b2, mm->mm_onid, mm->mm_tsid);
+        continue;
+      }
+      snr = dvb_network_twin_snr(mm);
+      snr2 = dvb_network_twin_snr(m2);
+      if (snr != INT_MIN && snr2 != INT_MIN && snr + DVB_TWIN_SNR <= snr2) {
+        snprintf(why, sizeof(why), "%s (%s) was received at %.1f dB, this at %.1f dB",
+                 m2->mm_nicename, b2, snr2 / 1000.0, snr / 1000.0);
+        dvb_network_twin_ignore(mm, why);
+        return;
+      }
+      if (snr != INT_MIN && snr2 != INT_MIN && snr2 + DVB_TWIN_SNR <= snr) {
+        snprintf(why, sizeof(why), "%s (%s) was received at %.1f dB, this at %.1f dB",
+                 mm->mm_nicename, b1, snr / 1000.0, snr2 / 1000.0);
+        dvb_network_twin_ignore(m2, why);
+        continue;
+      }
+      tvhinfo(LS_MPEGTS, "%s - also %s (%s), onid %04X tsid %04X: which satellite it is on "
+              "is not clear (no NIT position, %s)", mm->mm_nicename, m2->mm_nicename,
+              b2, mm->mm_onid, mm->mm_tsid,
+              snr == INT_MIN || snr2 == INT_MIN ? "no reception of both to compare"
+                                                : "about the same reception");
+    }
+  }
+}
+
+void
+dvb_network_twin_scan_done ( mpegts_mux_t *mm )
+{
+  if (!idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) || mpegts_mux_is_submux(mm))
+    return;
+  mtimer_arm_rel(&((dvb_mux_t *)mm)->lm_twin_timer, dvb_network_twin_check, mm, 0);
 }
 
 int dvb_network_get_orbital_pos(mpegts_network_t *mn)

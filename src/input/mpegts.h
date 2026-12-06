@@ -959,6 +959,9 @@ struct mpegts_input
 
 extern mpegts_network_list_t mpegts_network_all;
 
+/* the mux is ignored from now on (as when set so in its configuration) */
+void mpegts_mux_ignore ( mpegts_mux_t *mm );
+
 typedef struct mpegts_network_builder {
   LIST_ENTRY(mpegts_network_builder) link;
   const idclass_t     *idc;

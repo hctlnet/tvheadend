@@ -783,6 +783,11 @@ mpegts_network_scan_mux_done0
       mpegts_mux_scan_signal_done(mm);
     mm->mm_scan_result = result;
     idnode_changed(&mm->mm_id);
+#if ENABLE_MPEGTS_DVB
+    /* (a transponder of a neighbouring satellite?) */
+    if (result == MM_SCAN_OK)
+      dvb_network_twin_scan_done(mm);
+#endif
 #if ENABLE_DECAP
     /* (an input stream: a transponder that is scanned by its streams has
      * its result from them) */

@@ -810,6 +810,16 @@ mpegts_mux_class_enabled_notify ( void *p, const char *lang )
   }
 }
 
+void
+mpegts_mux_ignore ( mpegts_mux_t *mm )
+{
+  if (mm->mm_enabled == MM_IGNORE)
+    return;
+  mm->mm_enabled = MM_IGNORE;
+  mpegts_mux_class_enabled_notify(mm, NULL);
+  idnode_changed(&mm->mm_id);
+}
+
 static htsmsg_t *
 mpegts_mux_enable_list ( void *o, const char *lang )
 {

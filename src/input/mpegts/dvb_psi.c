@@ -1460,6 +1460,11 @@ dvb_nit_mux
     case DVB_DESC_TERR_DEL:
       /* (the NIT of a feed a sub-mux unpacks describes the muxes of another
        * network: none of them goes into this one) */
+      /* (the entry of the mux itself, in the NIT actual, at the position
+       * of a neighbouring satellite: none of it goes into the mux) */
+      if (dtag == DVB_DESC_SAT_DEL && tableid == 0x40 /* actual */ && psi_own_si(mm) &&
+          dvb_network_twin_nit(mm, onid, tsid, dptr, dlen))
+        break;
       if (discovery > 0 && psi_own_si(mm)) {
         if (dtag == DVB_DESC_SAT_DEL)
           mux = dvb_desc_sat_del(mt, mm, onid, tsid, dptr, dlen,

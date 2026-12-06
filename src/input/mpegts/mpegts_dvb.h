@@ -136,6 +136,17 @@ typedef struct dvb_mux
   time_t   lm_tuning_ok_saved;
 
   /*
+   * DVB-S: the orbital position its own entry in the NIT actual gives
+   * (lm_nit_pos_read: one was read since the start), and the timer that
+   * looks after a scan whether the mux is a transponder of a neighbouring
+   * satellite (dvb_network_twin_*) - outside the table callbacks, as that
+   * may set it to ignored
+   */
+  int       lm_nit_pos_read;
+  int       lm_nit_pos;
+  mtimer_t  lm_twin_timer;
+
+  /*
    * Frequencies for Mapping
    */
   uint32_t mm_dvb_satip_dvbt_freq;
@@ -226,6 +237,14 @@ int dvb_network_isi_is_transponder ( mpegts_mux_t *mm );
  * their BBFrames where a tuner of their network gives them */
 void dvb_network_isi_tuners_known ( void );
 int dvb_network_get_orbital_pos(mpegts_network_t *mn);
+
+/* transponders of a neighbouring satellite (a dish that receives it too):
+ * the NIT entry of the mux itself (1: it gives another position than that
+ * of the network - nothing of it goes into the mux), and the look after a
+ * scan that ended well */
+int dvb_network_twin_nit(mpegts_mux_t *mm, uint16_t onid, uint16_t tsid,
+                         const uint8_t *ptr, int len);
+void dvb_network_twin_scan_done(mpegts_mux_t *mm);
 
 void dvb_network_scanfile_set ( dvb_network_t *ln, const char *id );
 
