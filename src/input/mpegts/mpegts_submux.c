@@ -953,12 +953,13 @@ submux_input_stop_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi )
   mmi->mmi_submux = NULL;
   tvh_mutex_unlock(&mi->mi_output_lock);
   submux_free(sm);
-  /* the tuner of the parent may be free now: the scan of its network goes
-   * on at once, not at its next timer */
+  /* the tuner of the parent may be free now: the scans go on at once, not
+   * at the next timer of their networks */
   parent = submux_parent(mmi->mmi_mux);
   if (parent && parent->mm_network)
     mtimer_arm_rel(&parent->mm_network->mn_scan_timer, mpegts_network_scan_timer_cb,
                    parent->mm_network, 0);
+  mpegts_network_scan_kick(parent ? parent->mm_network : NULL);
 }
 
 /* **************************************************************************

@@ -467,6 +467,7 @@ struct mpegts_mux
 
   mpegts_mux_scan_result_t mm_scan_result;  ///< Result of last scan
   int                      mm_scan_weight;  ///< Scan priority
+  int64_t                  mm_scan_queued;  ///< mono: when it entered a scan queue
   int                      mm_scan_flags;   ///< Subscription flags
   int                      mm_scan_init;    ///< Flag to timeout handler
   mtimer_t                 mm_scan_timeout; ///< Timer to handle timeout
