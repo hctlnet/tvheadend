@@ -220,8 +220,8 @@ tsfix_add_stream(tsfix_t *tf, int index, streaming_component_type_t type)
     tfs->tfs_audio = 1;
   else if (SCT_ISSUBTITLE(type))
     tfs->tfs_subtitle = 1;
-  else if (type == SCT_HBBTV)
-    tfs->tfs_ait = 1;
+  else if (type == SCT_HBBTV || type == SCT_DSMCC)
+    tfs->tfs_ait = 1; /* stream events come with large time gaps as the AIT */
 
   tfs->tfs_index = index;
   tfs->tfs_local_ref = PTS_UNSET;
@@ -721,8 +721,10 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
 
   if (pkt->pkt_dts == PTS_UNSET) {
     if (tfs->tfs_last_dts_in == PTS_UNSET) {
-      /* teletext, and the AIT without a PCR (parser_deliver) */
-      if (tfs->tfs_type == SCT_TELETEXT || tfs->tfs_type == SCT_HBBTV) {
+      /* teletext, and the AIT or stream events without a PCR
+       * (parser_deliver) */
+      if (tfs->tfs_type == SCT_TELETEXT || tfs->tfs_type == SCT_HBBTV ||
+          tfs->tfs_type == SCT_DSMCC) {
         sm = streaming_msg_create_pkt(pkt);
         streaming_target_deliver2(tf->tf_output, sm);
       }

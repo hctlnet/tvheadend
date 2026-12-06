@@ -285,10 +285,11 @@ esfilter_class_type_set_(void *o, const void *v, esfilter_class_t cls)
   htsmsg_field_t *f;
   uint32_t mask = 0, u32;
   uint32_t vmask = esfilterclsmask[cls];
-  int save;
+  int save, given = 0;
 
   HTSMSG_FOREACH(f, types) {
     if (!htsmsg_field_get_u32(f, &u32)) {
+      given++;
       if (SCT_MASK(u32) & vmask)
         mask |= SCT_MASK(u32);
     } else {
@@ -297,6 +298,19 @@ esfilter_class_type_set_(void *o, const void *v, esfilter_class_t cls)
   }
   save = esf->esf_type != mask;
   esf->esf_type = mask;
+  /* types were named and none of them is one of the class: a rule saved
+   * with other numbers (the T2MI and DAB types of an older fork, DSMCC and
+   * PRIVATE before they changed places). No type means every type - the
+   * rule would go for all of its class with its action (an "ignore" for
+   * T2MI took AIT and RDS out of every service). It is switched off, to
+   * be looked at ("enabled" is read before the types) */
+  if (given && !mask && esf->esf_enabled) {
+    tvhwarn(LS_ESFILTER, "a stream filter rule names only stream types this build does not "
+            "have in its class (%d of them): switched off - it would match every type",
+            given);
+    esf->esf_enabled = 0;
+    save = 1;
+  }
   return save;
 }
 

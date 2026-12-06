@@ -344,6 +344,25 @@ gh_hold(globalheaders_t *gh, streaming_message_t *sm)
 
     pkt_trace(LS_GLOBALHEADERS, pkt, "hold receive");
 
+    /* Without audio and video yet (scrambled, no key) the other streams
+     * would be held as long as that lasts: an error packet is not held,
+     * and of the AIT and the DSM-CC descriptors, which come again and
+     * again, only the last one */
+    if (!gh_is_audiovideo(ssc->es_type) && gh->gh_av_held == 0) {
+      if (pkt->pkt_payload == NULL) {
+        streaming_msg_free(sm);
+        break;
+      }
+      if (ssc->es_type == SCT_HBBTV || ssc->es_type == SCT_DSMCC) {
+        th_pktref_t *pr, *pr2;
+        for (pr = TAILQ_FIRST(&gh->gh_holdq); pr; pr = pr2) {
+          pr2 = TAILQ_NEXT(pr, pr_link);
+          if (pr->pr_pkt->pkt_componentindex == pkt->pkt_componentindex)
+            pktref_remove(&gh->gh_holdq, pr);
+        }
+      }
+    }
+
     pkt_ref_inc(pkt);
 
     if (pkt->pkt_err == 0)
