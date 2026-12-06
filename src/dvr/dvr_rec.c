@@ -1599,10 +1599,17 @@ dvr_thread_global_unlock(dvr_entry_t *de)
 static void
 dvr_streaming_restart(dvr_entry_t *de, int *run)
 {
+  th_subscription_t *s;
+
   if (dvr_thread_global_lock(de, run)) {
-    /* not when its service was destroyed meanwhile */
-    if (de->de_s->ths_service)
-      service_restart(de->de_s->ths_service);
+    s = de->de_s;
+    /* only a service the subscription is linked to, as the other callers
+     * restart only a running one: not one destroyed meanwhile, nor one
+     * stopped when the subscription was unlinked (a bad service, its
+     * restart elsewhere not found yet) */
+    if (s->ths_current_instance && s->ths_service &&
+        s->ths_service->s_status == SERVICE_RUNNING)
+      service_restart(s->ths_service);
     dvr_thread_global_unlock(de);
   }
 }
