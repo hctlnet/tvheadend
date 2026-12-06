@@ -570,6 +570,14 @@ spawn_and_give_stdout(const char *prog, char *argv[], char *envp[],
         close(f);
     }
 
+    /* the child gets no signal mask of tvheadend's (its threads block
+     * SIGPIPE, SIGCHLD, SIGALRM ...): a pipeline in the command would not
+     * end when its reader goes, an alarm() would not fire */
+    {
+      sigset_t none;
+      sigemptyset(&none);
+      sigprocmask(SIG_SETMASK, &none, NULL);
+    }
     execve(prog, argv, e);
     spawn_error("pid %d cannot execute %s -- %s\n",
                 getpid(), prog, strerror(errno));
@@ -706,6 +714,14 @@ spawn_with_passthrough(const char *prog, char *argv[], char *envp[],
     for (f = 3; f < maxfd; f++)
       close(f);
 
+    /* the child gets no signal mask of tvheadend's (its threads block
+     * SIGPIPE, SIGCHLD, SIGALRM ...): a pipeline in the command would not
+     * end when its reader goes, an alarm() would not fire */
+    {
+      sigset_t none;
+      sigemptyset(&none);
+      sigprocmask(SIG_SETMASK, &none, NULL);
+    }
     execve(prog, argv, e);
     spawn_error("pid %d cannot execute %s -- %s\n",
                 getpid(), prog, strerror(errno));
@@ -792,6 +808,11 @@ spawnv(const char *prog, char *argv[], pid_t *pid, int redir_stdout, int redir_s
     for (f = 3; f < maxfd; f++)
       close(f);
 
+    {
+      sigset_t none;
+      sigemptyset(&none);
+      sigprocmask(SIG_SETMASK, &none, NULL);
+    }
     execve(prog, argv, environ);
     spawn_error("pid %d cannot execute %s -- %s\n",
 	        getpid(), prog, strerror(errno));
