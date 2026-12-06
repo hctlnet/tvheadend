@@ -139,7 +139,7 @@ mpegts_network_class_idlescan_notify ( void *p, const char *lang )
     if (mn->mn_idlescan)
       mpegts_network_scan_queue_add(mm, SUBSCRIPTION_PRIO_SCAN_IDLE,
                                     SUBSCRIPTION_IDLESCAN, 0);
-    else if (mm->mm_scan_state  == MM_SCAN_STATE_PEND &&
+    else if (mm->mm_scan_state  == MM_SCAN_STATE_IPEND &&
              mm->mm_scan_weight == SUBSCRIPTION_PRIO_SCAN_IDLE) {
       mm->mm_scan_flags = 0;
       mpegts_network_scan_queue_del(mm);

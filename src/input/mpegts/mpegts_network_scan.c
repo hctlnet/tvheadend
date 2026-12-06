@@ -173,6 +173,8 @@ mpegts_network_scan_mux_add ( mpegts_network_t *mn, mpegts_mux_t *mm )
 static void
 mpegts_network_scan_idle_mux_add ( mpegts_network_t *mn, mpegts_mux_t *mm )
 {
+  /* the state tells the queue (mpegts_network_scan_queue_del0) */
+  mm->mm_scan_state  = MM_SCAN_STATE_IPEND;
   mm->mm_scan_weight = SUBSCRIPTION_PRIO_SCAN_IDLE;
   TAILQ_INSERT_SORTED_R(&mn->mn_scan_ipend, mpegts_mux_queue, mm,
                         mm_scan_link, mm_cmp_idle);
