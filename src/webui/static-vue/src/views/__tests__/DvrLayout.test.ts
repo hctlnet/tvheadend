@@ -58,7 +58,7 @@ function getTabs(wrapper: ReturnType<typeof mountAtLevel>): DvrTab[] {
 }
 
 describe('DvrLayout — L2 tab filter by uilevel', () => {
-  it('hides Removed Recordings at basic level', () => {
+  it('hides Removed at basic level', () => {
     const tabs = getTabs(mountAtLevel('basic'))
     const labels = tabs.map((t) => t.label)
     expect(labels).not.toContain('Removed')
@@ -72,12 +72,12 @@ describe('DvrLayout — L2 tab filter by uilevel', () => {
     ])
   })
 
-  it('hides Removed Recordings at advanced level', () => {
+  it('hides Removed at advanced level', () => {
     const tabs = getTabs(mountAtLevel('advanced'))
     expect(tabs.map((t) => t.label)).not.toContain('Removed')
   })
 
-  it('shows Removed Recordings at expert level', () => {
+  it('shows Removed at expert level', () => {
     const tabs = getTabs(mountAtLevel('expert'))
     const labels = tabs.map((t) => t.label)
     expect(labels).toContain('Removed')
