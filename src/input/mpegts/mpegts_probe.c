@@ -1374,6 +1374,7 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
   const mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
 
   const mpegts_service_t *s;
+  const th_subscription_t *ths;
 
   if (mi == NULL || !mi->mi_frames || mpegts_mux_is_submux(mm) ||
       !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) || lm->lm_frames ||
@@ -1382,6 +1383,14 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
   if ((lm->lm_matype & 0x20) &&
       ((lm->lm_matype >> 6) == 3 || result != MM_SCAN_FAIL))
     return 0;
+  /* a client reads its TS (SAT>IP, a stream of the whole mux): it would get
+   * none from the frames */
+  LIST_FOREACH(ths, &mm->mm_raw_subs, ths_mux_link)
+    if (ths->ths_flags & SUBSCRIPTION_STREAMING) {
+      tvhinfo(LS_DECAP, "%s - %s reads its TS: not tuned for its BBFrames (MATYPE 0x%02x)",
+              mm->mm_nicename, ths->ths_title, lm->lm_matype & 0xff);
+      return 0;
+    }
   /* the services of a mux tuned for its frames go (probe_drop_services),
    * their copies come anew in the sub-muxes of the input streams, with new
    * uuids: a mux whose services are mapped to channels (a configuration

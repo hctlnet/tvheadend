@@ -514,6 +514,33 @@ again:
     }
 }
 
+/* (a level deeper than any chain makes is a loop of parent links) */
+static int
+submux_tree_has_services ( mpegts_mux_t *mm, int depth )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  if (!LIST_EMPTY(&mm->mm_services))
+    return 1;
+  if (mm->mm_network == NULL || depth >= 16)
+    return 0;
+  idnode_uuid_as_str(&mm->mm_id, ubuf);
+  LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link)
+    if (sub != mm && !sub->mm_deleting && sub->mm_sub_parent &&
+        !strcmp(sub->mm_sub_parent, ubuf) &&
+        submux_tree_has_services(sub, depth + 1))
+      return 1;
+  return 0;
+}
+
+int
+mpegts_submux_tree_has_services ( mpegts_mux_t *mm )
+{
+  lock_assert(&global_lock);
+  return submux_tree_has_services(mm, 0);
+}
+
 mpegts_mux_t *
 mpegts_submux_find ( mpegts_mux_t *parent, const char *chain )
 {

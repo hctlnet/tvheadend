@@ -465,8 +465,9 @@ rtsp_clean(session_t *rs, int clean_mux)
   if (rs->prch.prch_id)
     profile_chain_close(&rs->prch);
   if (clean_mux) {
+    /* (the services of a multistream or GSE carrier are in its sub-muxes) */
     if (rs->mux && rs->mux_created &&
-        (rtsp_muxcnf != MUXCNF_KEEP || LIST_EMPTY(&rs->mux->mm_services)))
+        (rtsp_muxcnf != MUXCNF_KEEP || !mpegts_submux_tree_has_services(rs->mux)))
       rs->mux->mm_delete(rs->mux, 1);
     rs->mux = NULL;
     rs->mux_created = 0;
@@ -702,6 +703,15 @@ rtsp_start
         rs->perm_lock = created;
       }
     }
+    /* a transponder tuned for its BBFrames gives no TS: its input streams
+     * are sub-muxes a client asks for with isi= */
+    if (mux && idnode_is_instance(&mux->mm_id, &dvb_mux_dvbs_class) &&
+        ((dvb_mux_t *)mux)->lm_frames) {
+      tvhwarn(LS_SATIPS, "%i/%s/%i: mux %s is tuned for its BBFrames, it has no TS to "
+              "give (a client asks for one of its input streams with isi=)",
+              rs->frontend, rs->session, rs->stream, mux->mm_nicename);
+      goto endclean;
+    }
     if (mux == NULL) {
       dvb_mux_conf_str(&rs->dmc, buf, sizeof(buf));
       tvhwarn(LS_SATIPS, "%i/%s/%i: unable to create mux %s%s",
@@ -900,6 +910,56 @@ pilot_to_tvh(http_connection_t *hc)
   if (s == NULL || s[0] == '\0' || strcmp(s, "auto") == 0)
     return DVB_PILOT_AUTO;
   return DVB_ROLLOFF_NONE;
+}
+
+/* a whole number from 0 to max: 0 when the request has none, 1 with one,
+ * -1 when it is no such number */
+static int
+uint_arg_to_tvh(http_connection_t *hc, const char *name, long max, int *val)
+{
+  const char *s = http_arg_get_remove(&hc->hc_req_args, name);
+  char *end;
+  long v;
+
+  if (s == NULL || s[0] == '\0')
+    return 0;
+  v = strtol(s, &end, 10);
+  if (*end != '\0' || v < 0 || v > max)
+    return -1;
+  *val = v;
+  return 1;
+}
+
+/* the input stream of a multistream carrier (isi) and the physical layer
+ * scrambling (plsm, plsc); without isi the tuner takes no stream id */
+static int
+stream_to_tvh(http_connection_t *hc, dvb_mux_conf_t *dmc)
+{
+  static const char *plsm[] = {
+    [DVB_PLS_ROOT]  = "root",
+    [DVB_PLS_GOLD]  = "gold",
+    [DVB_PLS_COMBO] = "combo",
+  };
+  const char *s;
+  int isi = DVB_NO_STREAM_ID_FILTER, code = dmc->dmc_fe_pls_code;
+  size_t i;
+
+  if (uint_arg_to_tvh(hc, "isi", 255, &isi) < 0)
+    return -1;
+  if (uint_arg_to_tvh(hc, "plsc", 0x3ffff, &code) < 0)
+    return -1;
+  s = http_arg_get_remove(&hc->hc_req_args, "plsm");
+  if (s != NULL && s[0] != '\0') {
+    for (i = 0; i < ARRAY_SIZE(plsm); i++)
+      if (strcasecmp(s, plsm[i]) == 0)
+        break;
+    if (i >= ARRAY_SIZE(plsm))
+      return -1;
+    dmc->dmc_fe_pls_mode = i;
+  }
+  dmc->dmc_fe_stream_id = isi;
+  dmc->dmc_fe_pls_code = code;
+  return 0;
 }
 
 static int
@@ -1193,6 +1253,7 @@ rtsp_parse_cmd
         (ro != DVB_ROLLOFF_35 && msys == DVB_SYS_DVBS)) goto end;
     plts = pilot_to_tvh(hc);
     if (plts == DVB_PILOT_NONE) goto end;
+    if (stream_to_tvh(hc, dmc) < 0) goto end;
 
     TAILQ_FOREACH(arg, &hc->hc_req_args, link)
       tvhwarn(LS_SATIPS, "%i/%s/%i: extra parameter '%s'='%s'",

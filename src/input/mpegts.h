@@ -1325,12 +1325,16 @@ int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
 void mpegts_submux_stop_children ( mpegts_mux_t *parent );
 void mpegts_submux_delete_children ( mpegts_mux_t *parent );
 mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
+/* mm or a sub-mux below it has services */
+int  mpegts_submux_tree_has_services ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm ) { return NULL; }
 static inline void mpegts_submux_stop_children ( mpegts_mux_t *parent ) { }
 static inline void mpegts_submux_delete_children ( mpegts_mux_t *parent ) { }
 static inline mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm ) { return mm; }
+static inline int mpegts_submux_tree_has_services ( mpegts_mux_t *mm )
+  { return !LIST_EMPTY(&mm->mm_services); }
 #endif
 
 /* The property "Find sub-muxes" of a network class: on (dflt 1) where
