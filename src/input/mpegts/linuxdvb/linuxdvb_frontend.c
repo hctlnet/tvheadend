@@ -1121,7 +1121,7 @@ linuxdvb_frontend_is_enabled
   if (lfe->lfe_type != DVB_TYPE_S)
     goto ok;
 
-  /* a subscription that never moves a dish (an EPG grab): not while
+  /* a subscription that never moves a dish (a mux kept warm): not while
    * the dish stands elsewhere (a mux running here is tuned, joining it
    * moves nothing) */
   if ((flags & SUBSCRIPTION_NOMOVE) &&

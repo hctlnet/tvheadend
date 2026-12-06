@@ -809,6 +809,9 @@ mpegts_mux_class_enabled_notify ( void *p, const char *lang )
       mm->mm_probe_fresh = 0;
     }
   }
+#if ENABLE_DVBBUFFER
+  dvbbuffer_mux_enabled_notify();
+#endif
 }
 
 void

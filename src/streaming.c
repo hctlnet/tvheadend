@@ -204,6 +204,20 @@ streaming_queue_clear(struct streaming_message_queue *q)
 }
 
 /**
+ * The filter of a pad: what all of its targets reject
+ */
+static void
+streaming_pad_update_reject_filter(streaming_pad_t *sp)
+{
+  streaming_target_t *t;
+  int filter = ~0;
+
+  LIST_FOREACH(t, &sp->sp_targets, st_link)
+    filter &= t->st_reject_filter;
+  sp->sp_reject_filter = filter;
+}
+
+/**
  *
  */
 void
@@ -217,22 +231,30 @@ streaming_target_connect(streaming_pad_t *sp, streaming_target_t *st)
 
 
 /**
+ * Change what a target rejects; the filter of its pad follows (the lock
+ * of the pad's owner held)
+ */
+void
+streaming_target_set_reject_filter(streaming_target_t *st, int reject_filter)
+{
+  st->st_reject_filter = reject_filter;
+  if (st->st_pad)
+    streaming_pad_update_reject_filter(st->st_pad);
+}
+
+
+/**
  *
  */
 void
 streaming_target_disconnect(streaming_pad_t *sp, streaming_target_t *st)
 {
-  int filter;
-
   sp->sp_ntargets--;
   st->st_pad = NULL;
 
   LIST_REMOVE(st, st_link);
 
-  filter = ~0;
-  LIST_FOREACH(st, &sp->sp_targets, st_link)
-    filter &= st->st_reject_filter;
-  sp->sp_reject_filter = filter;
+  streaming_pad_update_reject_filter(sp);
 }
 
 

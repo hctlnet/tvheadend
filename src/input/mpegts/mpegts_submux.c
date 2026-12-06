@@ -52,10 +52,15 @@
 
 /* what the subscription on the parent takes from the clients of the
  * sub-mux besides their weight: the inputs keep tuners from the EPG and
- * from scans by these flags, and take their priority for streaming by them */
+ * from scans by these flags, and take their priority for streaming by them
+ * (those of the client that weighs most) */
 #define SUBMUX_CLIENT_FLAGS \
   (SUBSCRIPTION_STREAMING | SUBSCRIPTION_EPG | SUBSCRIPTION_INITSCAN | \
    SUBSCRIPTION_IDLESCAN | SUBSCRIPTION_USERSCAN)
+/* ... and SUBSCRIPTION_NOMOVE while every client has it: a sub-mux is
+ * never tuned itself, the tuner of its parent moves the dish. An EPG grab
+ * of a sub-mux moves it no more than one of a mux at the top; a viewer of
+ * the sub-mux moves it as for any mux */
 
 #define SUBMUX_CHAIN_MAX      8     /* stages of a chain */
 #define SUBMUX_IN_PIDS        32    /* PIDs a first stage may ask for */
@@ -892,14 +897,25 @@ mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text )
 /* A sub-mux given its chain by hand - made through the API, or its chain
  * changed: as a scan has it, its PIDs are taken through the service whose
  * PMT lists them (0: as they are), the name the parent gave the old stream
- * goes, and it is named anew. The service it is carried in */
+ * goes, and it is named anew. The stream id in its tuning follows the
+ * chain: an input stream of a transponder is tuned directly by the stream
+ * of its chain (as the load sets it, dvb_network_isi_load), another
+ * sub-mux has that of its parent (as mpegts_submux_create gives it). The
+ * service it is carried in */
 uint16_t
 mpegts_submux_chain_new ( mpegts_mux_t *sub )
 {
   mpegts_mux_t *parent = mpegts_submux_parent(sub);
   uint16_t sid;
+  int isi;
 
   lock_assert(&global_lock);
+  if ((isi = mpegts_submux_isi(sub)) >= 0)
+    ((dvb_mux_t *)sub)->lm_tuning.dmc_fe_stream_id = isi;
+  else if (parent && idnode_is_instance(&sub->mm_id, &dvb_mux_dvbs_class) &&
+           idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
+    ((dvb_mux_t *)sub)->lm_tuning.dmc_fe_stream_id =
+      ((dvb_mux_t *)parent)->lm_tuning.dmc_fe_stream_id;
   sid = parent && sub->mm_sub_chain ? mpegts_submux_chain_service(parent, sub->mm_sub_chain) : 0;
   sub->mm_sub_service = sid;
   free(sub->mm_sub_given);
@@ -1684,8 +1700,9 @@ submux_free ( mpegts_submux_t *sm )
 }
 
 /* the parent is arbitrated like the most important client of the sub-mux:
- * its weight, and its flags the inputs choose a tuner by (a client being
- * opened is not linked yet: its weight and flags come as arguments) */
+ * its weight, and its flags the inputs choose a tuner by; it never moves a
+ * dish while no client does (a client being opened is not linked yet: its
+ * weight and flags come as arguments) */
 static void
 submux_reweight ( mpegts_mux_instance_t *mmi, int opening_weight, int opening_flags )
 {
@@ -1694,6 +1711,7 @@ submux_reweight ( mpegts_mux_instance_t *mmi, int opening_weight, int opening_fl
   const th_subscription_t *ths;
   int w = opening_weight;
   int fl = opening_flags;
+  int nomove = opening_weight <= 0 || (opening_flags & SUBSCRIPTION_NOMOVE);
 
   lock_assert(&global_lock);
   if (sm == NULL || sm->sm_sub == NULL)
@@ -1703,16 +1721,19 @@ submux_reweight ( mpegts_mux_instance_t *mmi, int opening_weight, int opening_fl
     return;
   tvh_mutex_lock(&mmi->mmi_input->mi_output_lock);
   LIST_FOREACH(s, &mmi->mmi_mux->mm_transports, s_active_link)
-    LIST_FOREACH(ths, &s->s_subscriptions, ths_service_link)
+    LIST_FOREACH(ths, &s->s_subscriptions, ths_service_link) {
       if (ths->ths_weight > w) {
         w = ths->ths_weight;
         fl = ths->ths_flags;
       }
+      if (!(ths->ths_flags & SUBSCRIPTION_NOMOVE))
+        nomove = 0;
+    }
   tvh_mutex_unlock(&mmi->mmi_input->mi_output_lock);
   if (w <= 0)
     return;
-  sm->sm_sub->ths_flags = (sm->sm_sub->ths_flags & ~SUBMUX_CLIENT_FLAGS) |
-                          (fl & SUBMUX_CLIENT_FLAGS);
+  sm->sm_sub->ths_flags = (sm->sm_sub->ths_flags & ~(SUBMUX_CLIENT_FLAGS | SUBSCRIPTION_NOMOVE)) |
+                          (fl & SUBMUX_CLIENT_FLAGS) | (nomove ? SUBSCRIPTION_NOMOVE : 0);
   /* in its place in the list of subscriptions, which the scheduler goes
    * through by weight, and the scheduler runs again */
   if (sm->sm_sub->ths_weight != w) {
@@ -1836,8 +1857,17 @@ submux_subscribe ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *
   mpegts_pid_init(&pids);
   if (svc == NULL)
     submux_parent_pids(sm, &pids);
+#if ENABLE_DVBBUFFER
+  /* The stages get the stream of a warm parent live, not the content of
+   * its ring first: what they make of it would start that much behind */
+  parent->mm_backlog_off++;
+#endif
   ths = mpegts_decap_subscribe(&sm->sm_prch, &sm->sm_sq.sq_st, parent, svc, &pids, weight,
-                               flags & SUBMUX_CLIENT_FLAGS, "sub-mux", sm->sm_name, error);
+                               flags & (SUBMUX_CLIENT_FLAGS | SUBSCRIPTION_NOMOVE),
+                               "sub-mux", sm->sm_name, error);
+#if ENABLE_DVBBUFFER
+  parent->mm_backlog_off--;
+#endif
   mpegts_pid_done(&pids);
   return ths;
 }
@@ -1925,7 +1955,8 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
   tvh_mutex_unlock(&mi->mi_output_lock);
   svc = submux_parent_service(sm, mm);
   /* (with the flags of the client it starts for: the inputs keep tuners
-   * from the EPG and the scans by them, and give streaming its priority) */
+   * from the EPG and the scans by them, and give streaming its priority;
+   * the dish is not moved for a client that never moves it) */
   sm->sm_sub = submux_subscribe(sm, parent, svc, weight > 0 ? weight : 10,
                                 mmi->mmi_start_flags, &error);
   if (sm->sm_sub == NULL) {

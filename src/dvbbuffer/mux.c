@@ -28,19 +28,82 @@ static mtimer_t dvbbuffer_mux_pmt_timer;
  * often (s) */
 #define DVBBUFFER_PMT_CHECK  60
 
+#if ENABLE_IPTV
+extern const idclass_t iptv_mux_class;
+#endif
+
+/* a DVB mux (satellite, cable, terrestrial), not IPTV */
+int
+dvbbuffer_mux_is_dvb(mpegts_mux_t *mm)
+{
+#if ENABLE_IPTV
+  return !idnode_is_instance(&mm->mm_id, &iptv_mux_class);
+#else
+  return 1;
+#endif
+}
+
+/* a sub-mux is unpacked from its parent, but an input stream of a
+ * transponder not tuned for its BBFrames is tuned directly (with its stream
+ * id, mpegts_input_is_enabled()) */
+int
+dvbbuffer_mux_own(mpegts_mux_t *mm)
+{
+#if ENABLE_MPEGTS_DVB
+  mpegts_mux_t *tp;
+#endif
+
+  if (!mpegts_mux_is_submux(mm))
+    return 1;
+#if ENABLE_MPEGTS_DVB
+  if (mpegts_submux_isi(mm) >= 0 && (tp = mpegts_submux_parent(mm)) != NULL &&
+      idnode_is_instance(&tp->mm_id, &dvb_mux_dvbs_class) && !((dvb_mux_t *)tp)->lm_frames)
+    return 1;
+#endif
+  return 0;
+}
+
+mpegts_mux_t *
+dvbbuffer_mux_tuned(mpegts_mux_t *mm)
+{
+  /* (a sub-mux in a sub-mux: the transponder at the root) */
+  return dvbbuffer_mux_own(mm) ? mm : mpegts_submux_root(mm);
+}
+
 /* kept warm (prebuffer) */
 int
 dvbbuffer_mux_prebuffer(mpegts_mux_t *mm)
 {
   return dvbbuffer_running && dvbbuffer_conf.enabled && mm->mm_prebuffer &&
-         mm->mm_is_enabled(mm);
+         dvbbuffer_mux_own(mm) && mm->mm_is_enabled(mm);
 }
 
-/* ring buffer wanted: kept warm */
+/* the stream of the mux is there for its sub-muxes only: the samples of an
+ * SDR window, the BBFrames of a transponder tuned for them. The sub-muxes
+ * join it live (submux_subscribe()), nothing else reads it */
+static int
+dvbbuffer_mux_for_submuxes(mpegts_mux_t *mm)
+{
+#if ENABLE_MPEGTS_DVB
+  if (idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class))
+    return ((dvb_mux_t *)mm)->lm_sdr_window;
+  if (idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return ((dvb_mux_t *)mm)->lm_frames;
+#endif
+  return 0;
+}
+
+/* ring buffer wanted: kept warm (prebuffer or recently used); not for a
+ * sub-mux unpacked from its transponder: that one has the ring; not for a
+ * mux whose stream only its sub-muxes take: it is kept warm (tuned) without
+ * one, a ring of it would never be read */
 int
 dvbbuffer_mux_wanted(mpegts_mux_t *mm)
 {
-  return dvbbuffer_mux_prebuffer(mm);
+  if (!dvbbuffer_mux_own(mm) || dvbbuffer_mux_for_submuxes(mm))
+    return 0;
+  return dvbbuffer_mux_prebuffer(mm) ||
+         (dvbbuffer_running && dvbbuffer_conf.enabled && dvbbuffer_warm_lru(mm));
 }
 
 /*
@@ -293,6 +356,7 @@ dvbbuffer_mux_attach(mpegts_mux_t *mm)
   if (dm == NULL)
     return;
   dm->dm_name = strdup(mm->mm_nicename ?: "?");
+  dm->dm_lru = !dvbbuffer_mux_prebuffer(mm);
 
   kbps = dvbbuffer_mux_bitrate(mm);
   if (kbps == 0 || kbps > dvbbuffer_conf.max_bitrate_kbps)
@@ -312,9 +376,11 @@ dvbbuffer_mux_attach(mpegts_mux_t *mm)
   atomic_add(&dvbbuffer_mux_rings, 1);
   dvbbuffer_mux_pmt_sync(mm);
 
-  tvhinfo(LS_DVBBUFFER, "%s: ring buffer started (%u s, %u kbit/s%s)",
-          dm->dm_name, dvbbuffer_conf.buffer_sec, kbps,
-          kbps == dvbbuffer_conf.max_bitrate_kbps ? ", configured maximum" : " from tuning");
+  tvhlog(dm->dm_lru ? LOG_DEBUG : LOG_INFO, LS_DVBBUFFER,
+         "%s: ring buffer started (%u s, %u kbit/s%s)%s",
+         dm->dm_name, dvbbuffer_conf.buffer_sec, kbps,
+         kbps == dvbbuffer_conf.max_bitrate_kbps ? ", configured maximum" : " from tuning",
+         dm->dm_lru ? " for a recently used mux" : "");
 }
 
 int
@@ -349,7 +415,8 @@ dvbbuffer_mux_detach(mpegts_mux_t *mm)
     mm->mm_dvbbuffer = NULL;
   }
   atomic_dec(&dvbbuffer_mux_rings, 1);
-  tvhinfo(LS_DVBBUFFER, "%s: ring buffer stopped", dm->dm_name);
+  tvhlog(dm->dm_lru ? LOG_DEBUG : LOG_INFO, LS_DVBBUFFER,
+         "%s: ring buffer stopped", dm->dm_name);
   dvbbuffer_mux_pmt_stop(dm);
   dvbbuffer_mux_free(dm);
 }
@@ -480,6 +547,19 @@ dvbbuffer_mux_prebuffer_notify(void *p, const char *lang)
     dvbbuffer_mux_attach(mm);
   else
     dvbbuffer_mux_detach(mm);
+  dvbbuffer_warm_reconcile();
+}
+
+/*
+ * A mux or network was enabled or disabled: warm muxes follow at once
+ * (a disabled one would wait for its retry, an enabled one for the next
+ * service start)
+ */
+void
+dvbbuffer_mux_enabled_notify(void)
+{
+  if (dvbbuffer_running)
+    dvbbuffer_warm_reconcile();
 }
 
 /*
@@ -495,12 +575,15 @@ static void
 dvbbuffer_mux_stop_cb(mpegts_mux_t *mm, void *p, int reason)
 {
   dvbbuffer_mux_detach(mm);
+  /* its tuner is free: warm muxes waiting for one try again */
+  dvbbuffer_warm_tuner_freed();
 }
 
 static void
 dvbbuffer_mux_delete_cb(mpegts_mux_t *mm, void *p)
 {
   dvbbuffer_mux_detach(mm);
+  dvbbuffer_warm_mux_delete(mm);
 }
 
 void
