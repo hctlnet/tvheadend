@@ -62,16 +62,30 @@ struct sdr_frontend
   int                    sf_ppm;        /* frequency correction of its crystal */
   int                    sf_hf_input;   /* below SDR_DIRECT_BELOW: the input of the converter, 1 I, 2 Q */
 
-  /* reception */
-  sdr_source_t          *sf_source;
-  mpegts_mux_instance_t *sf_mmi;        /* of the mux that is tuned, for the input thread */
+  /*
+   * Reception: one thread per frontend does everything with the radio - it
+   * opens, retunes, reads and closes it, and holds no lock of tvheadend
+   * while it does (a name is looked up, a server is connected, a stick is
+   * opened and closed: seconds each). A start and a stop of a mux leave it
+   * an order and return.
+   */
   pthread_t              sf_thread;
-  int                    sf_running;    /* the input thread is to go on (atomic) */
   int                    sf_thread_started;
+  tvh_mutex_t            sf_work_lock;  /* the order and what the thread says of itself */
+  tvh_cond_t             sf_work_cond;  /* a new order */
+  tvh_cond_t             sf_done_cond;  /* the thread reads no more for the mux it read for */
+  int                    sf_order;      /* counted up by every start and stop (atomic: the thread looks at it while it reads) */
+  int                    sf_quit;
+  mpegts_mux_instance_t *sf_mmi;        /* the order: the mux to deliver, NULL: none */
+  uint32_t               sf_centre;     /*   its frequency */
+  int                    sf_o_gain;     /*   gain, correction and input as they were at the start */
+  int                    sf_o_ppm;
+  int                    sf_o_direct;
+  char                   sf_o_name[256]; /*  the name of the frontend at the start, for the
+                                             log of the thread (mi_name is renamed and freed
+                                             under global_lock) */
+  int                    sf_reading;    /* the thread delivers to a mux */
   mtimer_t               sf_monitor_timer;
-  mtimer_t               sf_close_timer;  /* the radio is closed when no mux follows */
-  uint32_t               sf_centre;     /* where the radio is tuned */
-  int                    sf_looks;      /* of the monitor at this mux */
   int                    sf_scan_looks; /* of the monitor in its scan, 0 = none */
   uint64_t               sf_scan_bytes; /* delivered as its scan started */
 
@@ -82,7 +96,7 @@ struct sdr_frontend
   int                    sf_clipped;    /* of 10000 samples, at the limits of the converter */
   int                    sf_gain_index; /* the gain the level control chose, -1: none */
   int                    sf_gain_now;   /* in tenths of a dB, SDR_GAIN_UNKNOWN */
-  int                    sf_failed;     /* the radio stopped delivering */
+  int                    sf_failed;     /* the radio could not be opened or stopped delivering */
 };
 
 extern const idclass_t sdr_device_class;
@@ -130,11 +144,12 @@ ssize_t sdr_source_read ( sdr_source_t *ss, uint8_t *buf, size_t len, int timeou
  * the E4000 and the FC001x have them) */
 #define SDR_GAIN_UNKNOWN INT_MIN
 /* the gains the tuner has (0: not known), rising with their index; one of
- * them set: what it is in tenths of a dB, SDR_GAIN_UNKNOWN where that is not
- * known (an rtl_tcp server with a tuner of other gains than librtlsdr has) */
+ * them set by its index */
 int sdr_source_gain_count ( const sdr_source_t *ss );
-int sdr_source_gain_set ( sdr_source_t *ss, int index );
-/* ... what the gain of an index is, in tenths of a dB, without setting it */
+void sdr_source_gain_set ( sdr_source_t *ss, int index );
+/* what the gain of an index is, in tenths of a dB; SDR_GAIN_UNKNOWN where
+ * that is not known (an rtl_tcp server with a tuner of other gains than
+ * librtlsdr has) */
 int sdr_source_gain_value ( const sdr_source_t *ss, int index );
 void sdr_source_close ( sdr_source_t *ss );
 /* A radio that stays open between muxes (a scan of a band tunes one after

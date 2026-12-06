@@ -21,6 +21,7 @@
 #include "input.h"
 #include "queue.h"
 #include "settings.h"
+#include "filebundle.h"
 #include "mpegts_dvb.h"
 #include "linuxdvb/linuxdvb_private.h"
 #include "dvb_charset.h"
@@ -45,6 +46,12 @@ dvb_network_class_delete ( idnode_t *in )
 {
   mpegts_network_t *mn = (mpegts_network_t*)in;
   char ubuf[UUID_HEX_SIZE];
+
+#if ENABLE_LINUXDVB_NEUMO
+  /* a blindscan of it ends (it would hold its tuner to the end, then save
+   * its result under the directory removed here) */
+  linuxdvb_blindscan_network_gone(mn);
+#endif
 
   /* remove config */
   hts_settings_remove("input/dvb/networks/%s",
@@ -1523,10 +1530,11 @@ static const idclass_t * dvb_mux_classes[] = {
 
 void dvb_network_init ( void )
 {
-  htsmsg_t *c, *e;
-  htsmsg_field_t *f;
-  const char *s;
-  int i;
+  htsmsg_t *e;
+  fb_dirent **namelist = NULL;
+  const char *s, *name;
+  char path[PATH_MAX];
+  int i, j, n;
 
   /* Load list of mux charset global overrides */
   dvb_charset_init();
@@ -1540,24 +1548,35 @@ void dvb_network_init ( void )
     mpegts_network_register_builder(dvb_network_classes[i],
                                     dvb_network_builder);
 
-  /* Load settings */
-  if (!(c = hts_settings_load_r(1, "input/dvb/networks")))
+  /* Load settings: the config of each network only - its directory has
+   * more (the result of its last blindscan with all spectra), which
+   * hts_settings_load_r() would read and keep until all networks are
+   * made */
+  if (hts_settings_buildpath(path, sizeof(path), "input/dvb/networks") ||
+      (n = fb_scandir(path, &namelist)) < 0)
     return;
 
-  HTSMSG_FOREACH(f, c) {
-    if (!(e = htsmsg_get_map_by_field(f)))  continue;
-    if (!(e = htsmsg_get_map(e, "config"))) continue;
-    if (!(s = htsmsg_get_str(e, "class")))  continue;
-    for (i = 0; i < ARRAY_SIZE(dvb_network_classes); i++) {
-      if (strcmp(s, "dvb_network_atsc") == 0)
-        s = "dvb_network_atsc_t";
-      if(!strcmp(dvb_network_classes[i]->ic_class, s)) {
-        dvb_network_create0(htsmsg_field_name(f), dvb_network_classes[i], e);
-        break;
+  for (j = 0; j < n; j++) {
+    name = namelist[j]->name;
+    if (name[0] == '.' || name[0] == '\0' || name[strlen(name) - 1] == '~' ||
+        !(e = hts_settings_load("input/dvb/networks/%s/config", name))) {
+      free(namelist[j]);
+      continue;
+    }
+    if ((s = htsmsg_get_str(e, "class")) != NULL) {
+      for (i = 0; i < ARRAY_SIZE(dvb_network_classes); i++) {
+        if (strcmp(s, "dvb_network_atsc") == 0)
+          s = "dvb_network_atsc_t";
+        if(!strcmp(dvb_network_classes[i]->ic_class, s)) {
+          dvb_network_create0(name, dvb_network_classes[i], e);
+          break;
+        }
       }
     }
+    htsmsg_destroy(e);
+    free(namelist[j]);
   }
-  htsmsg_destroy(c);
+  free(namelist);
 }
 
 void dvb_network_done ( void )

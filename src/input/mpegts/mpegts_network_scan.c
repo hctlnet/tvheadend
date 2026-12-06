@@ -379,6 +379,13 @@ mpegts_network_scan_mux_done0
   result = mpegts_probe_scan_result(mm, result);
 #endif
 
+#if ENABLE_MPEGTS_DVB
+  /* a tune asked for from a blindscan: its result goes back to it */
+  if (result != MM_SCAN_NONE && idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
+      ((dvb_mux_t *)mm)->lm_blindscan_tune)
+    dvb_mux_blindscan_done((dvb_mux_t *)mm, result);
+#endif
+
   if (result == MM_SCAN_OK || result == MM_SCAN_PARTIAL) {
     mm->mm_scan_last_seen = gclk();
     if (mm->mm_scan_first == 0)

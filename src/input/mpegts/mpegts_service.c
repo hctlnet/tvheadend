@@ -575,8 +575,11 @@ mpegts_service_start(service_t *t, int instance, int weight, int flags)
   if (mmi == NULL)
     return SM_CODE_UNDEFINED_ERROR;
 
-  /* Start Mux */
+  /* Start Mux (the flags are those of the subscription the mux starts
+   * for: one that joins it running does not change them) */
   mmi->mmi_start_weight = weight;
+  if (m->mm_active == NULL)
+    mmi->mmi_start_flags = flags;
   r = mpegts_mux_instance_start(&mmi, t, weight);
 
   /* Start */

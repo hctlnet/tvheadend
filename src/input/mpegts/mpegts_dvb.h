@@ -93,12 +93,31 @@ typedef struct dvb_mux
   int            lm_sdr_window;
 
   /*
+   * A tune asked for from a blindscan (linuxdvb_blindscan_tune(), not
+   * saved): its next scan tunes blind within lm_blindscan_range (kHz) and
+   * takes frequency and parameters from the demodulator.
+   * DVB_MUX_BLINDSCAN_NEW: the blindscan created it, a failed scan deletes
+   * it again
+   * DVB_MUX_BLINDSCAN_LOCKED: the demodulator locked a carrier for it (a
+   * failed scan then had no data, else no lock)
+   */
+  int      lm_blindscan_tune;
+  uint32_t lm_blindscan_range;
+
+  /*
    * Frequencies for Mapping
    */
   uint32_t mm_dvb_satip_dvbt_freq;
   uint32_t mm_dvb_satip_dvbc_freq;
   uint32_t mm_dvb_satip_dvbs_freq;
 } dvb_mux_t;
+
+#define DVB_MUX_BLINDSCAN_TUNE 1
+#define DVB_MUX_BLINDSCAN_NEW  2
+#define DVB_MUX_BLINDSCAN_LOCKED 4
+
+/* the scan of a blindscan tune ended (mpegts_network_scan_mux_done0) */
+void dvb_mux_blindscan_done ( dvb_mux_t *lm, int result );
 
 /*
  * Network
@@ -156,6 +175,7 @@ void dvb_network_scan_failed ( mpegts_mux_t *mm );
 /*
  *
  */
+extern const idclass_t dvb_mux_class;
 extern const idclass_t dvb_mux_dvbt_class;
 extern const idclass_t dvb_mux_dvbc_class;
 extern const idclass_t dvb_mux_dvbs_class;

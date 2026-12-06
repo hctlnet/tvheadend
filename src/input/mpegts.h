@@ -749,6 +749,7 @@ struct mpegts_mux_instance
   mpegts_input_t *mmi_input;
 
   int             mmi_start_weight;
+  int             mmi_start_flags;   /* the flags of the subscription it was started for */
   int             mmi_tune_failed;
 
   void           *mmi_submux;   /* running on the sub-mux input */
@@ -1036,6 +1037,19 @@ static inline int mpegts_mux_release ( mpegts_mux_t *mm )
 void mpegts_mux_save ( mpegts_mux_t *mm, htsmsg_t *c, int refs );
 
 void mpegts_mux_tuning_error( const char *mux_uuid, mpegts_mux_instance_t *mmi_match );
+
+/* the tune of the mux comes secs later than its grace time had it: the
+ * services, whole-mux subscriptions and the scan on it wait that longer */
+void mpegts_mux_grace_extend( mpegts_mux_t *mm, int secs );
+
+/* the tune of the mux failed after its start had returned (a DiSEqC device
+ * that answers later, an RF input that stayed busy), as a failed start: a
+ * scan of it fails; with only work of one try left on it (SUBSCRIPTION_ONESHOT:
+ * an EPG grab, a keep, a probe) the mux stops (SM_CODE_TUNING_FAILED) - that
+ * work takes no other tuner and held this one until its own timeout, an EPG
+ * grab up to the OTA timeout. The other subscriptions are told by the input
+ * (TSS_TUNING) and take another tuner */
+void mpegts_mux_tune_failed( mpegts_mux_t *mm );
 
 mpegts_mux_instance_t *mpegts_mux_instance_create0
   ( mpegts_mux_instance_t *mmi, const idclass_t *class, const char *uuid,

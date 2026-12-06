@@ -28,6 +28,8 @@
 
 /* a read of the radio: 32 ms of samples */
 #define SDR_READ_SIZE 131072
+#define SDR_READ_WAIT  100     /* ms: the thread looks for a new order this often while it reads */
+#define SDR_IDLE_CLOSE 5       /* s: a stick without a mux stays open this long */
 
 /*
  * The level, with the automatic gain (the gain control of the tuner itself
@@ -205,12 +207,14 @@ sdr_frontend_packet ( void *opaque, const uint8_t *ts, size_t len )
   sbuf_append(opaque, ts, len);
 }
 
-static void *
-sdr_frontend_input_thread ( void *aux )
+/* the samples of the radio for a mux, until the next order (or the radio
+ * fails: -1) */
+static int
+sdr_frontend_read
+  ( sdr_frontend_t *sf, sdr_source_t *src, mpegts_mux_instance_t *mmi,
+    uint32_t centre, int gain, int order )
 {
-  sdr_frontend_t *sf = aux;
-  mpegts_mux_instance_t *mmi = sf->sf_mmi;
-  const decap_iq_t iq = { .centre_hz = sf->sf_centre, .rate = SDR_SAMPLE_RATE,
+  const decap_iq_t iq = { .centre_hz = centre, .rate = SDR_SAMPLE_RATE,
                           .format = DECAP_IQ_CU8 };
   decap_iq_packer_t *packer;
   sdr_level_t lv = { 0, 0, 0, 0 };
@@ -227,17 +231,18 @@ sdr_frontend_input_thread ( void *aux )
   sdr_agc_t agc;
   double rms;
   int index;
+  int failed = 0;
 
   sbuf_init(&sb);
   packer = decap_iq_packer_create(&iq, sdr_frontend_packet, &sb);
   /* (the open or the retune set the highest gain; a gain set by hand is
    * not controlled) */
-  sdr_agc_init(&agc, sf->sf_gain > 0 ? 0 : sdr_source_gain_count(sf->sf_source),
-               sdr_frontend_gain_value, sf->sf_source);
+  sdr_agc_init(&agc, gain > 0 ? 0 : sdr_source_gain_count(src),
+               sdr_frontend_gain_value, src);
 
   /* (out of memory: it delivers nothing, the monitor says so) */
-  while (buf != NULL && packer != NULL && atomic_get(&sf->sf_running)) {
-    r = sdr_source_read(sf->sf_source, buf + have, SDR_READ_SIZE, 500, &lost);
+  while (buf != NULL && packer != NULL && atomic_get(&sf->sf_order) == order) {
+    r = sdr_source_read(src, buf + have, SDR_READ_SIZE, SDR_READ_WAIT, &lost);
     if (lost) {
       /* samples were lost before these: the stages get the jump in the
        * count of the samples. A byte of a pair waiting before is lost with
@@ -259,9 +264,7 @@ sdr_frontend_input_thread ( void *aux )
       odd = 0;
     }
     if (r < 0) {
-      tvh_mutex_lock(&sf->sf_stats_lock);
-      sf->sf_failed = 1;
-      tvh_mutex_unlock(&sf->sf_stats_lock);
+      failed = 1;
       break;
     }
     have += r;
@@ -276,7 +279,7 @@ sdr_frontend_input_thread ( void *aux )
       clip = (double)lv.clipped / (double)lv.count;
       index = agc.index;
       if (sdr_agc_judge(&agc, rms, level, clip) != index)
-        sdr_source_gain_set(sf->sf_source, agc.index);
+        sdr_source_gain_set(src, agc.index);
       memset(&lv, 0, sizeof(lv));
       tvh_mutex_lock(&sf->sf_stats_lock);
       sf->sf_level = level;
@@ -299,15 +302,121 @@ sdr_frontend_input_thread ( void *aux )
     have -= n;
   }
 
-  if (buf == NULL || packer == NULL) {
-    tvh_mutex_lock(&sf->sf_stats_lock);
-    sf->sf_failed = 1;
-    tvh_mutex_unlock(&sf->sf_stats_lock);
-  }
+  if (buf == NULL || packer == NULL)
+    failed = 1;
   if (packer)
     decap_iq_packer_destroy(packer);
   sbuf_free(&sb);
   free(buf);
+  return failed ? -1 : 0;
+}
+
+static void
+sdr_frontend_set_failed ( sdr_frontend_t *sf, int order )
+{
+  /* (not for a mux that was stopped meanwhile: the next start begins
+   * with a clean state, under the same lock) */
+  tvh_mutex_lock(&sf->sf_stats_lock);
+  if (atomic_get(&sf->sf_order) == order)
+    sf->sf_failed = 1;
+  tvh_mutex_unlock(&sf->sf_stats_lock);
+}
+
+/*
+ * The thread of a frontend. It waits for an order (sf_work_lock) and then
+ * works with no lock held: for a mux it retunes the radio that is open or
+ * opens it, and reads until the next order; without a mux a stick stays
+ * open for SDR_IDLE_CLOSE seconds, for the mux that may follow at once (a
+ * scan: to open it takes most of a second), and is closed then. What fails
+ * is told by sf_failed; the monitor ends the tune.
+ */
+static void *
+sdr_frontend_thread ( void *aux )
+{
+  sdr_frontend_t *sf = aux;
+  sdr_device_t *sd = sf->sf_device;
+  sdr_source_t *src = NULL;
+  mpegts_mux_instance_t *mmi;
+  int64_t close_at = 0;
+  uint32_t freq;
+  int order = 0, gain, ppm, direct, r;
+  char name[256], err[256];
+
+  tvh_mutex_lock(&sf->sf_work_lock);
+  for (;;) {
+    while (!sf->sf_quit && atomic_get(&sf->sf_order) == order) {
+      if (src == NULL) {
+        tvh_cond_wait(&sf->sf_work_cond, &sf->sf_work_lock);
+      } else if (tvh_cond_timedwait(&sf->sf_work_cond, &sf->sf_work_lock, close_at) == ETIMEDOUT &&
+                 !sf->sf_quit && atomic_get(&sf->sf_order) == order) {
+        /* no mux followed the last: the radio is closed */
+        tvh_mutex_unlock(&sf->sf_work_lock);
+        sdr_source_close(src);
+        src = NULL;
+        tvh_mutex_lock(&sf->sf_work_lock);
+      }
+    }
+    if (sf->sf_quit)
+      break;
+    order  = atomic_get(&sf->sf_order);
+    mmi    = sf->sf_mmi;
+    freq   = sf->sf_centre;
+    gain   = sf->sf_o_gain;
+    ppm    = sf->sf_o_ppm;
+    direct = sf->sf_o_direct;
+    strlcpy(name, sf->sf_o_name, sizeof(name));
+    tvh_mutex_unlock(&sf->sf_work_lock);
+
+    if (mmi == NULL) {
+      /* stopped: an rtl_tcp radio is connected anew for every mux */
+      if (src && sdr_source_idle(src)) {
+        sdr_source_close(src);
+        src = NULL;
+      }
+      close_at = mclk() + sec2mono(SDR_IDLE_CLOSE);
+      tvh_mutex_lock(&sf->sf_work_lock);
+      continue;
+    }
+
+    if (src && sdr_source_retune(src, freq, gain, ppm, direct)) {
+      sdr_source_close(src);
+      src = NULL;
+    }
+    if (src == NULL) {
+      err[0] = '\0';
+      src = sdr_source_open(sd, freq, gain, ppm, direct, err, sizeof(err));
+      tvh_mutex_lock(&sf->sf_stats_lock);
+      sd->sd_tcp_retry = src == NULL && sd->sd_tcp ? mclk() + sec2mono(SDR_TCP_RETRY) : 0;
+      tvh_mutex_unlock(&sf->sf_stats_lock);
+      if (src == NULL) {
+        tvherror(LS_SDR, "%s - %s", name, err);
+        sdr_frontend_set_failed(sf, order);
+        tvh_mutex_lock(&sf->sf_work_lock);
+        continue;
+      }
+    }
+
+    /* read, unless the next order came while the radio was opened: the
+     * stop of a mux waits for sf_reading to end, and for nothing else */
+    tvh_mutex_lock(&sf->sf_work_lock);
+    if (sf->sf_quit || atomic_get(&sf->sf_order) != order)
+      continue;
+    sf->sf_reading = 1;
+    tvh_mutex_unlock(&sf->sf_work_lock);
+    r = sdr_frontend_read(sf, src, mmi, freq, gain, order);
+    if (r) {
+      /* the radio delivers no more: closed, the next mux opens it anew */
+      sdr_frontend_set_failed(sf, order);
+      sdr_source_close(src);
+      src = NULL;
+    }
+    tvh_mutex_lock(&sf->sf_work_lock);
+    sf->sf_reading = 0;
+    tvh_cond_signal(&sf->sf_done_cond, 1);
+    close_at = mclk() + sec2mono(SDR_IDLE_CLOSE);
+  }
+  tvh_mutex_unlock(&sf->sf_work_lock);
+  sdr_source_close(src);
   return NULL;
 }
 
@@ -326,12 +435,11 @@ sdr_frontend_monitor_cb ( void *aux )
   char buf[256];
   char gbuf[48] = "";
 
-  if (mmi == NULL || !sf->sf_thread_started)
+  if (mmi == NULL || sf->sf_mmi == NULL)
     return;
   mm = mmi->mmi_mux;
   mtimer_arm_rel(&sf->sf_monitor_timer, sdr_frontend_monitor_cb, sf,
                  mm->mm_scan_state == MM_SCAN_STATE_ACTIVE ? ms2mono(250) : sec2mono(1));
-  sf->sf_looks++;
 
   tvh_mutex_lock(&sf->sf_stats_lock);
   bytes = sf->sf_bytes;
@@ -344,8 +452,16 @@ sdr_frontend_monitor_cb ( void *aux )
   tvh_mutex_unlock(&sf->sf_stats_lock);
 
   sf->mi_display_name((mpegts_input_t *)sf, buf, sizeof(buf));
-  if (failed == 1)
-    tvherror(LS_SDR, "%s - the radio delivers no more samples", buf);
+  if (failed == 1) {
+    /* the radio could not be opened (the thread said why) or stopped
+     * delivering: as a tune that fails after its start - the subscriptions
+     * of the mux take another tuner, a scan of it fails, the work of one
+     * try on it ends. The mux may stop with that: nothing after it */
+    tvherror(LS_SDR, "%s - the radio delivers no samples", buf);
+    sf->mi_error((mpegts_input_t *)sf, mm, TSS_TUNING);
+    mpegts_mux_tune_failed(mm);
+    return;
+  }
   if (tvhtrace_enabled()) {
     if (gain_now != SDR_GAIN_UNKNOWN)
       snprintf(gbuf, sizeof(gbuf), ", gain %.1f dB", gain_now / 10.0);
@@ -414,18 +530,6 @@ sdr_frontend_network_list ( mpegts_input_t *mi )
   return dvb_network_list_by_fe_type(DVB_TYPE_SDR);
 }
 
-/* no mux followed the last: the radio is closed */
-static void
-sdr_frontend_close_cb ( void *aux )
-{
-  sdr_frontend_t *sf = aux;
-
-  if (sf->sf_thread_started)
-    return;
-  sdr_source_close(sf->sf_source);
-  sf->sf_source = NULL;
-}
-
 static void
 sdr_frontend_stop_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi )
 {
@@ -436,20 +540,17 @@ sdr_frontend_stop_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi )
   tvhdebug(LS_SDR, "%s - stopping %s", buf, mmi->mmi_mux->mm_nicename);
 
   mtimer_disarm(&sf->sf_monitor_timer);
-  if (sf->sf_thread_started) {
-    atomic_set(&sf->sf_running, 0);
-    pthread_join(sf->sf_thread, NULL);
-    sf->sf_thread_started = 0;
-  }
+  /* the order to the thread; it must not deliver to the mux after this
+   * returns. While it reads it sees the order within SDR_READ_WAIT; while
+   * it opens the radio (seconds) it delivers nothing, and will not start
+   * to. What becomes of the radio is its business */
+  tvh_mutex_lock(&sf->sf_work_lock);
   sf->sf_mmi = NULL;
-  /* a stick stays open for the mux that may follow at once (a scan): to
-   * open it takes most of a second */
-  if (sf->sf_source && sdr_source_idle(sf->sf_source) == 0) {
-    mtimer_arm_rel(&sf->sf_close_timer, sdr_frontend_close_cb, sf, sec2mono(5));
-  } else {
-    sdr_source_close(sf->sf_source);
-    sf->sf_source = NULL;
-  }
+  atomic_add(&sf->sf_order, 1);
+  tvh_cond_signal(&sf->sf_work_cond, 0);
+  while (sf->sf_reading)
+    tvh_cond_wait(&sf->sf_done_cond, &sf->sf_work_lock);
+  tvh_mutex_unlock(&sf->sf_work_lock);
 }
 
 static int
@@ -459,9 +560,8 @@ sdr_frontend_start_mux
   sdr_frontend_t *sf = (sdr_frontend_t *)mi;
   mpegts_mux_t *mm = mmi->mmi_mux;
   char buf[256];
-  char err[256] = "";
   uint32_t freq;
-  int direct;
+  int64_t retry;
 
   mi->mi_display_name(mi, buf, sizeof(buf));
   if (!idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class)) {
@@ -471,53 +571,47 @@ sdr_frontend_start_mux
   freq = ((dvb_mux_t *)mm)->lm_tuning.dmc_fe_freq;
   tvhdebug(LS_SDR, "%s - starting %s (%u Hz)", buf, mm->mm_nicename, freq);
 
-  /* below what the tuner reaches the converter samples the antenna itself */
-  direct = freq < SDR_DIRECT_BELOW ? (sf->sf_hf_input == 1 ? 1 : 2) : 0;
-  sf->sf_centre = freq;
-  mtimer_disarm(&sf->sf_close_timer);
-  if (sf->sf_source && sdr_source_retune(sf->sf_source, freq, sf->sf_gain, sf->sf_ppm, direct)) {
-    sdr_source_close(sf->sf_source);
-    sf->sf_source = NULL;
-  }
-  /* an rtl_tcp server that did not answer is not asked again at once:
-   * the open waits with global_lock held, and a scan tunes all windows
-   * of the network one after the other */
-  if (sf->sf_source == NULL && sf->sf_device->sd_tcp &&
-      sf->sf_device->sd_tcp_retry > mclk()) {
+  /* an rtl_tcp server that did not answer is not asked again at once: a
+   * scan tunes all windows of the network one after the other, and each
+   * would wait for it */
+  tvh_mutex_lock(&sf->sf_stats_lock);
+  retry = sf->sf_device->sd_tcp ? sf->sf_device->sd_tcp_retry : 0;
+  tvh_mutex_unlock(&sf->sf_stats_lock);
+  if (retry > mclk()) {
     tvherror(LS_SDR, "%s - the rtl_tcp server did not answer, next try in %"PRId64" s",
-             buf, mono2sec(sf->sf_device->sd_tcp_retry - mclk()) + 1);
+             buf, mono2sec(retry - mclk()) + 1);
     return SM_CODE_TUNING_FAILED;
   }
-  if (sf->sf_source == NULL)
-    sf->sf_source = sdr_source_open(sf->sf_device, freq, sf->sf_gain, sf->sf_ppm, direct, err, sizeof(err));
-  if (sf->sf_source == NULL) {
-    if (sf->sf_device->sd_tcp)
-      sf->sf_device->sd_tcp_retry = mclk() + sec2mono(SDR_TCP_RETRY);
-    tvherror(LS_SDR, "%s - %s", buf, err);
-    return SM_CODE_TUNING_FAILED;
-  }
-  sf->sf_device->sd_tcp_retry = 0;
 
+  if (!sf->sf_thread_started) {
+    if (tvh_thread_create(&sf->sf_thread, NULL, sdr_frontend_thread, sf, "sdr-front")) {
+      tvherror(LS_SDR, "%s - no thread for %s", buf, mm->mm_nicename);
+      return SM_CODE_TUNING_FAILED;
+    }
+    sf->sf_thread_started = 1;
+  }
+
+  /* the order to the thread: it retunes the radio or opens it. A failure
+   * comes later, through the monitor */
+  tvh_mutex_lock(&sf->sf_work_lock);
   tvh_mutex_lock(&sf->sf_stats_lock);
   sf->sf_bytes = 0;
   sf->sf_level = sf->sf_clipped = sf->sf_failed = 0;
   sf->sf_gain_index = -1;
   sf->sf_gain_now = SDR_GAIN_UNKNOWN;
+  atomic_add(&sf->sf_order, 1);
   tvh_mutex_unlock(&sf->sf_stats_lock);
-  sf->sf_looks = 0;
   sf->sf_scan_looks = 0;
+  sf->sf_mmi      = mmi;
+  sf->sf_centre   = freq;
+  sf->sf_o_gain   = sf->sf_gain;
+  sf->sf_o_ppm    = sf->sf_ppm;
+  strlcpy(sf->sf_o_name, buf, sizeof(sf->sf_o_name));
+  /* below what the tuner reaches the converter samples the antenna itself */
+  sf->sf_o_direct = freq < SDR_DIRECT_BELOW ? (sf->sf_hf_input == 1 ? 1 : 2) : 0;
+  tvh_cond_signal(&sf->sf_work_cond, 0);
+  tvh_mutex_unlock(&sf->sf_work_lock);
 
-  sf->sf_mmi = mmi;
-  atomic_set(&sf->sf_running, 1);
-  if (tvh_thread_create(&sf->sf_thread, NULL, sdr_frontend_input_thread, sf, "sdr-front")) {
-    tvherror(LS_SDR, "%s - no thread for %s", buf, mm->mm_nicename);
-    atomic_set(&sf->sf_running, 0);
-    sf->sf_mmi = NULL;
-    sdr_source_close(sf->sf_source);
-    sf->sf_source = NULL;
-    return SM_CODE_TUNING_FAILED;
-  }
-  sf->sf_thread_started = 1;
   mtimer_arm_rel(&sf->sf_monitor_timer, sdr_frontend_monitor_cb, sf, ms2mono(250));
   return 0;
 }
@@ -603,10 +697,20 @@ sdr_frontend_delete ( sdr_frontend_t *sf )
 
   mpegts_input_stop_all((mpegts_input_t *)sf);
   mtimer_disarm(&sf->sf_monitor_timer);
-  mtimer_disarm(&sf->sf_close_timer);
-  sdr_source_close(sf->sf_source);
-  sf->sf_source = NULL;
+  /* the thread ends and closes the radio. (It is not waited for anywhere
+   * else; here it may take the seconds of an open that just runs) */
+  if (sf->sf_thread_started) {
+    tvh_mutex_lock(&sf->sf_work_lock);
+    sf->sf_quit = 1;
+    tvh_cond_signal(&sf->sf_work_cond, 0);
+    tvh_mutex_unlock(&sf->sf_work_lock);
+    pthread_join(sf->sf_thread, NULL);
+    sf->sf_thread_started = 0;
+  }
   sf->sf_device->sd_frontend = NULL;
+  tvh_cond_destroy(&sf->sf_work_cond);
+  tvh_cond_destroy(&sf->sf_done_cond);
+  tvh_mutex_destroy(&sf->sf_work_lock);
   tvh_mutex_destroy(&sf->sf_stats_lock);
   mpegts_input_delete((mpegts_input_t *)sf, 0);
 }
@@ -630,6 +734,9 @@ sdr_frontend_create ( sdr_device_t *sd, htsmsg_t *conf )
   if (!mpegts_input_create0((mpegts_input_t *)sf, &sdr_frontend_class, uuid, conf))
     return NULL;
   tvh_mutex_init(&sf->sf_stats_lock, NULL);
+  tvh_mutex_init(&sf->sf_work_lock, NULL);
+  tvh_cond_init(&sf->sf_work_cond, 1);
+  tvh_cond_init(&sf->sf_done_cond, 1);
 
   if (!sf->mi_name) {
     snprintf(name, sizeof(name), "%s radio", sd->sd_name);

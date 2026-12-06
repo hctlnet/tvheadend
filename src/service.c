@@ -391,6 +391,41 @@ service_start(service_t *t, int instance, int weight, int flags,
 }
 
 
+/*
+ * The wait for the first packets of a service (its grace time) gets longer
+ * by secs, unless they came or the wait is over (global_lock). Its
+ * subscriptions hear the new time as they heard the first one (SMT_GRACE,
+ * subscription_link_service): each its postpone and the grace time of the
+ * service, the time from its start the start may take in all. A client
+ * that waits for the start with a time of its own - an HTTP stream gives
+ * up after the grace time it was told - waits as long
+ */
+void
+service_grace_extend(service_t *t, int secs)
+{
+  th_subscription_t *s;
+  int64_t left;
+  int packets;
+
+  lock_assert(&global_lock);
+  if (secs <= 0 || !mtimer_armed(&t->s_receive_timer))
+    return;
+  tvh_mutex_lock(&t->s_stream_mutex);
+  packets = (t->s_streaming_status & TSS_PACKETS) != 0;
+  tvh_mutex_unlock(&t->s_stream_mutex);
+  if (packets)
+    return;
+  left = t->s_receive_timer.mti_expire - mclk();
+  mtimer_arm_rel(&t->s_receive_timer, service_data_timeout, t,
+                 (left > 0 ? left : 0) + sec2mono(secs));
+  t->s_grace_delay += secs;
+  tvh_mutex_lock(&t->s_stream_mutex);
+  LIST_FOREACH(s, &t->s_subscriptions, ths_service_link)
+    streaming_target_deliver(&s->ths_input,
+                             streaming_msg_create_code(SMT_GRACE, s->ths_postpone + t->s_grace_delay));
+  tvh_mutex_unlock(&t->s_stream_mutex);
+}
+
 /**
  * Video type of a service in the order of the preferred service video
  * type of the profiles: PROFILE_SVF_SD < _HD < _FHD < _UHD, _NONE unknown

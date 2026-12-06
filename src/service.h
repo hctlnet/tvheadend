@@ -482,6 +482,10 @@ streaming_start_t *service_build_streaming_start(service_t *t);
 
 void service_restart(service_t *t);
 
+/* its input starts secs later than its grace time had it (a polarizer told
+ * it once asked): the wait for its first packets is longer by that */
+void service_grace_extend(service_t *t, int secs);
+
 void service_restart_streams(service_t *t);
 
 void service_request_save(service_t *t);

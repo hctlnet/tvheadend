@@ -1575,13 +1575,27 @@ submux_input_display_name ( mpegts_input_t *mi, char *buf, size_t len )
   snprintf(buf, len, "Sub-mux");
 }
 
+static th_subscription_t *
+submux_subscribe0 ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *svc,
+                    int weight, int flags, int *error );
+
 /* the subscription on the parent, for the PIDs the chain needs. It starts
  * now (ONESHOT: as a new one it would wait for the next run of the
  * scheduler), then it is one like the others: it moves to another tuner
  * when it loses its own */
 static th_subscription_t *
 submux_subscribe ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *svc,
-                   int weight, int *error )
+                   int weight, int flags, int *error )
+{
+  th_subscription_t *ths;
+
+  ths = submux_subscribe0(sm, parent, svc, weight, flags, error);
+  return ths;
+}
+
+static th_subscription_t *
+submux_subscribe0 ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *svc,
+                    int weight, int flags, int *error )
 {
   th_subscription_t *ths;
   mpegts_service_t *ms;
@@ -1596,11 +1610,13 @@ submux_subscribe ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *
   if (svc)
     ths = subscription_create_from_service(&sm->sm_prch, NULL, weight, "sub-mux",
                                            SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT |
-                                           SUBSCRIPTION_CONTACCESS,
+                                           SUBSCRIPTION_CONTACCESS |
+                                           (flags & SUBMUX_CLIENT_FLAGS),
                                            NULL, NULL, sm->sm_name, error);
   else
     ths = subscription_create_from_mux(&sm->sm_prch, NULL, weight, "sub-mux",
-                                       SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT,
+                                       SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT |
+                                       (flags & SUBMUX_CLIENT_FLAGS),
                                        NULL, NULL, sm->sm_name, error);
   if (ths == NULL)
     return NULL;
@@ -1698,7 +1714,10 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
   submux_pids_update(mmi);
   tvh_mutex_unlock(&mi->mi_output_lock);
   svc = submux_parent_service(sm, mm, parent);
-  sm->sm_sub = submux_subscribe(sm, parent, svc, weight > 0 ? weight : 10, &error);
+  /* (with the flags of the client it starts for: the inputs keep tuners
+   * from the EPG and the scans by them, and give streaming its priority) */
+  sm->sm_sub = submux_subscribe(sm, parent, svc, weight > 0 ? weight : 10,
+                                mmi->mmi_start_flags, &error);
   if (sm->sm_sub == NULL) {
     tvhdebug(LS_DECAP, "%s - cannot subscribe to its parent %s (%s)", mm->mm_nicename,
              parent->mm_nicename, streaming_code2txt(error ?: SM_CODE_TUNING_FAILED));

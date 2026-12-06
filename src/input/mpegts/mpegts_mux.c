@@ -1897,6 +1897,68 @@ mpegts_mux_find_subscription_by_name
 }
 
 void
+mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
+{
+  mpegts_service_t *s;
+  th_subscription_t *ths;
+  int64_t left;
+
+  lock_assert(&global_lock);
+  if (secs <= 0)
+    return;
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    service_grace_extend((service_t *)s, secs);
+  LIST_FOREACH(ths, &mm->mm_raw_subs, ths_mux_link)
+    if (ths->ths_raw_service)
+      service_grace_extend(ths->ths_raw_service, secs);
+  if (mtimer_armed(&mm->mm_scan_timeout)) {
+    left = mm->mm_scan_timeout.mti_expire - mclk();
+    mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm,
+                   (left > 0 ? left : 0) + sec2mono(secs));
+  }
+}
+
+/* a subscription on the mux that is not of one try (SUBSCRIPTION_ONESHOT) */
+static int
+mpegts_mux_has_lasting_subscription ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi = mm->mm_active->mmi_input;
+  service_t *t;
+  th_subscription_t *s;
+  int r = 0;
+
+  tvh_mutex_lock(&mi->mi_output_lock);
+  LIST_FOREACH(t, &mm->mm_transports, s_active_link)
+    LIST_FOREACH(s, &t->s_subscriptions, ths_service_link)
+      if ((s->ths_flags & SUBSCRIPTION_ONESHOT) == 0)
+        r = 1;
+  tvh_mutex_unlock(&mi->mi_output_lock);
+  return r;
+}
+
+void
+mpegts_mux_tune_failed ( mpegts_mux_t *mm )
+{
+  lock_assert(&global_lock);
+  if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE) {
+    tvhinfo(LS_MPEGTS, "%s - tuning failed after the start: its scan ends", mm->mm_nicename);
+    mpegts_mux_scan_done(mm, mm->mm_nicename, 0);
+  }
+  /* (the scan was the last subscription: the mux stopped) */
+  if (mm->mm_active == NULL || mm->mm_active->mmi_input == NULL)
+    return;
+  /* a subscription that takes another tuner (TSS_TUNING) and marks this
+   * instance failed: the mux stops when it left */
+  if (mpegts_mux_has_lasting_subscription(mm))
+    return;
+  /* only work of one try: the mux stops, with the tuning failed (an EPG
+   * grab takes it as a failed start, not as stolen - that grabs again at
+   * once) */
+  tvhinfo(LS_MPEGTS, "%s - tuning failed after the start: the mux stops", mm->mm_nicename);
+  mpegts_mux_stop(mm, 1, SM_CODE_TUNING_FAILED);
+}
+
+void
 mpegts_mux_tuning_error ( const char *mux_uuid, mpegts_mux_instance_t *mmi_match )
 {
   mpegts_mux_t *mm;
