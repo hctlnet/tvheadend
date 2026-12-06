@@ -428,6 +428,31 @@ dvb_mux_dvbs_class_delsys_enum (void *o, const char *lang)
   return list;
 }
 
+/* the stream type of MATYPE-1 (bits 7-6) */
+static const char *
+dvb_matype_stream_type ( int matype )
+{
+  switch ((matype >> 6) & 3) {
+  case 3: return "TS";
+  case 2: return "GSE-HEM";
+  default: return "generic";
+  }
+}
+
+static const void *
+dvb_mux_dvbs_class_matype_get ( void *o )
+{
+  const dvb_mux_t *lm = o;
+
+  if (lm->lm_matype < 0)
+    prop_sbuf[0] = '\0';
+  else
+    snprintf(prop_sbuf, PROP_SBUF_LEN, "0x%02X (%s, %s)", lm->lm_matype,
+             lm->lm_matype & 0x20 ? "single stream" : "multistream",
+             dvb_matype_stream_type(lm->lm_matype));
+  return &prop_sbuf_ptr;
+}
+
 static const void *
 dvb_mux_dvbs_class_orbital_get ( void *o )
 {
@@ -541,6 +566,17 @@ const idclass_t dvb_mux_dvbs_class =
                      "driver puts them out."),
       .off      = offsetof(dvb_mux_t, lm_frames),
       .opts     = PO_EXPERT
+    },
+    {
+      .type     = PT_STR,
+      .id       = "matype",
+      .name     = N_("MATYPE"),
+      .desc     = N_("The MATYPE of the stream the tuner locked at this "
+                     "tune (DVB-S2): single or several input streams, a "
+                     "transport stream or not. A scan tunes a transponder "
+                     "for its BBFrames by it."),
+      .get      = dvb_mux_dvbs_class_matype_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
     },
     {
       .type     = PT_STR,
@@ -1320,6 +1356,7 @@ dvb_mux_create0
 
   /* Defaults */
   dvb_mux_conf_init((mpegts_network_t*)ln, &lm->lm_tuning, delsys);
+  lm->lm_matype = -1;
 
   /* Parent init and load config */
   if (!(mm = mpegts_mux_create0(mm, idc, uuid,

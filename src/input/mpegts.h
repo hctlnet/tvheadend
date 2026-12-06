@@ -728,6 +728,9 @@ struct mpegts_input
   int mi_idlescan;
   uint32_t mi_free_weight;
 
+  /* it tunes a DVB-S2 transponder for its BBFrames (dvb_mux_t lm_frames) */
+  int mi_frames;
+
   char *mi_linked;
 
   LIST_ENTRY(mpegts_input) mi_global_link;

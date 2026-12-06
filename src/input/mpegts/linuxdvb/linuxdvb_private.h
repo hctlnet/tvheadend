@@ -169,6 +169,7 @@ struct linuxdvb_frontend
   int8_t                    lfe_default_rf_input;   /* Default RF input */
   int                       lfe_supports_bbframes;  /* the driver puts out the BBFrames of a transponder */
   int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
+  int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
   int64_t                   lfe_card_id;            /* card_mac_address: the same for the demods of a card */
 
   /*

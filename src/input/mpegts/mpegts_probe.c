@@ -815,14 +815,87 @@ probe_found_any ( mpegts_mux_t *mm )
 }
 
 /*
- * The end of the scan of a mux. One whose tables could not be read is
- * readable all the same where the stages find something in it - BBFrames,
- * the samples of a radio, a TS of data alone. While its probe looks, the
- * result is left to it.
+ * A transponder that is tuned for its BBFrames from now on (MATYPE-1, EN
+ * 302 307-1 5.1.6): one with several input streams, or a single one that is
+ * no TS and gave no tables as it was tuned. The stages read what it carries
+ * from the frames - the input streams by bbf-ts and gse, whose probes look
+ * at the frame headers. Only a mux of the transponder itself (no input
+ * stream chosen), scanned on a tuner that delivers the frames, its MATYPE
+ * read at this tune.
+ */
+static int
+probe_frames_wanted ( mpegts_mux_t *mm, int result )
+{
+  const dvb_mux_t *lm = (dvb_mux_t *)mm;
+  const mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
+
+  if (mi == NULL || !mi->mi_frames || mpegts_mux_is_submux(mm) ||
+      !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) || lm->lm_frames ||
+      lm->lm_tuning.dmc_fe_stream_id != DVB_NO_STREAM_ID_FILTER || lm->lm_matype < 0)
+    return 0;
+  if (!(lm->lm_matype & 0x20))
+    return 1;
+  return (lm->lm_matype >> 6) != 3 && result == MM_SCAN_FAIL;
+}
+
+typedef struct probe_retune {
+  char uuid[UUID_HEX_SIZE];
+  int  weight;
+  int  flags;
+} probe_retune_t;
+
+/* tuned anew, for the frames, and scanned so */
+static void
+probe_retune_cb ( void *aux, int disarmed )
+{
+  probe_retune_t *rt = aux;
+  mpegts_mux_t *mm;
+
+  if (!disarmed) {
+    tvh_mutex_lock(&global_lock);
+    mm = mpegts_mux_find(rt->uuid);
+    if (mm != NULL) {
+      if (mm->mm_active)
+        mm->mm_stop(mm, 1, SM_CODE_SOURCE_RECONFIGURED);
+      mpegts_network_scan_queue_add(mm, rt->weight, rt->flags, 2);
+    }
+    tvh_mutex_unlock(&global_lock);
+  }
+  free(rt);
+}
+
+/*
+ * The end of the scan of a mux. A transponder whose MATYPE tells input
+ * streams, or a stream that is no TS, is tuned for its BBFrames from now on
+ * and scanned again: its result comes from that scan. One whose tables
+ * could not be read is readable all the same where the stages find
+ * something in it - BBFrames, the samples of a radio, a TS of data alone.
+ * While its probe looks, the result is left to it.
  */
 int
 mpegts_probe_scan_result ( mpegts_mux_t *mm, int result )
 {
+  probe_retune_t *rt;
+
+  if (probe_frames_wanted(mm, result)) {
+    dvb_mux_t *lm = (dvb_mux_t *)mm;
+    tvhinfo(LS_DECAP, "%s - MATYPE 0x%02X, %s: tuned for its BBFrames from now on",
+            mm->mm_nicename, lm->lm_matype,
+            !(lm->lm_matype & 0x20) ? "several input streams" : "a single stream that is no TS");
+    lm->lm_frames = 1;
+    idnode_changed(&mm->mm_id);
+    /* what the probe looks at is the TS of the tuner */
+    mtimer_disarm(&mm->mm_probe_scan_timer);
+    mm->mm_probe_scan_pending = 0;
+    mpegts_probe_stop(mm);
+    mm->mm_probe_scan_fail = 0;
+    rt = calloc(1, sizeof(*rt));
+    idnode_uuid_as_str(&mm->mm_id, rt->uuid);
+    rt->weight = mm->mm_scan_weight ?: SUBSCRIPTION_PRIO_SCAN_INIT;
+    rt->flags = mm->mm_scan_flags ?: SUBSCRIPTION_INITSCAN;
+    tasklet_arm_alloc(probe_retune_cb, rt);
+    return MM_SCAN_NONE;
+  }
   if (result != MM_SCAN_FAIL)
     return result;
   if (mm->mm_probe && mm->mm_probe->pr_apply) {

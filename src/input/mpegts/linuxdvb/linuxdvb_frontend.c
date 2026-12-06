@@ -1495,6 +1495,43 @@ ioctl_bad( linuxdvb_frontend_t *lfe, int bit )
   lfe->lfe_ioctls |= 1 << bit;
 }
 
+#if ENABLE_LINUXDVB_NEUMO
+/*
+ * The MATYPE of the stream the tuner locked (DVB-S2): read a few times
+ * after the lock, until the driver knows it. DVB-S has none (the driver may
+ * tell 0 for it).
+ */
+static void
+linuxdvb_frontend_matype ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+{
+  struct dtv_property props[2];
+  struct dtv_properties cmdseq = { .num = 2, .props = props };
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  int matype;
+
+  if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class)) {
+    lfe->lfe_matype_tries = 0;
+    return;
+  }
+  lfe->lfe_matype_tries--;
+  memset(props, 0, sizeof(props));
+  props[0].cmd = DTV_MATYPE;
+  props[1].cmd = DTV_DELIVERY_SYSTEM;
+  if (linuxdvb_fe_get_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &cmdseq))
+    return;
+  if (props[1].u.data != SYS_DVBS2) {
+    lfe->lfe_matype_tries = 0;
+    return;
+  }
+  matype = (int)props[0].u.data;
+  if (matype < 0 || matype > 0xff)
+    return;
+  lfe->lfe_matype_tries = 0;
+  lm->lm_matype = matype;
+  tvhdebug(LS_LINUXDVB, "%s - MATYPE 0x%02X", mm->mm_nicename, matype);
+}
+#endif
+
 static void
 linuxdvb_frontend_monitor ( void *aux )
 {
@@ -1636,6 +1673,11 @@ linuxdvb_frontend_monitor ( void *aux )
     lfe->lfe_monitor = mclk() + ms2mono(period);
   }
 
+
+#if ENABLE_LINUXDVB_NEUMO
+  if (lfe->lfe_locked && lfe->lfe_matype_tries > 0)
+    linuxdvb_frontend_matype(lfe, mm);
+#endif
 
   tvh_mutex_lock(&mmi->tii_stats_mutex);
 
@@ -2661,6 +2703,19 @@ linuxdvb_frontend_tune1
   lfe->mi_display_name((mpegts_input_t*)lfe, buf1, sizeof(buf1));
   tvhdebug(LS_LINUXDVB, "%s - starting %s", buf1, mmi->mmi_mux->mm_nicename);
 
+#if ENABLE_LINUXDVB_NEUMO
+  /* the MATYPE of this start of the mux, read after the lock; a retune of
+   * the same mux keeps it (a multistream transponder tuned for a TS gives
+   * none: the frontend retunes, the scan still needs it). Tuned for BBFrames
+   * the demodulator has the stream type forced to TS: not read then */
+  if (idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class)) {
+    dvb_mux_t *lm = (dvb_mux_t *)mmi->mmi_mux;
+    lm->lm_matype = -1;
+    lfe->lfe_matype_tries = lfe->lfe_supports_bbframes && !lm->lm_frames ? 20 : 0;
+  } else
+    lfe->lfe_matype_tries = 0;
+#endif
+
   /* Tune */
   tvhtrace(LS_LINUXDVB, "%s - tuning", buf1);
   rep = lfe->lfe_tune_repeats > 0 ? lfe->lfe_tune_repeats : 0;
@@ -2909,6 +2964,7 @@ linuxdvb_frontend_create
         lfe->lfe_num_rf_inputs = ext_info.num_rf_inputs;
         lfe->lfe_default_rf_input = ext_info.default_rf_input;
         lfe->lfe_supports_bbframes = ext_info.supports_bbframes;
+        lfe->mi_frames = lfe->lfe_supports_bbframes;
         tvhinfo(LS_LINUXDVB, "%s Neumo driver detected: %d RF inputs, default=%d%s",
                 fe_path, ext_info.num_rf_inputs, ext_info.default_rf_input,
                 ext_info.supports_bbframes ? ", BBFrames" : "");

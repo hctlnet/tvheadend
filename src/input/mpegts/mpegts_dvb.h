@@ -57,6 +57,13 @@ typedef struct dvb_mux
   int            lm_frames;
 
   /*
+   * MATYPE-1 of the stream the tuner locked at this tune (DVB-S2, EN 302
+   * 307-1 5.1.6: single or multiple input streams, TS or not); -1 not known.
+   * A scan decides by it whether the transponder is tuned for its BBFrames
+   */
+  int            lm_matype;
+
+  /*
    * Frequencies for Mapping
    */
   uint32_t mm_dvb_satip_dvbt_freq;
