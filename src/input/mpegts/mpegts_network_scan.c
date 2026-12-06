@@ -124,6 +124,17 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
              mm->mm_nicename);
   }
 
+#if ENABLE_DECAP
+  /* an input stream no tuner of its network can take, neither out of the
+   * BBFrames of its transponder nor directly: it fails now, it would wait
+   * for a tuner for good */
+  if (!mm->mm_active && !mpegts_submux_isi_reachable(mm)) {
+    tvhinfo(LS_MPEGTS, "%s - scan failed: no tuner gives BBFrames or picks an input stream",
+            mm->mm_nicename);
+    goto failed;
+  }
+#endif
+
   /* Attempt to tune */
   r = mpegts_mux_subscribe(mm, NULL, "scan", mm->mm_scan_weight,
                            mm->mm_scan_flags |
@@ -160,6 +171,9 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
     return 0;
 
   /* Failed */
+#if ENABLE_DECAP
+failed:
+#endif
   TAILQ_REMOVE(q, mm, mm_scan_link);
   if (mm->mm_scan_result != MM_SCAN_FAIL) {
     mm->mm_scan_result = MM_SCAN_FAIL;
@@ -461,6 +475,12 @@ mpegts_network_scan_queue_add
   if (!mm->mm_is_enabled(mm)) return;
 
   if (weight <= 0) return;
+
+#if ENABLE_DECAP
+  /* a transponder no tuner hears as BBFrames: its input streams instead */
+  if (mpegts_submux_scan_streams(mm, weight, flags, delay))
+    return;
+#endif
 
   if (weight > mm->mm_scan_weight) {
     mm->mm_scan_weight = weight;

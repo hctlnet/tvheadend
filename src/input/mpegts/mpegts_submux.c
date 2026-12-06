@@ -146,6 +146,36 @@ submux_chain_cut ( char *chain, const char **name, const char **address, int max
   return n;
 }
 
+/* the input stream a chain picks out of the BBFrames of a transponder, -1
+ * none: only "bbf-ts stream=<n>" */
+static int
+submux_chain_isi ( const char *text )
+{
+  const char *name[SUBMUX_CHAIN_MAX];
+  const char *address[SUBMUX_CHAIN_MAX];
+  char *chain = strdup(text ?: "");
+  char *end;
+  long isi = -1;
+
+  if (submux_chain_cut(chain, name, address, SUBMUX_CHAIN_MAX) == 1 &&
+      !strcmp(name[0], "bbf-ts") && !strncmp(address[0], "stream=", 7)) {
+    isi = strtol(address[0] + 7, &end, 10);
+    if (end == address[0] + 7 || *end != '\0' || isi < 0 || isi > 255)
+      isi = -1;
+  }
+  free(chain);
+  return isi;
+}
+
+int
+mpegts_submux_isi ( const mpegts_mux_t *mm )
+{
+  if (!mpegts_mux_is_submux(mm) ||
+      !idnode_is_instance((idnode_t *)&mm->mm_id, &dvb_mux_dvbs_class))
+    return -1;
+  return submux_chain_isi(mm->mm_sub_chain);
+}
+
 void
 mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
 {
@@ -171,6 +201,13 @@ submux_parent ( const mpegts_mux_t *mm )
   return mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
 }
 
+/* the parent of a sub-mux, NULL for another mux */
+mpegts_mux_t *
+mpegts_submux_parent ( const mpegts_mux_t *mm )
+{
+  return submux_parent(mm);
+}
+
 /* what the parent gives its sub-muxes: its transport stream, or - a
  * transponder that is tuned for them - its BBFrames */
 static decap_kind_t
@@ -185,6 +222,133 @@ submux_parent_kind ( mpegts_mux_t *parent )
   if (idnode_is_instance(&parent->mm_id, &dvb_mux_sdr_class))
     return DECAP_IQ;
   return DECAP_TS;
+}
+
+mpegts_mux_t *
+mpegts_submux_find ( mpegts_mux_t *parent, const char *chain )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  idnode_uuid_as_str(&parent->mm_id, ubuf);
+  LIST_FOREACH(sub, &parent->mm_network->mn_muxes, mm_network_link)
+    if (sub->mm_sub_parent && !strcmp(sub->mm_sub_parent, ubuf) &&
+        sub->mm_sub_chain && !strcmp(sub->mm_sub_chain, chain))
+      return sub;
+  return NULL;
+}
+
+/* a new sub-mux: the tuning of its parent (what its network class needs) and
+ * its settings, the parent, the chain, the label - not what belongs to the TS
+ * of the parent (its ids, its EPG module, its character set, a SID filter) or
+ * to the mux itself. An input stream of a transponder has its stream id in
+ * its tuning, for a tuner that picks the stream itself */
+mpegts_mux_t *
+mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *label )
+{
+  static const char *const drop[] = {
+    "parent", "parent_service", "chain", "label", "frames", "scan_result",
+    "scan_first", "scan_last", "uuid", "name", "created", "network", "network_uuid",
+    "pnetwork_name", "num_svc", "num_chn", "onid", "tsid", "cridauth",
+    "epg_module_id", "charset", "sid_filter",
+  };
+  mpegts_network_t *mn = parent->mm_network;
+  mpegts_mux_t *sub;
+  htsmsg_t *conf;
+  char ubuf[UUID_HEX_SIZE];
+  size_t i;
+  int isi;
+
+  if (mn->mn_mux_create2 == NULL)
+    return NULL;
+  conf = htsmsg_create_map();
+  idnode_save(&parent->mm_id, conf);
+  for (i = 0; i < ARRAY_SIZE(drop); i++)
+    htsmsg_delete_field(conf, drop[i]);
+  htsmsg_add_str(conf, "parent", idnode_uuid_as_str(&parent->mm_id, ubuf));
+  htsmsg_add_str(conf, "chain", chain);
+  if (label)
+    htsmsg_add_str(conf, "label", label);
+  isi = submux_chain_isi(chain);
+  if (isi >= 0 && !mpegts_mux_is_submux(parent) &&
+      idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
+    htsmsg_set_s32(conf, "stream_id", isi);
+  sub = mn->mn_mux_create2(mn, conf);
+  htsmsg_destroy(conf);
+  if (sub)
+    idnode_changed(&sub->mm_id);
+  return sub;
+}
+
+/* a tuner could take the parent now: it runs, or one is free for it */
+static int
+submux_parent_free ( mpegts_mux_t *parent, int flags )
+{
+  mpegts_mux_instance_t *mmi;
+  mpegts_input_t *mi;
+
+  if (parent->mm_active)
+    return 1;
+  parent->mm_create_instances(parent);
+  LIST_FOREACH(mmi, &parent->mm_instances, mmi_mux_link) {
+    mi = mmi->mmi_input;
+    if (!mmi->mmi_tune_failed &&
+        mi->mi_is_enabled(mi, parent, flags, 1) == MI_IS_ENABLED_OK &&
+        mi->mi_get_weight(mi, parent, flags, 1) == 0)
+      return 1;
+  }
+  return 0;
+}
+
+/* a tuner of the network gives BBFrames (frames) / picks an input stream
+ * itself */
+static int
+submux_network_has ( mpegts_network_t *mn, int frames )
+{
+  mpegts_network_link_t *mnl;
+
+  LIST_FOREACH(mnl, &mn->mn_inputs, mnl_mn_link)
+    if (frames ? mnl->mnl_input->mi_frames : mnl->mnl_input->mi_isi)
+      return 1;
+  return 0;
+}
+
+int
+mpegts_submux_isi_reachable ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *parent;
+
+  /* (no tuners yet: they may come) */
+  if (mpegts_submux_isi(mm) < 0 || LIST_EMPTY(&mm->mm_network->mn_inputs) ||
+      submux_network_has(mm->mm_network, 0))
+    return 1;
+  parent = submux_parent(mm);
+  return parent && submux_parent_kind(parent) == DECAP_GS && submux_network_has(mm->mm_network, 1);
+}
+
+int
+mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int delay )
+{
+  mpegts_network_t *mn = mm->mm_network;
+  mpegts_mux_t *sub;
+  char ubuf[UUID_HEX_SIZE];
+  int n = 0;
+
+  /* (with no tuner that picks an input stream either, the transponder is
+   * scanned as it is: what its demodulator gives is all there is) */
+  if (mpegts_mux_is_submux(mm) || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) ||
+      LIST_EMPTY(&mn->mn_inputs) || submux_network_has(mn, 1) || !submux_network_has(mn, 0))
+    return 0;
+  idnode_uuid_as_str(&mm->mm_id, ubuf);
+  LIST_FOREACH(sub, &mn->mn_muxes, mm_network_link)
+    if (sub->mm_sub_parent && !strcmp(sub->mm_sub_parent, ubuf) &&
+        mpegts_submux_isi(sub) >= 0) {
+      if (n++ == 0)
+        tvhdebug(LS_DECAP, "%s - no tuner hears it as BBFrames: its input streams are scanned",
+                 mm->mm_nicename);
+      mpegts_network_scan_queue_add(sub, weight, flags, delay);
+    }
+  return n > 0;
 }
 
 /* the output of a stage goes to the next one, that of the last one is the
@@ -740,9 +904,60 @@ const idclass_t mpegts_submux_input_class =
 static int
 submux_input_is_enabled ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
+  mpegts_mux_t *parent;
+
   if (mm == NULL)
     return MI_IS_ENABLED_OK;
-  return mpegts_mux_is_submux(mm) ? MI_IS_ENABLED_OK : MI_IS_ENABLED_NEVER;
+  if (!mpegts_mux_is_submux(mm))
+    return MI_IS_ENABLED_NEVER;
+  /* an input stream comes out of the BBFrames of its transponder, not out of
+   * one tuned for its TS (only a tuner takes the stream then, directly) */
+  if (mpegts_submux_isi(mm) >= 0) {
+    parent = submux_parent(mm);
+    if (parent == NULL || submux_parent_kind(parent) != DECAP_GS)
+      return MI_IS_ENABLED_NEVER;
+  }
+  return MI_IS_ENABLED_OK;
+}
+
+/* a tuner that hears no BBFrames could take an input stream directly (or
+ * after what it holds now) */
+static int
+submux_direct_other ( mpegts_mux_t *mm, int flags )
+{
+  mpegts_mux_instance_t *mmi;
+  mpegts_input_t *mi;
+
+  LIST_FOREACH(mmi, &mm->mm_instances, mmi_mux_link) {
+    mi = mmi->mmi_input;
+    if (mi != submux_input && !mi->mi_frames && !mmi->mmi_tune_failed &&
+        mi->mi_is_enabled(mi, mm, flags, 1) != MI_IS_ENABLED_NEVER)
+      return 1;
+  }
+  return 0;
+}
+
+/* an input stream a tuner could also take directly goes through its
+ * transponder when that runs or a tuner is free for it (more input streams
+ * come out of it then, with no tuner more); directly when none is free and a
+ * tuner that hears no BBFrames can take it - on one that does, the
+ * transponder costs no more than the stream */
+#define SUBMUX_PRIO_PARENT   1000
+#define SUBMUX_PRIO_DIRECT  -1000
+
+static int
+submux_input_get_priority ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags )
+{
+  mpegts_mux_t *parent;
+
+  if (mm == NULL || mpegts_submux_isi(mm) < 0)
+    return mpegts_input_get_priority(mi, mm, flags);
+  parent = submux_parent(mm);
+  if (parent == NULL)
+    return SUBMUX_PRIO_DIRECT;
+  if (submux_parent_free(parent, flags) || !submux_direct_other(mm, flags))
+    return SUBMUX_PRIO_PARENT;
+  return SUBMUX_PRIO_DIRECT;
 }
 
 static int
@@ -993,6 +1208,7 @@ mpegts_submux_init ( void )
   mi->mi_enabled      = 1;
   mi->mi_is_enabled   = submux_input_is_enabled;
   mi->mi_get_weight   = submux_input_get_weight;
+  mi->mi_get_priority = submux_input_get_priority;
   mi->mi_warm_mux     = submux_input_warm_mux;
   mi->mi_get_grace    = submux_input_get_grace;
   mi->mi_display_name = submux_input_display_name;

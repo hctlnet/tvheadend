@@ -428,6 +428,31 @@ dvb_mux_dvbs_class_delsys_enum (void *o, const char *lang)
   return list;
 }
 
+void
+dvb_mux_isi_follow ( mpegts_mux_t *mm )
+{
+#if ENABLE_DECAP
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  mpegts_mux_t *parent;
+  dvb_mux_conf_t dmc;
+  char now[128], then[128];
+  const int isi = mpegts_submux_isi(mm);
+
+  if (isi < 0 || (parent = mpegts_mux_find(mm->mm_sub_parent)) == NULL ||
+      !idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
+    return;
+  dmc = ((dvb_mux_t *)parent)->lm_tuning;
+  dmc.dmc_fe_stream_id = isi;
+  dvb_mux_conf_str(&dmc, now, sizeof(now));
+  dvb_mux_conf_str(&lm->lm_tuning, then, sizeof(then));
+  if (strcmp(now, then)) {
+    tvhdebug(LS_MPEGTS, "%s - tuning of its transponder: %s (was %s)", mm->mm_nicename, now, then);
+    lm->lm_tuning = dmc;
+    idnode_changed(&mm->mm_id);
+  }
+#endif
+}
+
 /* the stream type of MATYPE-1 (bits 7-6) */
 static const char *
 dvb_matype_stream_type ( int matype )

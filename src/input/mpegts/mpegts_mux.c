@@ -913,10 +913,12 @@ mpegts_mux_create_instances ( mpegts_mux_t *mm )
 {
   mpegts_network_link_t *mnl;
 
-  /* a sub-mux is of no tuner: the sub-mux input unpacks it from its parent */
+  /* a sub-mux is of no tuner: the sub-mux input unpacks it from its parent;
+   * an input stream of a transponder is also of the tuners that pick it */
   if (mpegts_mux_is_submux(mm)) {
     mpegts_submux_create_instance(mm);
-    return;
+    if (mpegts_submux_isi(mm) < 0)
+      return;
   }
   LIST_FOREACH(mnl, &mm->mm_network->mn_inputs, mnl_mn_link) {
     mpegts_input_t *mi = mnl->mnl_input;

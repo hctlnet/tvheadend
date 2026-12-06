@@ -368,8 +368,10 @@ int
 mpegts_input_is_enabled
   ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
-  /* a sub-mux is unpacked from its parent, no input tunes it */
-  if (mm != NULL && mpegts_mux_is_submux(mm))
+  /* a sub-mux is unpacked from its parent, no input tunes it - but an input
+   * stream of a transponder, by a tuner that picks the stream itself */
+  if (mm != NULL && mpegts_mux_is_submux(mm) &&
+      !(mi->mi_isi && mpegts_submux_isi(mm) >= 0))
     return MI_IS_ENABLED_NEVER;
   if ((flags & SUBSCRIPTION_EPG) != 0 && !mi->mi_ota_epg)
     return MI_IS_ENABLED_NEVER;

@@ -120,6 +120,7 @@ struct lang_str;
 #define DVB_DESC_SERVICE_LIST         0x41
 #define DVB_DESC_STUFFING             0x42
 #define DVB_DESC_SAT_DEL              0x43
+#define DVB_DESC_S2_SAT_DEL           0x79
 #define DVB_DESC_CABLE_DEL            0x44
 #define DVB_DESC_VBI_DATA             0x45
 #define DVB_DESC_VBI_TELETEXT         0x46

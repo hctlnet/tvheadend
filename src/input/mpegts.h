@@ -730,6 +730,10 @@ struct mpegts_input
 
   /* it tunes a DVB-S2 transponder for its BBFrames (dvb_mux_t lm_frames) */
   int mi_frames;
+  /* it picks an input stream of a multistream transponder itself: it tunes
+   * the sub-muxes of input streams ("bbf-ts stream=<n>") directly (every
+   * DVB-S tuner, linuxdvb and SAT>IP, as a mux with a stream id was before) */
+  int mi_isi;
 
   char *mi_linked;
 
@@ -1169,6 +1173,30 @@ int  mpegts_probe_scan_result ( mpegts_mux_t *mm, int result );
 void mpegts_probe_stop ( mpegts_mux_t *mm );
 void mpegts_probe_scan ( mpegts_mux_t *mm );
 void mpegts_submux_create_instance ( mpegts_mux_t *mm );
+
+/* the sub-mux of a mux with this chain, NULL none; a new one (the tuning of
+ * the parent, the chain, the label) */
+mpegts_mux_t *mpegts_submux_find ( mpegts_mux_t *parent, const char *chain );
+mpegts_mux_t *mpegts_submux_create
+  ( mpegts_mux_t *parent, const char *chain, const char *label );
+mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm );
+
+/* an input stream of a multistream transponder: a sub-mux of the transponder
+ * with the chain "bbf-ts stream=<n>" - also tuned directly, by a tuner that
+ * picks the stream itself. Its stream, -1 for another mux */
+#if ENABLE_DECAP
+int  mpegts_submux_isi ( const mpegts_mux_t *mm );
+/* a scan of a transponder no tuner of its network hears as BBFrames goes to
+ * its input streams (its own TS would be one of them, picked by the
+ * demodulator) where a tuner picks them itself: 1 when it did */
+int  mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int delay );
+/* a tuner of its network can take the input stream mm: out of the BBFrames
+ * of its transponder or directly (1 for other muxes) */
+int  mpegts_submux_isi_reachable ( mpegts_mux_t *mm );
+#else
+static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
+static inline mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm ) { return NULL; }
+#endif
 
 mpegts_service_t *mpegts_service_create0
   ( mpegts_service_t *ms, const idclass_t *class, const char *uuid,

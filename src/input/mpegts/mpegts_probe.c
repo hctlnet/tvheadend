@@ -361,68 +361,17 @@ probe_thread ( void *aux )
  * The sub-muxes of what was found
  * *************************************************************************/
 
-/* the sub-mux of a mux with this chain, NULL none */
-static mpegts_mux_t *
-probe_submux_find ( mpegts_mux_t *mm, const char *chain )
-{
-  char ubuf[UUID_HEX_SIZE];
-  mpegts_mux_t *sub;
-
-  idnode_uuid_as_str(&mm->mm_id, ubuf);
-  LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link)
-    if (sub->mm_sub_parent && !strcmp(sub->mm_sub_parent, ubuf) &&
-        sub->mm_sub_chain && !strcmp(sub->mm_sub_chain, chain))
-      return sub;
-  return NULL;
-}
-
-/* a new sub-mux: the tuning of its parent (what its network class needs)
- * and its settings, the parent, the chain, the label - not what belongs to
- * the TS of the parent (its ids, its EPG module, its character set, a SID
- * filter) or to the mux itself */
-static mpegts_mux_t *
-probe_submux_create ( mpegts_mux_t *mm, const probe_find_t *pf )
-{
-  static const char *const drop[] = {
-    "parent", "parent_service", "chain", "label", "frames", "scan_result",
-    "scan_first", "scan_last", "uuid", "name", "created", "network", "network_uuid",
-    "pnetwork_name", "num_svc", "num_chn", "onid", "tsid", "cridauth",
-    "epg_module_id", "charset", "sid_filter",
-  };
-  mpegts_network_t *mn = mm->mm_network;
-  mpegts_mux_t *sub;
-  htsmsg_t *conf;
-  char ubuf[UUID_HEX_SIZE];
-  size_t i;
-
-  if (mn->mn_mux_create2 == NULL)
-    return NULL;
-  conf = htsmsg_create_map();
-  idnode_save(&mm->mm_id, conf);
-  for (i = 0; i < ARRAY_SIZE(drop); i++)
-    htsmsg_delete_field(conf, drop[i]);
-  htsmsg_add_str(conf, "parent", idnode_uuid_as_str(&mm->mm_id, ubuf));
-  htsmsg_add_str(conf, "chain", pf->pf_chain);
-  if (pf->pf_label)
-    htsmsg_add_str(conf, "label", pf->pf_label);
-  sub = mn->mn_mux_create2(mn, conf);
-  htsmsg_destroy(conf);
-  if (sub)
-    idnode_changed(&sub->mm_id);
-  return sub;
-}
-
 /* the sub-mux of a TS that was found: made, or found again (its label, if
  * the probe tells another now); scanned as its parent was, new or known -
  * its services, and its probe looks into it. 1 when it is new */
 static int
 probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
 {
-  mpegts_mux_t *sub = probe_submux_find(pr->pr_mm, pf->pf_chain);
+  mpegts_mux_t *sub = mpegts_submux_find(pr->pr_mm, pf->pf_chain);
   int made = 0;
 
   if (sub == NULL) {
-    sub = probe_submux_create(pr->pr_mm, pf);
+    sub = mpegts_submux_create(pr->pr_mm, pf->pf_chain, pf->pf_label);
     if (sub == NULL) {
       tvherror(LS_DECAP, "%s - the sub-mux \"%s\" cannot be made", pr->pr_name, pf->pf_chain);
       return 0;

@@ -281,13 +281,74 @@ static const dvb_fe_code_rate_t fec_tab [16] = {
 };
 
 /*
+ * S2 satellite delivery descriptor: what follows the satellite delivery
+ * descriptor of a DVB-S2 TS - the gold code of the scrambling of its
+ * transponder and, of a multistream transponder, the input stream it is
+ */
+typedef struct dvb_s2_del {
+  int isi;    /* -1 none: a single stream */
+  int gold;   /* -1 none: the default scrambling */
+  int ts;     /* a transport stream, not a generic stream */
+} dvb_s2_del_t;
+
+static void
+dvb_desc_s2_sat_del ( const uint8_t *ptr, int len, dvb_s2_del_t *s2 )
+{
+  int i = 1;
+
+  s2->isi = s2->gold = -1;
+  s2->ts = 1;
+  if (len < 1)
+    return;
+  /* scrambling_sequence_selector, multiple_input_stream_flag,
+   * backwards_compatibility_indicator, not_timeslice_flag, 2 reserved,
+   * TS_GS_mode: 00 generic packetized, 01 GSE, 10 transport stream, 11
+   * reserved - the reserved bits of a descriptor older than the mode, a TS
+   * then too */
+  s2->ts = (ptr[0] & 0x03) >= 2;
+  if (ptr[0] & 0x80) {
+    /* 6 reserved, scrambling_sequence_index */
+    if (len < i + 3)
+      return;
+    s2->gold = ((ptr[i] & 0x03) << 16) | (ptr[i + 1] << 8) | ptr[i + 2];
+    i += 3;
+  }
+  if ((ptr[0] & 0x40) && len >= i + 1)
+    s2->isi = ptr[i];   /* input_stream_identifier */
+}
+
+/* a TS with no S2 satellite delivery descriptor */
+static const dvb_s2_del_t dvb_s2_del_none = { .isi = -1, .gold = -1, .ts = 1 };
+
+/* the S2 satellite delivery descriptor in the descriptors of a TS of the
+ * NIT (lptr: its entry), if there is one */
+static void
+dvb_nit_s2_sat_del ( const uint8_t *lptr, int llen, dvb_s2_del_t *s2 )
+{
+  const uint8_t *p = lptr + 6;
+  int dl;
+
+  s2->isi = s2->gold = -1;
+  s2->ts = 1;
+  if (llen < 6)
+    return;
+  dl = MIN(((lptr[4] & 0xF) << 8) | lptr[5], llen - 6);
+  while (dl >= 2 && 2 + p[1] <= dl) {
+    if (p[0] == DVB_DESC_S2_SAT_DEL)
+      dvb_desc_s2_sat_del(p + 2, p[1], s2);
+    dl -= 2 + p[1];
+    p += 2 + p[1];
+  }
+}
+
+/*
  * Satellite delivery descriptor
  */
 static mpegts_mux_t *
 dvb_desc_sat_del
   (mpegts_table_t *mt, mpegts_mux_t *mm,
    uint16_t onid, uint16_t tsid,
-   const uint8_t *ptr, int len, int force)
+   const uint8_t *ptr, int len, int force, const dvb_s2_del_t *s2)
 {
   int frequency, symrate, polarisation, orbitalpos;
   dvb_mux_conf_t dmc;
@@ -351,9 +412,25 @@ dvb_desc_sat_del
     return NULL;
   }
 
+  /* the scrambling of a DVB-S2 transponder */
+  if (dmc.dmc_fe_delsys == DVB_SYS_DVBS2 && s2->gold >= 0) {
+    dmc.dmc_fe_pls_mode = DVB_PLS_GOLD;
+    dmc.dmc_fe_pls_code = s2->gold;
+  }
+
   /* Debug */
   dvb_mux_conf_str(&dmc, buf, sizeof(buf));
-  tvhdebug(mt->mt_subsys, "%s:    %s", mt->mt_name, buf);
+  tvhdebug(mt->mt_subsys, "%s:    %s%s", mt->mt_name, buf,
+           s2->isi >= 0 && !s2->ts ? " (not a TS)" : "");
+
+#if ENABLE_DECAP
+  /* an input stream of a multistream transponder: the transponder, and the
+   * stream as its sub-mux */
+  if (dmc.dmc_fe_delsys == DVB_SYS_DVBS2 && s2->isi >= 0) {
+    dmc.dmc_fe_stream_id = s2->isi;
+    return dvb_network_create_isi_mux(mm->mm_network, mm, onid, tsid, &dmc, force, s2->ts);
+  }
+#endif
 
   /* Create */
   return mm->mm_network->mn_create_mux(mm->mm_network, mm, onid, tsid, &dmc, force);
@@ -1271,12 +1348,20 @@ dvb_nit_mux
   const char *charset;
   mpegts_network_t *mn;
   char dauth[256];
+#if ENABLE_MPEGTS_DVB
+  dvb_s2_del_t s2 = { .isi = -1, .gold = -1, .ts = 1 };
+#endif
 
   if (mux && mux->mm_enabled != MM_ENABLE)
     bi = NULL;
 
   mn = mux ? mux->mm_network : mm->mm_network;
   charset = discovery ? NULL : dvb_charset_find(mn, mux, NULL);
+
+#if ENABLE_MPEGTS_DVB
+  if (discovery > 0)
+    dvb_nit_s2_sat_del(lptr, llen, &s2);
+#endif
 
   if (!discovery || tvhtrace_enabled()) {
     tvhlog(discovery ? LOG_TRACE : LOG_DEBUG,
@@ -1328,7 +1413,7 @@ dvb_nit_mux
       if (discovery > 0) {
         if (dtag == DVB_DESC_SAT_DEL)
           mux = dvb_desc_sat_del(mt, mm, onid, tsid, dptr, dlen,
-                                 tableid == DVB_FASTSCAN_NIT_BASE);
+                                 tableid == DVB_FASTSCAN_NIT_BASE, &s2);
         else if (dtag == DVB_DESC_CABLE_DEL)
           mux = dvb_desc_cable_del(mt, mm, onid, tsid, dptr, dlen);
         else
@@ -2053,7 +2138,7 @@ dvb_fs_sdt_mux
           case DVB_DESC_SAT_DEL:
             tvhtrace(mt->mt_subsys, "%s:    dtag %02X dlen %d (discovery) onid %04X (%d) tsid %04X (%d)",
                      mt->mt_name, dtag, dlen, onid, onid, tsid, tsid);
-            mux = dvb_desc_sat_del(mt, mm, onid, tsid, dptr, dlen, 1);
+            mux = dvb_desc_sat_del(mt, mm, onid, tsid, dptr, dlen, 1, &dvb_s2_del_none);
             if (mux) {
               mpegts_mux_set_onid(mux, onid);
               mpegts_mux_set_tsid(mux, tsid, 0);

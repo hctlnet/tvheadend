@@ -1267,6 +1267,9 @@ linuxdvb_frontend_start_mux
 
   assert(lfe->lfe_in_setup == 0);
 
+  /* an input stream tuned directly: the tuning of its transponder */
+  dvb_mux_isi_follow(mmi->mmi_mux);
+
   /* the RF input is set up for another mux: what uses it makes room for a
    * heavier subscription */
   if (linuxdvb_frontend_rf_input_make_room(lfe, mmi, weight))
@@ -2978,6 +2981,12 @@ linuxdvb_frontend_create
     close(fd);
   }
 #endif
+
+  /* it picks an input stream of a multistream transponder itself: the
+   * stream id goes to the driver with DTV_STREAM_ID as it always did, many
+   * drivers that take it do not report FE_CAN_MULTISTREAM */
+  if (type == DVB_TYPE_S)
+    lfe->mi_isi = 1;
 
   /* Input callbacks */
   lfe->ti_wizard_get          = linuxdvb_frontend_wizard_get;
