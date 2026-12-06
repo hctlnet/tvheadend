@@ -85,6 +85,7 @@ struct probe_find {
   char                *pf_label;
   char                *pf_info;
   char                *pf_chain;      /* from the mux to here */
+  probe_find_t        *pf_parent;     /* the find whose output it was found in, NULL: in the mux */
   int64_t              pf_time;       /* mono, when it was found */
   void                *pf_inst;       /* the stage at the address: not for a TS */
   probe_node_t        *pf_child;      /* the probes of its output */
@@ -241,6 +242,7 @@ probe_found ( void *opaque, const decap_found_t *f )
            n->pn_parent ? n->pn_parent->pf_chain : "", n->pn_parent ? " / " : "",
            st->name, address[0] ? " " : "", address);
   pf->pf_chain = strdup(chain);
+  pf->pf_parent = n->pn_parent;
   pf->pf_time = mclk();
   pr->pr_finds[pr->pr_nfinds++] = pf;
   pr->pr_last_find = pf->pf_time;
@@ -361,6 +363,28 @@ probe_thread ( void *aux )
  * The sub-muxes of what was found
  * *************************************************************************/
 
+/* what a sub-mux is called after its parent: the labels of the finds that
+ * lead to its TS, one after the other - "T2MI 4096", "ISI 171 <ensemble>";
+ * a find without one (a single stream) adds nothing */
+static void
+probe_find_name ( const probe_find_t *pf, char *buf, size_t len )
+{
+  const probe_find_t *path[PROBE_DEPTH_MAX + 1];
+  size_t o = 0;
+  int n = 0;
+
+  for ( ; pf && n < (int)ARRAY_SIZE(path); pf = pf->pf_parent)
+    path[n++] = pf;
+  buf[0] = '\0';
+  while (n-- > 0) {
+    if (path[n]->pf_label == NULL || path[n]->pf_label[0] == '\0' || o + 2 >= len)
+      continue;
+    o += snprintf(buf + o, len - o, "%s%s", o ? " " : "", path[n]->pf_label);
+    if (o >= len)
+      o = len - 1;
+  }
+}
+
 /* the sub-mux of a TS that was found: made, or found again (its label, if
  * the probe tells another now); scanned as its parent was, new or known -
  * its services, and its probe looks into it. 1 when it is new */
@@ -368,20 +392,23 @@ static int
 probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
 {
   mpegts_mux_t *sub = mpegts_submux_find(pr->pr_mm, pf->pf_chain);
+  char name[256];
   int made = 0;
 
+  probe_find_name(pf, name, sizeof(name));
   if (sub == NULL) {
-    sub = mpegts_submux_create(pr->pr_mm, pf->pf_chain, pf->pf_label);
+    sub = mpegts_submux_create(pr->pr_mm, pf->pf_chain, name[0] ? name : NULL);
     if (sub == NULL) {
       tvherror(LS_DECAP, "%s - the sub-mux \"%s\" cannot be made", pr->pr_name, pf->pf_chain);
       return 0;
     }
     made = 1;
     tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\"%s%s", pr->pr_name, pf->pf_chain,
-            pf->pf_label ? ", " : "", pf->pf_label ?: "");
-  } else if (pf->pf_label && strcmp(sub->mm_sub_label ?: "", pf->pf_label)) {
+            name[0] ? ", " : "", name);
+  } else if (name[0] && strcmp(sub->mm_sub_label ?: "", name)) {
     free(sub->mm_sub_label);
-    sub->mm_sub_label = strdup(pf->pf_label);
+    sub->mm_sub_label = strdup(name);
+    mpegts_mux_update_names(sub);
     idnode_changed(&sub->mm_id);
   }
   if (sub->mm_enabled == MM_ENABLE)

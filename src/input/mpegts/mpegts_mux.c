@@ -399,22 +399,96 @@ mpegts_submux_create_instance ( mpegts_mux_t *mm )
 #endif
 
 /* the name of a mux: what its class makes of its tuning; of a sub-mux the
- * name of that (its parent's tuning) and what its chain ends with */
+ * name of that (the tuning of its transponder), what the sub-muxes it is in
+ * are called, the outermost first, and what it is called itself ("12606V
+ * ISI 5 T2MI 4096") */
+#define MPEGTS_MUX_NAME_DEPTH 8
+
 static void
 mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
 {
+  mpegts_mux_t *path[MPEGTS_MUX_NAME_DEPTH];
+  mpegts_mux_t *m;
   size_t n;
+  int i = 0;
 
   if (mm->mm_display_name)
     mm->mm_display_name(mm, buf, len);
   else
     *buf = '\0';
-  n = strlen(buf);
-  if (mpegts_mux_is_submux(mm) && n + 2 < len) {
+  for (m = mm; m && mpegts_mux_is_submux(m) && i < MPEGTS_MUX_NAME_DEPTH;
+       m = m->mm_sub_parent ? mpegts_mux_find(m->mm_sub_parent) : NULL)
+    path[i++] = m;
+  while (i-- > 0) {
+    n = strlen(buf);
+    if (n + 2 >= len)
+      break;
     buf[n++] = ' ';
-    mpegts_submux_label(mm, buf + n, len - n);
+    mpegts_submux_label(path[i], buf + n, len - n);
   }
 }
+
+#if ENABLE_DECAP
+/* what the sub-mux tree shows of a mux: the name part of a sub-mux, the
+ * stage that makes it, what it carries, what the mux gives its stages */
+static const void *
+mpegts_mux_class_get_sub_name ( void *ptr )
+{
+  static char buf[256], *s = buf;
+  mpegts_mux_t *mm = ptr;
+
+  *buf = '\0';
+  if (mm && mpegts_mux_is_submux(mm))
+    mpegts_submux_label(mm, buf, sizeof(buf));
+  return &s;
+}
+
+static const void *
+mpegts_mux_class_get_sub_type ( void *ptr )
+{
+  static char buf[128], *s = buf;
+  mpegts_mux_t *mm = ptr;
+
+  *buf = '\0';
+  if (mm)
+    mpegts_submux_type(mm, buf, sizeof(buf));
+  return &s;
+}
+
+static const void *
+mpegts_mux_class_get_sub_info ( void *ptr )
+{
+  static char buf[512], *s = buf;
+  mpegts_mux_t *mm = ptr;
+
+  *buf = '\0';
+  if (mm)
+    mpegts_submux_info(mm, buf, sizeof(buf));
+  return &s;
+}
+
+static const void *
+mpegts_mux_class_get_found_streams ( void *ptr )
+{
+  static char buf[8192], *s = buf;
+  mpegts_mux_t *mm = ptr;
+
+  *buf = '\0';
+  if (mm)
+    mpegts_submux_found_streams(mm, buf, sizeof(buf));
+  return &s;
+}
+
+static const void *
+mpegts_mux_class_get_stream_kind ( void *ptr )
+{
+  static const char *s;
+  mpegts_mux_t *mm = ptr;
+
+  s = mm ? mpegts_submux_stream_kind(mm) : "";
+  return &s;
+}
+#endif
 
 static const void *
 mpegts_mux_class_get_name ( void *ptr )
@@ -639,6 +713,58 @@ const idclass_t mpegts_mux_class =
       .off      = offsetof(mpegts_mux_t, mm_sub_label),
       .opts     = PO_EXPERT,
     },
+#if ENABLE_DECAP
+    {
+      .type     = PT_STR,
+      .id       = "sub_name",
+      .name     = N_("Sub-mux name"),
+      .desc     = N_("What follows the name of the parent in the name of "
+                     "a sub-mux: its label, else the address of the last "
+                     "stage of its chain, else the title of that stage."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT,
+      .get      = mpegts_mux_class_get_sub_name,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "sub_type",
+      .name     = N_("Sub-mux type"),
+      .desc     = N_("The stage that makes a sub-mux - the last one of "
+                     "its chain - as it calls itself."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT,
+      .get      = mpegts_mux_class_get_sub_type,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "sub_info",
+      .name     = N_("Carries"),
+      .desc     = N_("What the last scan of the parent found a sub-mux "
+                     "to carry, in one line."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT,
+      .get      = mpegts_mux_class_get_sub_info,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "stream_kind",
+      .name     = N_("Gives its stages"),
+      .desc     = N_("What the stages of the sub-muxes of this mux take: "
+                     "a transport stream (TS), the BBFrames of a "
+                     "transponder (GS) or the samples of a radio (IQ)."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT,
+      .get      = mpegts_mux_class_get_stream_kind,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "found_streams",
+      .name     = N_("Streams found"),
+      .desc     = N_("What the last scan of the mux found in it that is "
+                     "no sub-mux of its own - an input stream or a PID "
+                     "that carries IP, no transport stream: a line each, "
+                     "with the chain, the label and what it carries, "
+                     "separated by tabs."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT | PO_HIDDEN,
+      .get      = mpegts_mux_class_get_found_streams,
+    },
+#endif
     {
       .type     = PT_STR,
       .id       = "network",
@@ -1258,6 +1384,23 @@ mpegts_mux_scan_timeout ( void *aux )
   mpegts_mux_t *mm = aux;
   mpegts_table_t *mt;
 
+#if ENABLE_DECAP
+  /* a sub-mux whose parent mux does not deliver: the scan waits for a tuner
+   * as any scan does - it gives up when the mux was tuned and nothing came */
+  switch (mpegts_submux_scan_wait(mm)) {
+  case 1:
+    mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, sec2mono(5));
+    return;
+  case 2:
+    tvhinfo(LS_MPEGTS, "%s - scan waits: its parent mux has no tuner", mm->mm_nicename);
+    mpegts_probe_stop(mm);
+    mpegts_network_scan_mux_cancel(mm, 1);
+    return;
+  default:
+    break;
+  }
+#endif
+
   /* Timeout */
   if (mm->mm_scan_init) {
     mpegts_mux_scan_done(mm, mm->mm_nicename, -1);
@@ -1535,6 +1678,34 @@ mpegts_mux_update_nice_name( mpegts_mux_t *mm )
   }
   free(mm->mm_nicename);
   mm->mm_nicename = tvh_strdup(buf);
+}
+
+/* the sub-muxes in a mux are named after it: when it is called anew, they
+ * are too (and theirs) */
+static void
+mpegts_mux_update_names_below ( mpegts_mux_t *mm, int depth )
+{
+  mpegts_mux_t *sub;
+  char ubuf[UUID_HEX_SIZE];
+
+  if (mm->mm_network == NULL || depth >= MPEGTS_MUX_NAME_DEPTH)
+    return;
+  idnode_uuid_as_str(&mm->mm_id, ubuf);
+  LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link) {
+    if (sub == mm || !mpegts_mux_is_submux(sub) || sub->mm_sub_parent == NULL ||
+        strcmp(sub->mm_sub_parent, ubuf))
+      continue;
+    mpegts_mux_update_nice_name(sub);
+    idnode_changed(&sub->mm_id);
+    mpegts_mux_update_names_below(sub, depth + 1);
+  }
+}
+
+void
+mpegts_mux_update_names ( mpegts_mux_t *mm )
+{
+  mpegts_mux_update_nice_name(mm);
+  mpegts_mux_update_names_below(mm, 0);
 }
 
 /* **************************************************************************

@@ -793,7 +793,7 @@ dvb_network_isi_adopt ( mpegts_mux_t *mm, mpegts_mux_t *tp )
   mm->mm_sub_label = strdup(label);
   lm->lm_tuning.dmc_fe_stream_id &= 0xff;
   lm->lm_frames = 0;
-  mpegts_mux_update_nice_name(mm);
+  mpegts_mux_update_names(mm);
   idnode_changed(&mm->mm_id);
   tvhinfo(LS_MPEGTS, "%s - a sub-mux of its transponder %s now (\"%s\")",
           mm->mm_nicename, tp->mm_nicename, chain);
@@ -1181,6 +1181,9 @@ dvb_network_create0
 {
   dvb_network_t *ln;
   dvb_mux_t *lm;
+#if ENABLE_DECAP
+  mpegts_mux_t *mm;
+#endif
   htsmsg_t *c, *e;
   htsmsg_field_t *f;
   const char *s;
@@ -1222,6 +1225,10 @@ dvb_network_create0
   }
 #if ENABLE_DECAP
   dvb_network_isi_load(ln);
+  /* a sub-mux is named after the sub-muxes it is in: they are all there now */
+  LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link)
+    if (mpegts_mux_is_submux(mm))
+      mpegts_mux_update_nice_name(mm);
 #endif
 
   return ln;

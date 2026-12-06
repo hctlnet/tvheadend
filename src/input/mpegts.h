@@ -1020,6 +1020,7 @@ void mpegts_mux_bouquet_rescan ( const char *src, const char *extra );
 
 void mpegts_mux_nice_name( mpegts_mux_t *mm, char *buf, size_t len );
 void mpegts_mux_update_nice_name( mpegts_mux_t *mm );
+void mpegts_mux_update_names ( mpegts_mux_t *mm );
 
 int mpegts_mux_class_scan_state_set ( void *, const void * );
 
@@ -1157,8 +1158,9 @@ static inline int mpegts_mux_is_submux ( const mpegts_mux_t *mm )
   return mm->mm_sub_chain != NULL && mm->mm_sub_chain[0] != '\0';
 }
 
-/* what follows the name of the parent in the name of a sub-mux: the address
- * of the last stage of its chain, or that stage; "" for no sub-mux */
+/* what follows the name of the parent in the name of a sub-mux: its label,
+ * else the address of the last stage of its chain, else the title of that
+ * stage; "" for no sub-mux */
 void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
 
 void mpegts_submux_init ( void );
@@ -1173,6 +1175,21 @@ int  mpegts_probe_scan_result ( mpegts_mux_t *mm, int result );
 void mpegts_probe_stop ( mpegts_mux_t *mm );
 void mpegts_probe_scan ( mpegts_mux_t *mm );
 void mpegts_submux_create_instance ( mpegts_mux_t *mm );
+
+/* of a sub-mux: the title of the stage that makes it ("" none); what the
+ * last probe of its parent says it carries ("" none). Of a mux: what it gives
+ * the stages of its sub-muxes ("TS", "GS", "IQ"). Whether a chain fits a mux
+ * - known stages, each takes what the one before gives, a TS at the end (0;
+ * -1 and why) */
+void mpegts_submux_type ( const mpegts_mux_t *mm, char *buf, size_t len );
+void mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len );
+/* what the last probe of a mux found that makes no sub-mux of its own - an
+ * input stream or a PID that carries IP, no TS: a line each, "chain\tlabel\t
+ * info" */
+void mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len );
+const char *mpegts_submux_stream_kind ( mpegts_mux_t *mm );
+int  mpegts_submux_chain_check
+  ( mpegts_mux_t *parent, const char *chain, char *err, size_t errlen );
 
 /* the sub-mux of a mux with this chain, NULL none; a new one (the tuning of
  * the parent, the chain, the label) */
@@ -1193,6 +1210,7 @@ int  mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int d
 /* a tuner of its network can take the input stream mm: out of the BBFrames
  * of its transponder or directly (1 for other muxes) */
 int  mpegts_submux_isi_reachable ( mpegts_mux_t *mm );
+int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm ) { return NULL; }

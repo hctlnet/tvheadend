@@ -95,6 +95,11 @@ struct mpegts_submux {
   /* how a stage of the chain receives - one that demodulates what a radio
    * delivers: the thread asks it twice a second, the monitor shows what it
    * said the way a tuner's values are shown */
+  /* what the subscription on the parent last told: it delivers, or why it
+   * did not start (for a scan of the sub-mux that sees no data) */
+  int                    sm_parent_delivers;
+  int                    sm_parent_code;
+  int                    sm_scan_looks;    /* (global lock) */
   int                    sm_signal_link;   /* the stage, -1: none tells */
   int64_t                sm_signal_next;   /* the thread: when to ask again */
   tvh_mutex_t            sm_signal_lock;
@@ -184,13 +189,36 @@ mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
   char *chain = strdup(mm->mm_sub_chain ?: "");
   const int n = submux_chain_cut(chain, name, address, SUBMUX_CHAIN_MAX);
 
-  /* what the probe that found it calls it */
+  const decap_stage_t *st;
+
+  /* what the probe that found it calls it, else the address it is at,
+   * else what the stage that makes it calls itself */
   if (mm->mm_sub_label && mm->mm_sub_label[0])
     snprintf(buf, len, "%s", mm->mm_sub_label);
   else if (n <= 0)
     snprintf(buf, len, "%s", mm->mm_sub_chain ?: "");
+  else if (address[n - 1][0])
+    snprintf(buf, len, "%s", address[n - 1]);
+  else if ((st = decap_stage_find(name[n - 1])) != NULL && st->title)
+    snprintf(buf, len, "%s", st->title);
   else
-    snprintf(buf, len, "%s", address[n - 1][0] ? address[n - 1] : name[n - 1]);
+    snprintf(buf, len, "%s", name[n - 1]);
+  free(chain);
+}
+
+void
+mpegts_submux_type ( const mpegts_mux_t *mm, char *buf, size_t len )
+{
+  const char *name[SUBMUX_CHAIN_MAX];
+  const char *address[SUBMUX_CHAIN_MAX];
+  char *chain = strdup(mm->mm_sub_chain ?: "");
+  const int n = submux_chain_cut(chain, name, address, SUBMUX_CHAIN_MAX);
+  const decap_stage_t *st = n > 0 ? decap_stage_find(name[n - 1]) : NULL;
+
+  if (n <= 0)
+    *buf = '\0';
+  else
+    snprintf(buf, len, "%s", st && st->title ? st->title : name[n - 1]);
   free(chain);
 }
 
@@ -236,6 +264,145 @@ mpegts_submux_find ( mpegts_mux_t *parent, const char *chain )
         sub->mm_sub_chain && !strcmp(sub->mm_sub_chain, chain))
       return sub;
   return NULL;
+}
+
+void
+mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len )
+{
+  mpegts_mux_t *parent = mpegts_mux_is_submux(mm) ? submux_parent(mm) : NULL;
+  htsmsg_field_t *f;
+  htsmsg_t *e;
+  const char *chain, *info;
+
+  *buf = '\0';
+  if (parent == NULL || parent->mm_probe_finds == NULL)
+    return;
+  HTSMSG_FOREACH(f, parent->mm_probe_finds) {
+    if ((e = htsmsg_field_get_map(f)) == NULL)
+      continue;
+    chain = htsmsg_get_str(e, "chain");
+    info = htsmsg_get_str(e, "info");
+    if (chain && info && !strcmp(chain, mm->mm_sub_chain)) {
+      snprintf(buf, len, "%s", info);
+      return;
+    }
+  }
+}
+
+void
+mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *e;
+  const char *chain, *out, *label, *info;
+  char svc[16];
+  size_t n = 0;
+
+  *buf = '\0';
+  if (mm->mm_probe_finds == NULL)
+    return;
+  HTSMSG_FOREACH(f, mm->mm_probe_finds) {
+    if ((e = htsmsg_field_get_map(f)) == NULL)
+      continue;
+    chain = htsmsg_get_str(e, "chain");
+    out = htsmsg_get_str(e, "out");
+    if (chain == NULL || out == NULL || !strcmp(out, "TS"))
+      continue;
+    label = htsmsg_get_str(e, "label");
+    info = htsmsg_get_str(e, "info");
+    /* (the service of the mux the stream is in, where one has it) */
+    svc[0] = '\0';
+    if (htsmsg_get_u32_or_default(e, "service", 0))
+      snprintf(svc, sizeof(svc), "\t%u", htsmsg_get_u32_or_default(e, "service", 0));
+    n += snprintf(buf + n, n < len ? len - n : 0, "%s%s\t%s\t%s%s", n ? "\n" : "", chain,
+                  label ?: "", info ?: "", svc);
+    if (n >= len) {
+      buf[len - 1] = '\0';
+      return;
+    }
+  }
+}
+
+/*
+ * The scan of a sub-mux saw no data. A scan waits in the queue for a tuner
+ * and fails when the mux was tuned and nothing came: for a sub-mux the
+ * tuner is that of its parent mux.
+ *   0: it was looked at - its parent delivered, or was tuned and gave
+ *      nothing: the scan decides as it is
+ *   1: its parent is being tuned, nothing is told yet: the scan looks again
+ *   2: its parent got no tuner, or lost it to another client: the scan goes
+ *      back into the queue
+ */
+#define SUBMUX_SCAN_LOOKS 12
+
+int
+mpegts_submux_scan_wait ( mpegts_mux_t *mm )
+{
+  mpegts_mux_instance_t *mmi = mm->mm_active;
+  mpegts_submux_t *sm;
+  mpegts_mux_t *parent;
+  int code;
+
+  lock_assert(&global_lock);
+
+  if (!mpegts_mux_is_submux(mm) || mmi == NULL || (sm = mmi->mmi_submux) == NULL)
+    return 0;
+  if (atomic_get(&sm->sm_parent_delivers)) {
+    /* a sub-mux in a sub-mux: that one may wait for its own parent */
+    parent = submux_parent(mm);
+    return parent && parent != mm ? mpegts_submux_scan_wait(parent) : 0;
+  }
+  code = atomic_get(&sm->sm_parent_code);
+  if (code == SM_CODE_NO_FREE_ADAPTER || code == SM_CODE_SUBSCRIPTION_OVERRIDDEN)
+    return 2;
+  if (code == 0)
+    return ++sm->sm_scan_looks <= SUBMUX_SCAN_LOOKS ? 1 : 0;
+  return 0;
+}
+
+const char *
+mpegts_submux_stream_kind ( mpegts_mux_t *mm )
+{
+  return mpegts_decap_kind_name(submux_parent_kind(mm));
+}
+
+int
+mpegts_submux_chain_check ( mpegts_mux_t *parent, const char *text, char *err, size_t errlen )
+{
+  const char *name[SUBMUX_CHAIN_MAX];
+  const char *address[SUBMUX_CHAIN_MAX];
+  char *chain = strdup(text ?: "");
+  const int n = submux_chain_cut(chain, name, address, SUBMUX_CHAIN_MAX);
+  decap_kind_t kind = submux_parent_kind(parent);
+  const decap_stage_t *st;
+  int i, r = 0;
+
+  if (n <= 0) {
+    snprintf(err, errlen, "not \"stage address / stage address\" with up to %d stages",
+             SUBMUX_CHAIN_MAX);
+    r = -1;
+  }
+  for (i = 0; r == 0 && i < n; i++) {
+    st = decap_stage_find(name[i]);
+    if (st == NULL) {
+      snprintf(err, errlen, "no stage '%s'", name[i]);
+      r = -1;
+    } else if (st->in != kind) {
+      snprintf(err, errlen, "the stage %s takes %s, %s gives %s", st->name,
+               mpegts_decap_kind_name(st->in), i ? "the stage before it" : "the mux",
+               mpegts_decap_kind_name(kind));
+      r = -1;
+    } else {
+      kind = st->out;
+    }
+  }
+  if (r == 0 && kind != DECAP_TS) {
+    snprintf(err, errlen, "the chain ends with %s, not with a transport stream",
+             mpegts_decap_kind_name(kind));
+    r = -1;
+  }
+  free(chain);
+  return r;
 }
 
 /* a new sub-mux: the tuning of its parent (what its network class needs) and
@@ -750,13 +917,19 @@ submux_process ( mpegts_submux_t *sm, streaming_message_t *msg )
     break;
   case SMT_START:
     tvhdebug(LS_DECAP, "%s - its parent delivers", sm->sm_name);
+    atomic_set(&sm->sm_parent_code, 0);
+    atomic_set(&sm->sm_parent_delivers, 1);
     break;
   case SMT_STOP:
     tvhdebug(LS_DECAP, "%s - its parent stopped (%s)", sm->sm_name,
              streaming_code2txt(msg->sm_code));
+    atomic_set(&sm->sm_parent_delivers, 0);
+    atomic_set(&sm->sm_parent_code, msg->sm_code);
     break;
   case SMT_NOSTART:
   case SMT_NOSTART_WARN:
+    atomic_set(&sm->sm_parent_delivers, 0);
+    atomic_set(&sm->sm_parent_code, msg->sm_code);
     /* a busy tuner: the sub-mux waits as any mux that waits for one (its
      * subscription tries again), a scan or an EPG grab may keep it so */
     if (msg->sm_code == SM_CODE_NO_FREE_ADAPTER)
