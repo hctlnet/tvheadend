@@ -48,6 +48,9 @@ typedef struct th_descrambler_data {
   sbuf_t dd_sbuf;
   th_descrambler_key_t *dd_key;
   uint8_t dd_key_changed;
+  uint8_t dd_key_data[2][16];   /* the keys at the time they came: a later
+                                   answer may overwrite tk->key_data before
+                                   the queue reaches this marker */
 } th_descrambler_data_t;
 
 typedef struct th_descrambler_hint {
@@ -151,6 +154,7 @@ descrambler_data_add_key(th_descrambler_runtime_t *dr, th_descrambler_key_t *tk,
   dd->dd_timestamp = mclk();
   dd->dd_key = tk;
   dd->dd_key_changed = change;
+  memcpy(dd->dd_key_data, tk->key_data, sizeof(dd->dd_key_data));
   debug2("%p: data %s key %d, timestamp %ld", dr, head ? "insert" : "append", tk->key_pid, dd->dd_timestamp);
   if (head)
     TAILQ_INSERT_HEAD(&dr->dr_queue, dd, dd_link);
@@ -194,9 +198,11 @@ descrambler_data_key_check(th_descrambler_runtime_t *dr, uint8_t key, int len)
       dd = TAILQ_NEXT(dd, dd_link);
     if (dd == NULL) break;
     l = dd->dd_sbuf.sb_ptr;
-    for (off = 0; off < l && len > 0; off += 188, l -= 188) {
+    for (off = 0; off < l && len > 0; off += 188) {
       ki = dd->dd_sbuf.sb_data[off + 3];
-      if (ki == 0) continue;
+      /* a clear packet (other PIDs of the service in the queue) says nothing
+       * about the parity - only the scrambling control bits count */
+      if ((ki & 0x80) == 0) continue;
       if ((ki & 0xc0) != key) return -1;
       len -= 188;
     }
@@ -205,23 +211,57 @@ descrambler_data_key_check(th_descrambler_runtime_t *dr, uint8_t key, int len)
   return len;
 }
 
+/*
+ * The parity of the scrambled packets of a queued block (0x00 even, 0x40
+ * odd), or -1 for a block that tells nothing about it: a key mark, clear
+ * packets, or with a key per PID another PID than pid.
+ */
+static int
+descrambler_data_parity(th_descrambler_runtime_t *dr,
+                        th_descrambler_data_t *dd, int pid)
+{
+  const uint8_t *tsb0 = dd->dd_sbuf.sb_data;
+
+  if (tsb0 == NULL || dd->dd_sbuf.sb_ptr == 0)
+    return -1;
+  if ((tsb0[3] & 0x80) == 0)
+    return -1;
+  if (dr->dr_key_multipid && extractpid(tsb0) != pid)
+    return -1;
+  return tsb0[3] & 0x40;
+}
+
+/*
+ * A packet in dd has the parity ki, another one than the key has: is it a
+ * key change? The blocks queued after dd tell: 1 when dr_paritycheck bytes
+ * of the parity ki follow (key change), 2 when as many of the other parity
+ * follow (a single wrong packet, no key change), 0 to wait for more data.
+ */
 static int
 descrambler_data_analyze(th_descrambler_runtime_t *dr,
                          th_descrambler_data_t *dd, uint8_t ki)
 {
   th_descrambler_data_t *dd2;
-  const uint8_t *tsb0;
-  int packets = 0, blocks = 0;
+  const int pid = extractpid(dd->dd_sbuf.sb_data);
+  int parity;
+  int same = 0;
+  int other = 0;
+  int blocks = 0;
 
   for (dd2 = TAILQ_NEXT(dd, dd_link); dd2; dd2 = TAILQ_NEXT(dd2, dd_link)) {
-    tsb0 = dd->dd_sbuf.sb_data;
-    if (tsb0 == NULL || dd->dd_sbuf.sb_ptr == 0) continue;
-    if ((tsb0[3] & 0x80) != 0 && (tsb0[3] & 0x40) == (ki & 0x40)) {
-      packets += dd2->dd_sbuf.sb_ptr;
-      if (packets >= dr->dr_paritycheck)
+    parity = descrambler_data_parity(dr, dd2, pid);
+    if (parity < 0)
+      continue;
+    if (parity == (ki & 0x40)) {
+      same += dd2->dd_sbuf.sb_ptr;
+      other = 0;
+      if (same >= dr->dr_paritycheck)
         return 1;
     } else {
-      packets = 0;
+      other += dd2->dd_sbuf.sb_ptr;
+      same = 0;
+      if (other >= dr->dr_paritycheck)
+        return 2; /* process packets, no key change */
     }
     if (++blocks > 10)
       return 2; /* process packets, no key change */
@@ -792,7 +832,7 @@ cont:
     if (tk->key_timestamp[0] == 0 ||
         descrambler_data_key_check(dr, 0x80, dr->dr_queue_total) >= 0)
       insert |= 1;
-    tk->key_timestamp[0] = mclk();
+    tk->key_timestamp[0] = tk->key_written[0] = mclk();
     if (dr->dr_ecm_start[0] < dr->dr_ecm_start[1]) {
       dr->dr_ecm_start[0] = dr->dr_ecm_start[1];
       tvhdebug(LS_DESCRAMBLER,
@@ -809,7 +849,7 @@ cont:
     if (tk->key_timestamp[1] == 0 ||
         descrambler_data_key_check(dr, 0xc0, dr->dr_queue_total) >= 0)
       insert |= 2;
-    tk->key_timestamp[1] = mclk();
+    tk->key_timestamp[1] = tk->key_written[1] = mclk();
     if (dr->dr_ecm_start[1] < dr->dr_ecm_start[0]) {
       dr->dr_ecm_start[1] = dr->dr_ecm_start[0];
       tvhdebug(LS_DESCRAMBLER,
@@ -930,12 +970,20 @@ key_late( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t ki, in
   /* constcw - do not handle keys */
   if (dr->dr_key_const)
     return 0;
-  /* required key is older than previous? */
-  if (tk->key_timestamp[kidx] < tk->key_timestamp[kidx^1]) {
-    /* but don't take in account the keys modified just now */
-    if (tk->key_timestamp[kidx^1] + ms2mono(350) < timestamp)
-      goto late;
-  }
+  /* required key not sent since the stream changed to the other parity?
+   * The key of the next period comes with the answer to the ECM of the
+   * current one, after that change; a key sent before it is one or two
+   * periods old. (Changes are seen up to a margin late, hence the room.)
+   * Not compared: the timestamps repeated ECMs move on (key_timestamp). A
+   * service with several ECM PIDs per parity stops that refresh at the
+   * first of them to change, often a CA system no client answers for, a
+   * fraction of a second before the stream changes; the two keys of the
+   * first answer after a start are both refreshed until then, and the next
+   * one looked older than the current one: declared late, it was dropped,
+   * and a client that sends a key only when it changes - OSCam - did not
+   * send it again: no picture until the key changed, a period later */
+  if (tk->key_written[kidx] + 2 * dr->dr_ecm_key_margin < tk->key_start)
+    goto late;
   /* ECM was sent, but no new key was received */
   if (dr->dr_ecm_last_key_time + dr->dr_ecm_key_margin < tk->key_start &&
       (!dr->dr_quick_ecm || dr->dr_ecm_start[kidx] + ms2mono(10) < tk->key_start)) {
@@ -966,21 +1014,22 @@ old_key_flush ( th_descrambler_runtime_t *dr, service_t *t )
 }
 
 static void
-key_flush( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t changed, service_t *t )
+key_flush( th_descrambler_key_t *tk, uint8_t changed,
+           const uint8_t *even, const uint8_t *odd, service_t *t )
 {
   if (!changed)
     return;
-  debug2("%p: key[%d] flush2", dr, tk->key_pid);
+  debug2("%p: key[%d] flush2", t->s_descramble, tk->key_pid);
   tk->key_csa.csa_flush(&tk->key_csa, (mpegts_service_t *)t);
   /* update the keys */
   if (changed & 1) {
-    debug2("%p: even key[%d] set for decoder", dr, tk->key_pid);
-    tvhcsa_set_key_even(&tk->key_csa, tk->key_data[0]);
+    debug2("%p: even key[%d] set for decoder", t->s_descramble, tk->key_pid);
+    tvhcsa_set_key_even(&tk->key_csa, even);
     tk->key_valid |= 0x40;
   }
   if (changed & 2) {
-    debug2("%p: odd key[%d] set for decoder", dr, tk->key_pid);
-    tvhcsa_set_key_odd(&tk->key_csa, tk->key_data[1]);
+    debug2("%p: odd key[%d] set for decoder", t->s_descramble, tk->key_pid);
+    tvhcsa_set_key_odd(&tk->key_csa, odd);
     tk->key_valid |= 0x80;
   }
 }
@@ -1087,6 +1136,26 @@ descrambler_descramble ( service_t *t,
     return 1;
   }
 
+  /*
+   * The queue holds packets which wait for a key. Without a key it is not
+   * processed, and its head is dropped when it is full: the clear streams
+   * of the service would be lost with it, the AIT of an HbbTV application
+   * for one. The clear packets of the streams which are neither video,
+   * audio nor PCR (AIT, teletext, subtitles, ECM, ...) need no key:
+   * they pass now, ahead of the queued packets (and after those the CSA
+   * engine holds, so a stream keeps its order). Video, audio and the PCR
+   * (its stream, and whatever stream carries it) stay in the queue, in
+   * their order: a PCR ahead of the queued audio/video would run the clock
+   * of the parser, and of a pass-through client, away from them.
+   */
+  if ((tsb[3] & 0xc0) == 0 && st && !SCT_ISAV(st->es_type) &&
+      st->es_type != SCT_PCR && st->es_pid != t->s_components.set_pcr_pid) {
+    old_key_flush(dr, t);
+    debug2("%p: direct2 %d, %s[%d]", dr, len, keystr(tsb), extractpid(tsb));
+    ts_recv_packet0((mpegts_service_t *)t, st, tsb, len);
+    return 1;
+  }
+
   update_tk = 0;
   flush_data = 0;
   if (dr->dr_ca_resolved > 0) {
@@ -1098,7 +1167,8 @@ descrambler_descramble ( service_t *t,
       tsb2 = sb->sb_data;
       len2 = sb->sb_ptr;
       if (dd->dd_key) {
-        key_flush(dr, dd->dd_key, dd->dd_key_changed, t);
+        key_flush(dd->dd_key, dd->dd_key_changed,
+                  dd->dd_key_data[0], dd->dd_key_data[1], t);
         dd->dd_key = NULL;
       }
       if (len2 == 0)
@@ -1239,15 +1309,20 @@ next:
       if (tk->key_start == 0) {
         /* do not use the first TS packet to decide - it may be wrong */
         while (dr->dr_queue_total > dr->dr_initial_paritycheck) {
-          if (descrambler_data_key_check(dr, ki & 0xc0, dr->dr_initial_paritycheck) == 0) {
+          r = descrambler_data_key_check(dr, ki & 0xc0, dr->dr_initial_paritycheck);
+          if (r == 0) {
             tvhtrace(LS_DESCRAMBLER, "initial stream key[%d] set to %s for service \"%s\"",
                                     tk->key_pid, (ki & 0x40) ? "odd" : "even",
                                     ((mpegts_service_t *)t)->s_dvb_svcname);
             key_update(t, tk, ki, mclk());
             break;
-          } else {
-            descrambler_data_cut(dr, 188);
           }
+          /* fewer scrambled packets queued than the check needs (clear
+           * ones of the service are queued too): wait for more of them;
+           * the head is cut only while the other parity is among them */
+          if (r > 0)
+            break;
+          descrambler_data_cut(dr, 188);
         }
       } else if (key_changed(dr, tk, ki, mclk())) {
         tvhtrace(LS_DESCRAMBLER, "stream key[%d] changed to %s for service \"%s\"",

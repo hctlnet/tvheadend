@@ -79,6 +79,8 @@ typedef struct th_descrambler_key {
   uint64_t key_initial_interval;
   int64_t  key_start;
   int64_t  key_timestamp[2];
+  int64_t  key_written[2];  /* when the CA client sent each key last (key_timestamp
+                               is also moved on by repeated ECMs) */
   uint8_t  key_index;
   uint8_t  key_valid;
   uint8_t  key_type_overwritten;

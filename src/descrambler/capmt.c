@@ -498,7 +498,10 @@ capmt_pid_flush_adapter(capmt_t *capmt, int adapter)
   mux = mmi ? mmi->mmi_mux : NULL;
   for (i = 0; i < MAX_PIDS; i++) {
     o = &ca->ca_pids[i];
-    if ((pid = o->pid) > 0) {
+    pid = o->pid;
+    if (pid == PID_UNUSED || pid == PID_BLOCKED)
+      continue;
+    if (pid > 0) {
       o->pid = PID_BLOCKED;
       o->pid_refs = 0;
       /* ECM pids were opened with the fast table flag (capmt_pid_add),
@@ -686,8 +689,18 @@ capmt_write_msg(capmt_t *capmt, int adapter, int sid, const uint8_t *buf, size_t
       caclient_set_status((caclient_t *)capmt,
                           fd >= 0 ? CACLIENT_STATUS_CONNECTED :
                                     CACLIENT_STATUS_READY);
-      if (fd >= 0)
+      if (fd >= 0) {
         capmt_notify_server(capmt, NULL, 1);
+        /* a new connection of the network protocol: its greeting is at the
+         * head of the queue (capmt_connect) and the list of the services
+         * behind it. The message this was called for - taken off the queue
+         * before - is of the connection that is gone: ECM data for a
+         * filter set there, a CA PMT the list replaces. It does not go
+         * out, least of all before the greeting (the server would read it
+         * with the protocol version of no greeting) */
+        if (capmt_oscam_netproto(capmt))
+          return 0;
+      }
     }
   } else {  // standard old capmt mode
     i = 0;
@@ -746,6 +759,8 @@ capmt_queue_msg
    const uint8_t *buf, size_t len, int flags)
 {
   capmt_message_t *msg, *msg2;
+
+  lock_assert(&capmt->capmt_mutex);
 
   if (flags & CAPMT_MSG_CLEAR) {
     for (msg = TAILQ_FIRST(&capmt->capmt_writeq); msg; msg = msg2) {
@@ -1011,8 +1026,11 @@ capmt_send_client_info(capmt_t *capmt)
     len = sizeof(buf) - 7 - 1;
   buf[6] = len;
 
+  /* (from capmt_connect(), which runs without the lock) */
+  tvh_mutex_lock(&capmt->capmt_mutex);
   capmt_queue_msg(capmt, 0, 0, (uint8_t *)&buf, len + 7,
                   CAPMT_MSG_FAST|CAPMT_MSG_NODUP|CAPMT_MSG_HELLO);
+  tvh_mutex_unlock(&capmt->capmt_mutex);
 }
 
 static void
@@ -1163,10 +1181,12 @@ end:
 static void
 capmt_notify_server(capmt_t *capmt, capmt_service_t *ct, int force)
 {
-  /* flush out the greeting */
-  if (capmt_oscam_netproto(capmt))
-    capmt_flush_queue(capmt, 0);
-
+  /* (the queue goes out from the capmt thread only, which each queued
+   * message wakes: the greeting first, it is at the head - also on a
+   * connection made anew while a message was written, capmt_write_msg.
+   * Written from here, under global_lock, a dead socket was connected
+   * anew with a 2 s timeout, and two threads wrote the queue in an order
+   * of their own) */
   tvh_mutex_lock(&capmt->capmt_mutex);
   if (capmt_oscam_new(capmt)) {
     if (!LIST_EMPTY(&capmt->capmt_services))
@@ -2299,6 +2319,11 @@ capmt_caid_change(th_descrambler_t *td)
         t->s_dvb_prefcapid != st->es_pid)
       continue;
     LIST_FOREACH(c, &st->es_caids, link) {
+      /* a CA id a CA filter excludes: not used, as at the service start -
+       * otherwise it is added here and removed again below, and the CA
+       * client sets the service up anew on every call */
+      if (!c->use)
+        continue;
       /* a forced CA id: only that one, as at the service start - otherwise
        * a PMT update adds the others and the CA client sets the service up
        * anew (stop, new CA PMT) */
@@ -2306,7 +2331,7 @@ capmt_caid_change(th_descrambler_t *td)
         continue;
       /* search ecmpid in list */
       LIST_FOREACH(cce, &ct->ct_caid_ecm, cce_link)
-        if (c->use && cce->cce_caid == c->caid &&
+        if (cce->cce_caid == c->caid &&
             cce->cce_providerid == c->providerid &&
             st->es_pid == cce->cce_ecmpid)
           break;
@@ -2371,8 +2396,13 @@ capmt_caid_change(th_descrambler_t *td)
   tvh_mutex_unlock(&t->s_stream_mutex);
   tvh_mutex_unlock(&capmt->capmt_mutex);
 
-  if (change)
+  if (change) {
+    /* OSCam stopped descrambling and gets a new CA PMT: the ECM it was
+     * working on is gone - the current one has to go out again, also if
+     * it did not change (as cc_flush_services() does for cclient) */
+    descrambler_flush_table_data((service_t *)t);
     capmt_notify_server(capmt, ct, 1);
+  }
 }
 
 static void
