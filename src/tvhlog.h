@@ -205,6 +205,7 @@ enum {
 #endif
   LS_UDP,
   LS_RATINGLABELS,
+  LS_DVBBUFFER,
   LS_LAST     /* keep this last */
 };
 

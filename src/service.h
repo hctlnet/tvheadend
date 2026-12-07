@@ -346,6 +346,19 @@ typedef struct service {
   int s_streaming_live;
   int s_running;
   int s_pending_restart;
+#if ENABLE_DVBBUFFER
+  int s_dvbbuffer_backlog;  /* subscriptions waiting for / in the ring content
+                               pass of a warm mux (mi_output_lock) */
+  int s_dvbbuffer_start;    /* started with such a backlog: the stream begins
+                               with it until the service runs (a PMT that
+                               differs from the saved one builds the start
+                               anew before) */
+  int s_dvbbuffer_live;     /* past its start (its ring content pass is done,
+                               or it had none): a PID opened for it later
+                               gets the ring content of that PID only, the
+                               service is not started from the ring again
+                               (mi_output_lock) */
+#endif
 
   // Live status
 #define TSS_LIVE             0x01

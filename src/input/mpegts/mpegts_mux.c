@@ -28,6 +28,7 @@
 #include "dvb_charset.h"
 #include "epggrab.h"
 #include "config.h"
+#include "dvbbuffer/tvh_dvbbuffer.h"
 
 #include <assert.h>
 
@@ -431,12 +432,14 @@ mpegts_submux_chain_new ( mpegts_mux_t *sub )
 }
 #endif
 
-/* (a mux that names itself as its parent has none: a walk up ends) */
+/* (a mux that names itself as its parent has none: a walk up ends; nor
+ * has one that names a mux of another network - the way down looks for
+ * the sub-muxes of a mux in its network only, mpegts_submux_child) */
 mpegts_mux_t *
 mpegts_submux_parent ( const mpegts_mux_t *mm )
 {
   mpegts_mux_t *p = mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
-  return p == mm ? NULL : p;
+  return p == mm || (p && p->mm_network != mm->mm_network) ? NULL : p;
 }
 
 /* (the muxes of its network: a mux is in the network of the mux it is in) */
@@ -603,8 +606,11 @@ scan_result_tab[] = {
 };
 
 /* the parent of a sub-mux: not the mux itself, nor one of its own sub-muxes
- * - the walks up to the root would never end. (An unknown uuid is taken:
- * at the start the parent may come later) */
+ * - the walks up to the root would never end -, nor a mux of another
+ * network: its sub-muxes are looked for in its network (stopped and
+ * deleted with it, mpegts_submux_child). (An unknown uuid is taken: at the
+ * start the parent may come later; mpegts_submux_parent() does not take
+ * one of another network then) */
 static int
 mpegts_mux_class_parent_set ( void *o, const void *v )
 {
@@ -614,7 +620,13 @@ mpegts_mux_class_parent_set ( void *o, const void *v )
 
   if (strcmp(s ?: "", mm->mm_sub_parent ?: "") == 0)
     return 0;
-  for (p = s ? mpegts_mux_find(s) : NULL, depth = 0; p && depth < 64; depth++) {
+  p = s ? mpegts_mux_find(s) : NULL;
+  if (p && p->mm_network != mm->mm_network) {
+    tvherror(LS_MPEGTS, "%s - the parent %s is a mux of another network, not taken",
+             mm->mm_nicename ?: "mux", s);
+    return 0;
+  }
+  for (depth = 0; p && depth < 64; depth++) {
     if (p == mm) {
       tvherror(LS_MPEGTS, "%s - the parent %s is the mux itself or in it, not taken",
                mm->mm_nicename ?: "mux", s);
@@ -808,6 +820,9 @@ mpegts_mux_class_enabled_notify ( void *p, const char *lang )
       mm->mm_probe_fresh = 0;
     }
   }
+#if ENABLE_DVBBUFFER
+  dvbbuffer_mux_enabled_notify();
+#endif
 }
 
 void
@@ -1191,6 +1206,30 @@ const idclass_t mpegts_mux_class =
       .off      = offsetof(mpegts_mux_t, mm_sid_filter),
       .opts     = PO_HIDDEN | PO_EXPERT
     },
+#if ENABLE_DVBBUFFER
+    {
+      .type     = PT_BOOL,
+      .id       = "prebuffer",
+      .name     = N_("Prebuffer (instant zapping)"),
+      .desc     = N_("Keep this mux tuned with a low weight and hold the "
+                     "last seconds of the whole transport stream in RAM."),
+      .off      = offsetof(mpegts_mux_t, mm_prebuffer),
+      .notify   = dvbbuffer_mux_prebuffer_notify,
+      .opts     = PO_ADVANCED
+    },
+    {
+      .type     = PT_STR,
+      .id       = "ecm_prefetch",
+      .name     = N_("ECM prefetch PIDs"),
+      .desc     = N_("ECM PIDs of a prebuffer mux whose ECMs are sent to "
+                     "OSCam (camd35) as they change, so that their keys are "
+                     "in its cache when a service starts. Comma separated, "
+                     "0x for hexadecimal, at most 16."),
+      .off      = offsetof(mpegts_mux_t, mm_ecm_prefetch),
+      .notify   = dvbbuffer_mux_prefetch_notify,
+      .opts     = PO_ADVANCED
+    },
+#endif
     {
       .type     = PT_TIME,
       .id       = "created",
@@ -1329,6 +1368,9 @@ mpegts_mux_free ( mpegts_mux_t *mm )
   free(mm->mm_provider_network_name);
   free(mm->mm_crid_authority);
   free(mm->mm_charset);
+#if ENABLE_DVBBUFFER
+  free(mm->mm_ecm_prefetch);
+#endif
   free(mm->mm_epg_module_id);
   free(mm->mm_sub_parent);
   free(mm->mm_sub_chain);

@@ -28,6 +28,7 @@
 #include "input/mpegts/tsdemux.h"
 #include "dvbcam.h"
 #include "streaming.h"
+#include "dvbbuffer/tvh_dvbbuffer.h"
 
 #if 0
 #define DEBUG2 1
@@ -209,6 +210,54 @@ descrambler_data_key_check(th_descrambler_runtime_t *dr, uint8_t key, int len)
     dd = TAILQ_NEXT(dd, dd_link);
   }
   return len;
+}
+
+#if ENABLE_DVBBUFFER
+/*
+ * The ring start of a service is over because its time ran out (no key
+ * came, or none was asked for): the queue goes back to its live size at
+ * once. It is cut only where a packet is queued, and a service no ECM was
+ * sent for, or one whose CA clients all failed, queues none any more - the
+ * backlog and the live packets collected for the start stayed until the
+ * service stopped
+ */
+static void
+descrambler_ring_end(th_descrambler_runtime_t *dr)
+{
+  const uint32_t keep = MAX(300, config.descrambler_buffer) * 188;
+
+  dr->dr_ring = 0;
+  if (dr->dr_queue_total > keep)
+    descrambler_data_cut(dr, dr->dr_queue_total - keep);
+}
+#endif
+
+/*
+ * Fill a temporary buffer until the keys are known to make streaming faster
+ */
+static void
+descrambler_queue_data(th_descrambler_runtime_t *dr, service_t *t,
+                       const uint8_t *tsb, int len)
+{
+  uint32_t dbuflen = MAX(300, config.descrambler_buffer);
+
+#if ENABLE_DVBBUFFER
+  if (dr->dr_ring)    /* the whole backlog waits for its first key */
+    dbuflen = MAX(dbuflen, dvbbuffer_backlog_packets());
+#endif
+  if (dr->dr_queue_total >= dbuflen * 188) {
+    descrambler_data_cut(dr, MAX((dbuflen / 10) * 188, len));
+    if (dr->dr_last_err + sec2mono(10) < mclk()) {
+      dr->dr_last_err = mclk();
+      tvherror(LS_DESCRAMBLER, "cannot decode packets for service \"%s\"",
+               ((mpegts_service_t *)t)->s_dvb_svcname);
+    } else {
+      tvhtrace(LS_DESCRAMBLER, "cannot decode packets for service \"%s\"",
+               ((mpegts_service_t *)t)->s_dvb_svcname);
+    }
+  }
+  descrambler_data_append(dr, tsb, len);
+  service_set_streaming_status_flags(t, TSS_NO_ACCESS);
 }
 
 /*
@@ -963,6 +1012,17 @@ key_valid ( th_descrambler_key_t *tk, uint8_t ki )
   return tk && (tk->key_valid & mask);
 }
 
+/* the service gets the packets of its ring backlog pass (dvbbuffer) */
+static inline int
+descrambler_ring_backlog( service_t *t )
+{
+#if ENABLE_DVBBUFFER
+  return t->s_dvbbuffer_backlog;
+#else
+  return 0;
+#endif
+}
+
 static inline int
 key_late( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t ki, int64_t timestamp )
 {
@@ -973,15 +1033,16 @@ key_late( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t ki, in
   /* required key not sent since the stream changed to the other parity?
    * The key of the next period comes with the answer to the ECM of the
    * current one, after that change; a key sent before it is one or two
-   * periods old. (Changes are seen up to a margin late, hence the room.)
-   * Not compared: the timestamps repeated ECMs move on (key_timestamp). A
-   * service with several ECM PIDs per parity stops that refresh at the
-   * first of them to change, often a CA system no client answers for, a
-   * fraction of a second before the stream changes; the two keys of the
-   * first answer after a start are both refreshed until then, and the next
-   * one looked older than the current one: declared late, it was dropped,
-   * and a client that sends a key only when it changes - OSCam - did not
-   * send it again: no picture until the key changed, a period later */
+   * periods old. (Changes are seen up to a margin late - after a start
+   * from a ring backlog the whole margin - hence the room.) Not compared:
+   * the timestamps repeated ECMs move on (key_timestamp). A service with
+   * several ECM PIDs per parity stops that refresh at the first of them
+   * to change, often a CA system no client answers for, a fraction of a
+   * second before the stream changes; the two keys of the first answer
+   * after a start are both refreshed until then, and the next one looked
+   * older than the current one: declared late, it was dropped, and a
+   * client that sends a key only when it changes - OSCam - did not send
+   * it again: no picture until the key changed, a period later */
   if (tk->key_written[kidx] + 2 * dr->dr_ecm_key_margin < tk->key_start)
     goto late;
   /* ECM was sent, but no new key was received */
@@ -1098,7 +1159,6 @@ descrambler_descramble ( service_t *t,
   th_descrambler_key_t *tk;
   th_descrambler_data_t *dd, *dd_next;
   int len2, len3, r, flush_data, update_tk;
-  uint32_t dbuflen;
   const uint8_t *tsb2;
   int64_t now;
   uint_fast8_t ki;
@@ -1116,6 +1176,25 @@ descrambler_descramble ( service_t *t,
 
   if (dr->dr_descramble)
     return dr->dr_descramble(t, st, tsb, len);
+
+#if ENABLE_DVBBUFFER
+  /* packets of a ring backlog pass: this service starts in the past - the
+   * live-only behaviour (drop until the ECM is out, parity from a check of
+   * the newest packets) would cut that start; live again once the backlog
+   * is out of the queue */
+  /* (for as long as the key's way takes - the time the live start filters
+   * wait too, dvbbuffer_hold_time: without a key the queue would stay
+   * that big for as long as the service runs) */
+  if (t->s_dvbbuffer_backlog && dr->dr_ring_until == 0) {
+    dr->dr_ring = 1;
+    dr->dr_ring_until = mclk() + dvbbuffer_hold_time();
+  } else if (dr->dr_ring && mclk() >= dr->dr_ring_until) {
+    descrambler_ring_end(dr);
+  } else if (!t->s_dvbbuffer_backlog && dr->dr_queue_total == 0) {
+    dr->dr_ring = 0;
+    dr->dr_ring_until = 0;
+  }
+#endif
 
   if (!dr->dr_key_multipid) {
     tk = &dr->dr_keys[0];
@@ -1306,7 +1385,30 @@ next:
       } else {
         tk = &dr->dr_keys[0];
       }
-      if (tk->key_start == 0) {
+      if (tk->key_start == 0 && dr->dr_ring) {
+        /* a backlog from a ring buffer waits for its first key as a whole:
+         * the check below would cut its oldest packets when it holds a key
+         * change (the newest packets have the other parity). The parity
+         * starts with the first live packet and follows the packets that
+         * come next as with live data (the next branch); which key a packet
+         * needs the CSA engine takes from its own scrambling bits. Packets
+         * of the backlog only queue: its first ones, seconds old, may be of
+         * the period before - in about half of the starts on ORF - and the
+         * live packets "changed" the parity back when the margin was over,
+         * a change the stream never made: the next real one then looked as
+         * if no key had come since (key_late), and the key was dropped */
+        if (!descrambler_ring_backlog(t)) {
+          tvhtrace(LS_DESCRAMBLER, "initial stream key[%d] set to %s (ring backlog) for service \"%s\"",
+                                  tk->key_pid, (ki & 0x40) ? "odd" : "even",
+                                  ((mpegts_service_t *)t)->s_dvb_svcname);
+          key_update(t, tk, ki, mclk());
+          /* (its parity begins now, as far as the queue knows - not a
+           * minute ago, as a first update assumes: the queued backlog may
+           * hold the parity before it, and those packets would change the
+           * index to the old parity when the key comes) */
+          tk->key_start = mclk();
+        }
+      } else if (tk->key_start == 0) {
         /* do not use the first TS packet to decide - it may be wrong */
         while (dr->dr_queue_total > dr->dr_initial_paritycheck) {
           r = descrambler_data_key_check(dr, ki & 0xc0, dr->dr_initial_paritycheck);
@@ -1332,26 +1434,15 @@ next:
       }
     }
 queue:
-    if (dr->dr_ca_count != dr->dr_ca_failed) {
-      /*
-       * Fill a temporary buffer until the keys are known to make
-       * streaming faster.
-       */
-      dbuflen = MAX(300, config.descrambler_buffer);
-      if (dr->dr_queue_total >= dbuflen * 188) {
-        descrambler_data_cut(dr, MAX((dbuflen / 10) * 188, len));
-        if (dr->dr_last_err + sec2mono(10) < mclk()) {
-          dr->dr_last_err = mclk();
-          tvherror(LS_DESCRAMBLER, "cannot decode packets for service \"%s\"",
-                   ((mpegts_service_t *)t)->s_dvb_svcname);
-        } else {
-          tvhtrace(LS_DESCRAMBLER, "cannot decode packets for service \"%s\"",
-                   ((mpegts_service_t *)t)->s_dvb_svcname);
-        }
-      }
-      descrambler_data_append(dr, tsb, len);
-      service_set_streaming_status_flags(t, TSS_NO_ACCESS);
-    }
+    if (dr->dr_ca_count != dr->dr_ca_failed)
+      descrambler_queue_data(dr, t, tsb, len);
+  } else if (dr->dr_ring && !dr->dr_skip && dr->dr_ca_count > 0 &&
+             dr->dr_ca_count != dr->dr_ca_failed) {
+    /* ring backlog, no ECM sent yet: keep the packets as after it - the key
+     * may come soon, the ECM may even follow them in the backlog. (Clear
+     * packets of the streams that need no key went on above; what comes
+     * here clear is audio, video or the PCR, which keep their order) */
+    descrambler_queue_data(dr, t, tsb, len);
   } else {
     if (dr->dr_skip || dr->dr_ca_count == 0)
       ts_skip_packet2((mpegts_service_t *)t, tsb, len);

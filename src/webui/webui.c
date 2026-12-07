@@ -33,6 +33,7 @@
 #include "imagecache.h"
 #include "lang_codes.h"
 #include "intlconv.h"
+#include "dvbbuffer/tvh_dvbbuffer.h"
 #if ENABLE_MPEGTS
 #include "input.h"
 #endif
@@ -1251,6 +1252,46 @@ page_http_playlist_auth
   return page_http_playlist_(hc, remain, opaque, URLAUTH_CODE);
 }
 
+/* the queue size a client asks for ("qsize"), dflt when it gives none or
+ * one that is no positive number; at most 512 MB */
+#define HTTP_STREAM_QSIZE_MAX (512 * 1024 * 1024)
+static size_t
+http_stream_arg_qsize(http_connection_t *hc, size_t dflt)
+{
+  const char *str = http_arg_get(&hc->hc_req_args, "qsize");
+  char *end;
+  long long v;
+
+  if (str == NULL)
+    return dflt;
+  v = strtoll(str, &end, 10);
+  if (end == str || v <= 0)
+    return dflt;
+  return v > HTTP_STREAM_QSIZE_MAX ? HTTP_STREAM_QSIZE_MAX : (size_t)v;
+}
+
+/*
+ * Instant zapping: a stream may start with a burst from the ring buffer
+ * (the backlog of a warm mux) - the queue takes it instead of dropping data
+ * silently. How big a start is, the buffer says: with the live start of
+ * the profile the newest part of the backlog at most, without it all of it
+ */
+static inline size_t
+http_stream_qsize(const profile_t *pro, size_t qsize)
+{
+#if ENABLE_DVBBUFFER
+  size_t need = DVBBUFFER_START_QUEUE;
+
+  if (dvbbuffer_mux_count() > 0) {
+    if (pro && !pro->pro_dvbbuffer_live)
+      need = MAX(need, dvbbuffer_backlog_bytes() + (DVBBUFFER_START_QUEUE - DVBBUFFER_START_BURST));
+    if (qsize < need)
+      qsize = need;
+  }
+#endif
+  return qsize;
+}
+
 /**
  * Subscribes to a service and starts the streaming loop
  */
@@ -1290,10 +1331,7 @@ http_stream_service(http_connection_t *hc, service_t *service, int weight)
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
 
-  if ((str = http_arg_get(&hc->hc_req_args, "qsize")))
-    qsize = atoll(str);
-  else
-    qsize = 1500000;
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -1402,10 +1440,7 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
     return HTTP_STATUS_NOT_ALLOWED;    
   }
 
-  if ((str = http_arg_get(&hc->hc_req_args, "qsize")))
-    qsize = atoll(str);
-  else
-    qsize = 1500000;
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -1461,10 +1496,7 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
 
-  if ((str = http_arg_get(&hc->hc_req_args, "qsize")))
-    qsize = atoll(str);
-  else
-    qsize = 10000000;
+  qsize = http_stream_arg_qsize(hc, 10000000);
 
   mpegts_pid_init(&pids);
   if ((str = http_arg_get(&hc->hc_req_args, "pids"))) {
@@ -1532,7 +1564,6 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
   profile_t *pro;
   profile_chain_t prch;
   muxer_hints_t *hints;
-  char *str;
   size_t qsize;
   const char *name;
   void *tcp_id;
@@ -1550,10 +1581,7 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
 
-  if ((str = http_arg_get(&hc->hc_req_args, "qsize")))
-    qsize = atoll(str);
-  else
-    qsize = 1500000;
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -1652,10 +1680,7 @@ udp_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
     return HTTP_STATUS_NOT_ALLOWED;    
   }
 
-  if ((str = http_arg_get(&hc->hc_req_args, "qsize")))
-    qsize = atoll(str);
-  else
-    qsize = 1500000;
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
 
  hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 

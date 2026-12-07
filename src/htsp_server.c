@@ -47,6 +47,7 @@
 
 #include "settings.h"
 #include "epggrab.h"  //Needed to be able to test for epggrab_conf.epgdb_processparentallabels
+#include "dvbbuffer/tvh_dvbbuffer.h"
 
 /* **************************************************************************
  * Datatypes and variables
@@ -215,6 +216,9 @@ typedef struct htsp_subscription {
   int64_t hs_rate;
   int64_t hs_rate_at;       /* start of the current measuring second */
   int64_t hs_rate_bytes;    /* payload since then */
+#if ENABLE_DVBBUFFER
+  int64_t hs_start_burst;   /* mclk() until which the start burst may queue */
+#endif
 
 #define NUM_FILTERED_STREAMS (64*8)
 
@@ -4380,19 +4384,29 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
    * puts up to a second of it into the queue at once, which the fixed depth
    * (500 kB: a fifth of a second of UHD) does not hold. */
   now = getmonoclock();
-  if (hs->hs_rate_at == 0 || now - hs->hs_rate_at >= sec2mono(3)) {
-    /* the first packet, or after a pause (a new session of the source):
-     * measure anew, the idle time would dilute the rate */
-    hs->hs_rate = 0;
+#if ENABLE_DVBBUFFER
+  if (hs->hs_start_burst && mclk() < hs->hs_start_burst) {
+    /* the start burst from the ring - seconds of the stream at once - is no
+     * rate of the source: the measuring starts after it */
     hs->hs_rate_at = now;
     hs->hs_rate_bytes = 0;
-  }
-  hs->hs_rate_bytes += pktbuf_len(pkt->pkt_payload);
-  if (now - hs->hs_rate_at >= sec2mono(1)) {
-    int64_t r = hs->hs_rate_bytes * MONOCLOCK_RESOLUTION / (now - hs->hs_rate_at);
-    hs->hs_rate = hs->hs_rate ? (hs->hs_rate * 3 + r) / 4 : r;
-    hs->hs_rate_at = now;
-    hs->hs_rate_bytes = 0;
+  } else
+#endif
+  {
+    if (hs->hs_rate_at == 0 || now - hs->hs_rate_at >= sec2mono(3)) {
+      /* the first packet, or after a pause (a new session of the source):
+       * measure anew, the idle time would dilute the rate */
+      hs->hs_rate = 0;
+      hs->hs_rate_at = now;
+      hs->hs_rate_bytes = 0;
+    }
+    hs->hs_rate_bytes += pktbuf_len(pkt->pkt_payload);
+    if (now - hs->hs_rate_at >= sec2mono(1)) {
+      int64_t r = hs->hs_rate_bytes * MONOCLOCK_RESOLUTION / (now - hs->hs_rate_at);
+      hs->hs_rate = hs->hs_rate ? (hs->hs_rate * 3 + r) / 4 : r;
+      hs->hs_rate_at = now;
+      hs->hs_rate_bytes = 0;
+    }
   }
 
   /* the queue depth the client asked for, as asked (a small one keeps the
@@ -4405,6 +4419,11 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
     if (rdepth > depth)
       depth = rdepth;
   }
+#if ENABLE_DVBBUFFER
+  /* instant zapping: room for the start burst from the ring buffer */
+  if (hs->hs_start_burst && mclk() < hs->hs_start_burst)
+    depth *= 8;
+#endif
 
   if(video &&
      ((qlen > depth     && pkt->v.pkt_frametype == PKT_B_FRAME) ||
@@ -4520,6 +4539,14 @@ htsp_subscription_start(htsp_subscription_t *hs, const streaming_start_t *ss)
   const source_info_t *si;
 
   tvhdebug(LS_HTSP, "%s - subscription start", hs->hs_htsp->htsp_logname);
+#if ENABLE_DVBBUFFER
+  /* instant zapping: the stream starts with a burst from the ring buffer -
+   * not a slow client, the queue protection below gets room for it; for
+   * as long as a live start may hold it (a scrambled one: until the key).
+   * A restart in the burst (its start says no backlog) keeps the time */
+  if (ss->ss_dvbbuffer)
+    hs->hs_start_burst = mclk() + dvbbuffer_hold_time();
+#endif
 
   for(i = 0; i < ss->ss_num_components && !hs->hs_early_start; i++) {
     const streaming_start_component_t *ssc = &ss->ss_components[i];

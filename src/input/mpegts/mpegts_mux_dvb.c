@@ -474,6 +474,14 @@ dvb_mux_isi_follow ( mpegts_mux_t *mm )
   if (isi < 0 || (parent = mpegts_submux_parent(mm)) == NULL ||
       !idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
     return;
+  /* the stream it is tuned to is that of its chain, whatever else of its
+   * tuning stays its own */
+  if (lm->lm_tuning.dmc_fe_stream_id != isi) {
+    tvhdebug(LS_MPEGTS, "%s - the stream of its chain: %d (was %d)", mm->mm_nicename,
+             isi, lm->lm_tuning.dmc_fe_stream_id);
+    lm->lm_tuning.dmc_fe_stream_id = isi;
+    idnode_changed(&mm->mm_id);
+  }
   /* the transponder is found near the stream's own tuning only (other FEC,
    * delivery system, PLS: a mux of the transponder that never locked, an
    * upstream configuration made one for the NIT entry): the stream follows
@@ -540,6 +548,29 @@ dvb_mux_dvbs_class_frames_set ( void *o, const void *v )
     return 0;
   lm->lm_frames = frames;
   lm->lm_frames_trial = 0;
+  return 1;
+}
+
+/* the stream id of an input stream of a transponder is that of its chain
+ * ("bbf-ts stream=<n>", which the BBFrames take): another one is not
+ * taken - the chain is what is changed. (At the load the stream follows
+ * the chain whatever order they come in: dvb_network_isi_load) */
+static int
+dvb_mux_dvbs_class_stream_id_set ( void *o, const void *v )
+{
+  dvb_mux_t *lm = o;
+  const int id = *(const int *)v;
+  const int isi = mpegts_submux_isi((mpegts_mux_t *)lm);
+
+  if (id == lm->lm_tuning.dmc_fe_stream_id)
+    return 0;
+  if (isi >= 0 && id != isi) {
+    if (!lm->mm_in_load)
+      tvhwarn(LS_MPEGTS, "%s - the stream id of an input stream is that of its chain (%d), "
+              "%d is not taken", lm->mm_nicename ?: "", isi, id);
+    return 0;
+  }
+  lm->lm_tuning.dmc_fe_stream_id = id;
   return 1;
 }
 
@@ -625,6 +656,7 @@ const idclass_t dvb_mux_dvbs_class =
       .name     = N_("ISI (Stream ID)"),
       .desc     = N_("The stream ID used for the mux."),
       .off      = offsetof(dvb_mux_t, lm_tuning.dmc_fe_stream_id),
+      .set      = dvb_mux_dvbs_class_stream_id_set,
       .def.i	= DVB_NO_STREAM_ID_FILTER,
       .opts     = PO_EXPERT
     },

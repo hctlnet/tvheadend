@@ -23,6 +23,7 @@
 #if ENABLE_DECAP
 #include "input/mpegts/mpegts_decap.h"
 #endif
+#include "dvbbuffer/tvh_dvbbuffer.h"
 
 /******************************************************************************
  * Timer
@@ -175,12 +176,17 @@ mpegts_network_scan_submux_kick ( mpegts_mux_t *mm )
 /*
  * Whether the scan of a tuned mux joins it at once: everything that holds
  * it weighs less than the scan (a keep; for a scan of a user also an EPG
- * grab), or it runs for nobody but subscriptions that never move a dish
- * (SUBSCRIPTION_NOMOVE: an OTA EPG grab). The scan joins those whatever
- * they weigh: an OTA EPG grab weighs more than an idle or a planned scan,
- * but it only reads tables of the stream that is tuned, as the scan does -
- * the two do not disturb each other, and the scan need not have the mux
- * tuned once more when the grab is over.
+ * grab and a mux kept warm), or it runs for nobody but subscriptions that
+ * never move a dish (SUBSCRIPTION_NOMOVE). Those are two kinds, and the
+ * scan joins both whatever they weigh:
+ * - a mux kept warm (dvbbuffer): it stays as it is, its scan would wait for
+ *   good;
+ * - an OTA EPG grab: it weighs more than an idle or a planned scan, but it
+ *   only reads tables of the stream that is tuned, as the scan does - the
+ *   two do not disturb each other, and the scan need not have the mux tuned
+ *   once more when the grab is over. Also that of a sub-mux in the mux: the
+ *   subscription of the sub-mux on it never moves a dish while none of its
+ *   clients does.
  * Else the scan waits for the mux to be started again.
  */
 static int
@@ -257,8 +263,8 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
    * less weight than the scan holds (an EPG grab, a keep): the scan joins it
    * at once instead of waiting until it is let go */
   if (mm->mm_active) {
-    /* (one held only by subscriptions that never move a dish stays as it
-     * is: its scan runs on it, it would wait for good otherwise) */
+    /* (one that is only kept warm stays as it is: its scan runs on it, it
+     * would wait for good otherwise) */
     if (!mpegts_network_scan_may_join(mm)) {
       tvhtrace(LS_MPEGTS, "%s - scan skipped, mux is already tuned", mm->mm_nicename);
       return 0;
@@ -888,6 +894,10 @@ mpegts_network_scan_mux_start ( mpegts_mux_t *mm, int probe )
   /* what the stages find in it: its sub-muxes */
   if (probe)
     mpegts_probe_scan(mm);
+#endif
+#if ENABLE_DVBBUFFER
+  /* the transponder stays tuned after the scan, as a recently used mux */
+  dvbbuffer_mux_scanned(mm, mm->mm_scan_flags);
 #endif
   /* what the PIDs of a blindscan tune carry */
   mpegts_network_scan_pidstats_start(mm);
