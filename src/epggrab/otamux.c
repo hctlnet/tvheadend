@@ -98,11 +98,22 @@ htsmsg_t *epggrab_ota_module_id_list( const char *lang )
   return l;
 }
 
+/* The EPG module of a mux, if id is one. Not a module that supplements the
+ * EPG (it runs next to the module of a mux and is never the one a grab is
+ * for): a mux an older version marked with it is one without a module -
+ * the one place for this rule; the lists of the modules leave such a
+ * module out. */
 const char *epggrab_ota_check_module_id( const char *id )
 {
-  return eit_check_module_id(id) ?:
-         opentv_check_module_id(id) ?:
-         psip_check_module_id(id);
+  epggrab_module_t *m;
+  const char *r = eit_check_module_id(id) ?:
+                  opentv_check_module_id(id) ?:
+                  psip_check_module_id(id);
+
+  if (r && (m = epggrab_module_find_by_id(r)) != NULL &&
+      m->type == EPGGRAB_OTA && ((epggrab_module_ota_t *)m)->supplement)
+    return NULL;
+  return r;
 }
 
 static int
@@ -332,7 +343,10 @@ epggrab_ota_start ( epggrab_ota_mux_t *om, mpegts_mux_t *mm )
     omod = map->om_module;
     map->om_first = 1;
     map->om_complete = 0;
-    if (omod->enabled && !strempty(modname) && strcmp(modname, omod->id)) {
+    /* (a module that supplements the EPG of the mux runs next to the one
+     * the grab is for) */
+    if (omod->enabled && !strempty(modname) && strcmp(modname, omod->id) &&
+        !omod->supplement) {
       map->om_complete = 1;
       continue;
     }
@@ -445,7 +459,7 @@ void
 epggrab_ota_complete
   ( epggrab_module_ota_t *mod, epggrab_ota_mux_t *ota )
 {
-  int done = 1;
+  int done = 1, other = 0;
   epggrab_ota_map_t *map;
   lock_assert(&global_lock);
 
@@ -456,12 +470,21 @@ epggrab_ota_complete
   LIST_FOREACH(map, &ota->om_modules, om_link) {
     if (map->om_module == mod) {
       map->om_complete = 1;
-    } else if (!map->om_complete && !map->om_first) {
-      done = 0;
+    } else {
+      if (!map->om_complete && !map->om_first)
+        done = 0;
+      if (map->om_complete && !map->om_first)
+        other = 1;
     }
     tvhtrace(LS_EPGGRAB, "%s complete %i first %i",
                         map->om_module->id, map->om_complete, map->om_first);
   }
+
+  /* a module that supplements the EPG of the mux (it finished soon: no
+   * carousel on it) ends the grab only after a module of the mux finished
+   * with data - the broadcast EIT may have had none yet */
+  if (mod->supplement && !other)
+    return;
 
   epggrab_ota_complete_mark(ota, done);
 
@@ -639,6 +662,8 @@ next_one:
     epg_flag = mm->mm_is_epg(mm);
     modname = NULL;
     if (epg_flag == MM_EPG_MANUAL || epg_flag == MM_EPG_DETECTED) {
+      /* (no module that supplements the EPG: a mux an older version
+       * marked with one is grabbed as one without) */
       modname = epggrab_ota_check_module_id(mm->mm_epg_module_id);
       if (strempty(modname)) {
         epg_flag = MM_EPG_ENABLE;
@@ -659,7 +684,11 @@ next_one:
   LIST_FOREACH(map, &om->om_modules, om_link) {
     if (map->om_module->enabled && map->om_module->tune(map, om, mm)) {
       i++;
-      if (modname && !strcmp(modname, map->om_module->id))
+      /* the module the mux is grabbed for wants it - or one that
+       * supplements the EPG does: it has a reason of its own for the mux
+       * (a carousel on it), whatever the EPG module of the mux says */
+      if ((modname && !strcmp(modname, map->om_module->id)) ||
+          map->om_module->supplement)
         r = 1;
     }
   }

@@ -223,6 +223,10 @@ int dvb_get_string
   (char *dst, size_t dstlen, const uint8_t *src, const size_t srclen,
    const char *dvb_charset, dvb_string_conv_t *conv);
 
+/* the conversion of a character table by its name ("ISO-8859-9", ...), -1
+ * when there is none */
+int dvb_charset_conv ( const char *name );
+
 int dvb_get_string_with_len
   (char *dst, size_t dstlen, const uint8_t *buf, size_t buflen,
    const char *dvb_charset, dvb_string_conv_t *conv);

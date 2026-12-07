@@ -301,6 +301,10 @@ struct epggrab_module_ota
   int  (*tune)  ( epggrab_ota_map_t *map, epggrab_ota_mux_t *om,
                   struct mpegts_mux *mm );
   void  *opaque;
+  /* it supplements the EPG of a mux (EIT in the files of a carousel): it
+   * runs next to the EPG module of the mux, a grab is not for it alone, and
+   * it ends a grab only after a module of the mux finished (otamux.c) */
+  int    supplement;
 };
 
 /*
