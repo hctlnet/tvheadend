@@ -1386,6 +1386,38 @@ linuxdvb_satconf_ele_class_network_set( void *o, const void *p )
   return save;
 }
 
+static void
+linuxdvb_satconf_network_delete1
+  ( linuxdvb_satconf_t *ls, mpegts_network_t *mn, int delconf )
+{
+  linuxdvb_satconf_ele_t *lse;
+
+  TAILQ_FOREACH(lse, &ls->ls_elements, lse_link)
+    if (idnode_set_remove(lse->lse_networks, &mn->mn_id) && delconf)
+      idnode_changed(&lse->lse_id);
+}
+
+/*
+ * A network is deleted: out of the network lists of all satconf elements,
+ * the disabled ones too (their networks have no link to the frontend, the
+ * links go with the network) - the lists would keep a pointer to the freed
+ * network. Saved when its configuration is deleted (not at shutdown).
+ */
+void
+linuxdvb_satconf_network_delete ( mpegts_network_t *mn, int delconf )
+{
+  tvh_hardware_t *th;
+  linuxdvb_frontend_t *lfe;
+
+  LIST_FOREACH(th, &tvh_hardware, th_link) {
+    if (!idnode_is_instance(&th->th_id, &linuxdvb_adapter_class))
+      continue;
+    LIST_FOREACH(lfe, &((linuxdvb_adapter_t *)th)->la_frontends, lfe_link)
+      if (lfe->lfe_satconf)
+        linuxdvb_satconf_network_delete1(lfe->lfe_satconf, mn, delconf);
+  }
+}
+
 static htsmsg_t *
 linuxdvb_satconf_ele_class_network_enum( void *o, const char *lang )
 {
@@ -1619,9 +1651,32 @@ const idclass_t linuxdvb_satconf_ele_class =
  * Creation/Config
  * *************************************************************************/
 
+/* whether the satconf waits for a device of this element (a rotor that
+ * moves): the timer of the wait has the element as its argument */
+static int
+linuxdvb_satconf_ele_waits ( const linuxdvb_satconf_ele_t *ls )
+{
+  const linuxdvb_diseqc_t *ld = ls->lse_parent->ls_active_diseqc;
+
+  return ld != NULL &&
+         (ld == ls->lse_rotor || ld == ls->lse_switch ||
+          ld == ls->lse_en50494 || ld == (const linuxdvb_diseqc_t *)ls->lse_lnb);
+}
+
 void
 linuxdvb_satconf_ele_destroy ( linuxdvb_satconf_ele_t *ls )
 {
+  linuxdvb_satconf_t *lsp = ls->lse_parent;
+
+  /* a rotor wait for this position: its timer comes back with this
+   * element - the wait ends here, the tune of its mux fails and where the
+   * rotor stopped is not known. A wait for another position goes on */
+  if (linuxdvb_satconf_ele_waits(ls)) {
+    mtimer_disarm(&lsp->ls_diseqc_timer);
+    lsp->ls_active_diseqc = NULL;
+    lsp->ls_last_orbital_pos = 0;
+    lsp->ls_last_queued_pos = 0;
+  }
   TAILQ_REMOVE(&ls->lse_parent->ls_elements, ls, lse_link);
   idnode_save_check(&ls->lse_id, 1);
   idnode_unlink(&ls->lse_id);
