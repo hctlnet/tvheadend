@@ -17,6 +17,7 @@
  */
 
 #include "parsers.h"
+#include "parser_latm.h"
 #include "../input/mpegts/dvb_psi_hbbtv.h"
 #include "packet.h"
 #include "streaming.h"
@@ -273,6 +274,9 @@ static void parser_init_es(parser_es_t *pes, parser_t *prs)
  */
 static void parser_clean_es(parser_es_t *pes)
 {
+  /* (the private data of AAC is the LATM parser's, it holds a buffer) */
+  if (pes->es_type == SCT_AAC || pes->es_type == SCT_MP4A)
+    parser_latm_clean(pes);
   free(pes->es_priv);
   pes->es_priv = NULL;
 

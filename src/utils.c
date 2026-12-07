@@ -132,6 +132,61 @@ rate_to_sri(int rate)
 
 
 /**
+ * The frame length of an MPEG-4 AudioSpecificConfig: the bit after the
+ * object type, the sample rate and the channels - which with the explicit
+ * signalling of SBR or PS (object types 5 and 29) come twice.
+ */
+static unsigned
+asc_bits(const uint8_t *d, size_t len, size_t *at, int n)
+{
+  unsigned v = 0;
+
+  while (n-- > 0) {
+    v <<= 1;
+    if (*at < len * 8)
+      v |= (d[*at >> 3] >> (7 - (*at & 7))) & 1;
+    (*at)++;
+  }
+  return v;
+}
+
+static int
+asc_object_type(const uint8_t *d, size_t len, size_t *at)
+{
+  int aot = (int)asc_bits(d, len, at, 5);
+
+  return aot == 31 ? 32 + (int)asc_bits(d, len, at, 6) : aot;
+}
+
+int
+aac_asc_frame_length(const uint8_t *asc, size_t len)
+{
+  size_t at = 0;
+  int aot;
+
+  if (asc == NULL || len < 2)
+    return 0;
+  aot = asc_object_type(asc, len, &at);
+  if (asc_bits(asc, len, &at, 4) == 15)       /* the sample rate itself */
+    at += 24;
+  at += 4;                                    /* channels */
+  if (aot == 5 || aot == 29) {
+    if (asc_bits(asc, len, &at, 4) == 15)     /* that of the extension */
+      at += 24;
+    aot = asc_object_type(asc, len, &at);
+    if (aot == 22)                            /* ER BSAC: its channels */
+      at += 4;
+  }
+  /* the object types with a GASpecificConfig; for ER AAC LD (23) its flag
+   * tells 512 or 480 samples, which this does not say */
+  if ((aot < 1 || aot > 4) && aot != 6 && aot != 7 && aot != 17 && (aot < 19 || aot > 22))
+    return 0;
+  if (at >= len * 8)
+    return 0;
+  return asc_bits(asc, len, &at, 1) ? 960 : 1024;
+}
+
+/**
  *
  */
 #define HEXDUMP_WIDTH 16

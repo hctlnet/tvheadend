@@ -2438,6 +2438,7 @@ static const struct strtab_str profile_class_src_acodec_tab[] = {
   { "MPEG2AUDIO",            "MPEG2AUDIO" },
   { "AC3",                   "AC3" },
   { "AAC",                   "AAC" },
+  { N_("AAC with frames of 960 samples (DAB+)"), "AAC-960" },
   { "MP4A",                  "MP4A" },
   { "EAC3",                  "EAC3" },
   { "VORBIS",                "VORBIS" },
@@ -2612,7 +2613,10 @@ const idclass_t profile_transcode_class =
       .islist   = 1,
       .id       = "src_acodec",
       .name     = N_("Source audio codec"),
-      .desc     = N_("Transcode audio only for selected codecs."),
+      .desc     = N_("Transcode audio only for selected codecs. \"AAC with "
+                     "frames of 960 samples\" is the AAC of DAB+, which few "
+                     "players decode: a profile that transcodes that alone "
+                     "copies all other audio."),
       .get      = profile_class_src_acodec_get,
       .set      = profile_class_src_acodec_set,
       .list     = profile_class_src_acodec_list,

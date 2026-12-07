@@ -231,6 +231,9 @@ int tvh_kill_to_sig(int tvh_kill);
 
 int sri_to_rate(int sri);
 int rate_to_sri(int rate);
+/* the samples of a frame an AAC configuration (MPEG-4 AudioSpecificConfig)
+ * tells: 1024, or 960 (the short frames of DAB+ and DRM); 0: it does not say */
+int aac_asc_frame_length(const uint8_t *asc, size_t len);
 
 typedef struct th_pipe
 {
