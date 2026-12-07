@@ -1197,6 +1197,30 @@ idnode_save_queue ( idnode_t *self )
 }
 
 /*
+ * Save a node that waits to be saved (global_lock held; given up while
+ * the file is written when unlock is set)
+ */
+static void
+idnode_save_one ( idnode_save_t *ise, int unlock )
+{
+  char filename[PATH_MAX];
+  htsmsg_t *m;
+
+  m = idnode_savefn(ise->ise_node, filename, sizeof(filename));
+  ise->ise_node->in_save = NULL;
+  TAILQ_REMOVE(&idnodes_save, ise, ise_link);
+  if (unlock)
+    tvh_mutex_unlock(&global_lock);
+  free(ise);
+  if (m) {
+    hts_settings_save(m, "%s", filename);
+    htsmsg_destroy(m);
+  }
+  if (unlock)
+    tvh_mutex_lock(&global_lock);
+}
+
+/*
  * Save the nodes that wait to be saved, now. At shutdown, before the
  * nodes are destroyed: a node saved in its destructor has lost what was
  * destroyed before it (a channel its services).
@@ -1205,21 +1229,11 @@ void
 idnode_save_flush ( void )
 {
   idnode_save_t *ise;
-  char filename[PATH_MAX];
-  htsmsg_t *m;
 
   lock_assert(&global_lock);
 
-  while ((ise = TAILQ_FIRST(&idnodes_save)) != NULL) {
-    m = idnode_savefn(ise->ise_node, filename, sizeof(filename));
-    ise->ise_node->in_save = NULL;
-    TAILQ_REMOVE(&idnodes_save, ise, ise_link);
-    free(ise);
-    if (m) {
-      hts_settings_save(m, "%s", filename);
-      htsmsg_destroy(m);
-    }
-  }
+  while ((ise = TAILQ_FIRST(&idnodes_save)) != NULL)
+    idnode_save_one(ise, 0);
 }
 
 void
@@ -1961,10 +1975,8 @@ save_thread ( void *aux )
 {
   idnode_save_t *ise;
   idnode_t *in;
-  htsmsg_t *m;
   uint32_t u32;
   tvh_uuid_t *uuid;
-  char filename[PATH_MAX];
   tvh_uuid_set_t set, tset;
   int lnotify;
 
@@ -1990,18 +2002,8 @@ save_thread ( void *aux )
       tvh_cond_wait(&save_cond, &global_lock);
       continue;
     }
-    if (ise) {
-      m = idnode_savefn(ise->ise_node, filename, sizeof(filename));
-      ise->ise_node->in_save = NULL;
-      TAILQ_REMOVE(&idnodes_save, ise, ise_link);
-      tvh_mutex_unlock(&global_lock);
-      free(ise);
-      if (m) {
-        hts_settings_save(m, "%s", filename);
-        htsmsg_destroy(m);
-      }
-      tvh_mutex_lock(&global_lock);
-    }
+    if (ise)
+      idnode_save_one(ise, 1);
 lnotifygo:
     tvh_mutex_lock(&idnode_lnotify_mutex);
     if (!uuid_set_empty(&idnode_lnotify_set)) {
@@ -2033,18 +2035,8 @@ lnotifygo:
 
   mtimer_disarm(&save_timer);
 
-  while ((ise = TAILQ_FIRST(&idnodes_save)) != NULL) {
-    m = idnode_savefn(ise->ise_node, filename, sizeof(filename));
-    ise->ise_node->in_save = NULL;
-    TAILQ_REMOVE(&idnodes_save, ise, ise_link);
-    tvh_mutex_unlock(&global_lock);
-    free(ise);
-    if (m) {
-      hts_settings_save(m, "%s", filename);
-      htsmsg_destroy(m);
-    }
-    tvh_mutex_lock(&global_lock);
-  }
+  while ((ise = TAILQ_FIRST(&idnodes_save)) != NULL)
+    idnode_save_one(ise, 1);
 
   tvh_mutex_unlock(&global_lock);
   return NULL;

@@ -300,8 +300,13 @@ static void parser_input_start(parser_t *prs, streaming_message_t *sm)
   elementary_set_t *set = &prs->prs_components;
   elementary_stream_t *es;
 
-  TAILQ_FOREACH(es, &set->set_all, es_link)
-    parser_clean_es((parser_es_t *)es);
+  TAILQ_FOREACH(es, &set->set_all, es_link) {
+    parser_es_t *pes = (parser_es_t *)es;
+    parser_clean_es(pes);
+    /* (the streams are made anew: the name of a PSI parser goes with them) */
+    if (pes->es_psi.mt_name)
+      dvb_table_parse_done(&pes->es_psi);
+  }
   elementary_set_clean(set, prs->prs_service, 1);
 
   elementary_stream_create_from_start(set, ss, sizeof(parser_es_t));

@@ -32,7 +32,7 @@ tsdebug_encode_keys
   dst[pos++] = 0xff; /* PID LSB */
   dst[pos++] = 0x00; /* CC */
   memcpy(dst + pos, "TVHeadendDescramblerKeys", 24);
-  dst += 24;
+  pos += 24;
   dst[pos++] = keytype;
   dst[pos++] = keylen;
   dst[pos++] = (sid >> 8) & 0xff;
@@ -55,11 +55,15 @@ tsdebug_check_tspkt( mpegts_mux_t *mm, uint8_t *pkt, int len )
   void tsdebugcw_new_keys(service_t *t, int type, uint16_t pid, uint8_t *odd, uint8_t *even);
   uint32_t pos, type, keylen, sid, crc;
   uint16_t pid;
-  mpegts_service_t *t;
+  service_t *t;
 
+  /* (the input thread, with the output lock of the input: the services
+   * that run on the mux are those of mm_transports) */
   for ( ; len > 0; pkt += 188, len -= 188) {
     if (memcmp(pkt + 4, "TVHeadendDescramblerKeys", 24))
       continue;
+    /* type, key length, SID, PID, the even key, the odd key, the CRC of
+     * all before it */
     pos = 4 + 24;
     type = pkt[pos + 0];
     keylen = pkt[pos + 1];
@@ -67,17 +71,17 @@ tsdebug_check_tspkt( mpegts_mux_t *mm, uint8_t *pkt, int len )
     pid = (pkt[pos + 4] << 8) | pkt[pos + 5];
     pos += 6 + 2 * keylen;
     if (pos > 184)
-      return;
+      continue;
     crc = (pkt[pos + 0] << 24) | (pkt[pos + 1] << 16) |
           (pkt[pos + 2] << 8) | pkt[pos + 3];
     if (crc != tvh_crc32(pkt, pos, 0x859aa5ba))
-      return;
-    LIST_FOREACH(t, &mm->mm_services, s_dvb_mux_link)
+      continue;
+    LIST_FOREACH(t, &mm->mm_transports, s_active_link)
       if (service_id16(t) == sid) break;
     if (!t)
-      return;
-    pos = 4 + 24 + 4;
+      continue;
+    pos = 4 + 24 + 6;
     tvhdebug(LS_DESCRAMBLER, "Keys from MPEG-TS source (PID 0x1FFF)!");
-    tsdebugcw_new_keys((service_t *)t, type, pid, pkt + pos, pkt + pos + keylen);
+    tsdebugcw_new_keys(t, type, pid, pkt + pos + keylen, pkt + pos);
   }
 }

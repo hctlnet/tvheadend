@@ -132,6 +132,9 @@ tcp_connect(const char *hostname, int port, const char *bindaddr,
   snprintf(portstr, 6, "%u", port);
   memset(&hints, 0, sizeof(struct addrinfo));
   hints.ai_family = AF_UNSPEC;
+  /* (a stream socket: without it each address comes once per socket type,
+   * and a host that does not answer was tried three times) */
+  hints.ai_socktype = SOCK_STREAM;
   res = getaddrinfo(hostname, portstr, &hints, &ai);
   if (res != 0) {
     snprintf(errbuf, errbufsize, "%s", gai_strerror(res));

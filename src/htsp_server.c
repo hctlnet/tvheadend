@@ -770,27 +770,38 @@ static htsmsg_t *
 htsp_file_open(htsp_connection_t *htsp, const char *path, int fd, dvr_entry_t *de)
 {
   struct stat st;
+  /* path may be the file name of the recording: it is copied before
+   * global_lock goes, and the recording is looked up again after it */
+  char *p = tvh_strdup(path);
+  const uint32_t de_id = de ? idnode_get_short_uuid(&de->de_id) : 0;
 
   if (fd <= 0) {
     tvh_mutex_unlock(&global_lock);
-    fd = tvh_open(path, O_RDONLY, 0);
-    tvhdebug(LS_HTSP, "Opening file %s -- %s", path, fd < 0 ? strerror(errno) : "OK");
+    fd = tvh_open(p, O_RDONLY, 0);
+    tvhdebug(LS_HTSP, "Opening file %s -- %s", p, fd < 0 ? strerror(errno) : "OK");
     tvh_mutex_lock(&global_lock);
-    if(fd == -1)
+    if(fd == -1) {
+      free(p);
       return htsp_error(htsp, N_("Unable to open file"));
+    }
+    if (de_id && (de = dvr_entry_find_by_id(de_id)) == NULL) {
+      close(fd);
+      free(p);
+      return htsp_error(htsp, N_("DVR schedule does not exist"));
+    }
   }
 
   htsp_file_t *hf = tvh_calloc(1, sizeof(htsp_file_t));
   hf->hf_fd = fd;
   hf->hf_id = ++htsp->htsp_file_id;
-  hf->hf_path = tvh_strdup(path);
-  hf->hf_de_id = de ? idnode_get_short_uuid(&de->de_id) : 0;
+  hf->hf_path = p;
+  hf->hf_de_id = de_id;
 
   if (de) {
     const char *charset = de->de_config ? de->de_config->dvr_charset_id : NULL;
 
     hf->hf_subscription =
-      subscription_create_from_file("HTSP", charset, path,
+      subscription_create_from_file("HTSP", charset, p,
                                     htsp->htsp_peername,
                                     htsp->htsp_granted_access->aa_representative,
                                     htsp->htsp_clientname);
@@ -4220,6 +4231,7 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
   if (pkt->pkt_err)
     hs->hs_data_errors += pkt->pkt_err;
   if(pkt->pkt_payload == NULL) {
+    pkt_ref_dec(pkt);
     return;
   }
 
@@ -4452,9 +4464,11 @@ htsp_subscription_start(htsp_subscription_t *hs, const streaming_start_t *ss)
       htsmsg_add_u32(c, "rds_uecp", ssc->es_rds_uecp == 0 ? 0 : 1);
     }
 
+    /* (a copy: the writer thread sends the message after the start
+     * message and its headers may be gone) */
     if (ssc->ssc_gh)
-      htsmsg_add_bin_ptr(m, "meta", pktbuf_ptr(ssc->ssc_gh),
-		         pktbuf_len(ssc->ssc_gh));
+      htsmsg_add_bin(m, "meta", pktbuf_ptr(ssc->ssc_gh),
+                     pktbuf_len(ssc->ssc_gh));
 
     htsmsg_add_msg(streams, NULL, c);
   }

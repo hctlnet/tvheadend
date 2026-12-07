@@ -993,6 +993,10 @@ profile_sharer_destroy(profile_chain_t *prch)
 #endif
     if (prsh->prsh_start_msg)
       streaming_start_unref(prsh->prsh_start_msg);
+    /* the chain is no sharer's any more: a second profile_chain_close()
+     * (a transcoder that failed to open closes it itself) finds none */
+    prch->prch_sharer = NULL;
+    prch->prch_post_share = NULL;
     free(prsh);
   } else {
     if (prsh->prsh_queue_run) {

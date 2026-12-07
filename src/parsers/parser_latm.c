@@ -62,8 +62,8 @@ latm_get_value(bitstream_t *bs)
 #define AOT_AAC_SSR   3
 #define AOT_AAC_LTP   4
 #define AOT_SBR       5
-#define AOT_PS       26
-#define AOT_ESCAPE   28
+#define AOT_PS       29
+#define AOT_ESCAPE   31
 
 static inline int adts_aot(int aot)
 {
@@ -79,7 +79,7 @@ static inline int read_aot(bitstream_t *bs)
 {
   int aot = read_bits(bs, 5);
   if (aot == AOT_ESCAPE)
-    aot = read_bits(bs, 6);
+    aot = 32 + read_bits(bs, 6);
   return aot;
 }
 
