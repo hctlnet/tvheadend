@@ -258,7 +258,7 @@ describe('settingsSource', () => {
     vi.stubGlobal('tvh_locale', { General: 'Obecné', Base: 'Základ' })
     vi.stubGlobal('tvh_locale_lang', 'cs')
     await ensureSettingsLoaded(baseDeps)
-    expect(apiMock).toHaveBeenCalledTimes(12) /* six pages, twice */
+    expect(apiMock).toHaveBeenCalledTimes(LOAD_ENDPOINTS.length * 2) /* every page, twice */
     const cmd = getSettingsCommands().value[0]
     expect(cmd.label).toBe('Název serveru')
     expect(cmd.description).toBe('Obecné — Základ')
