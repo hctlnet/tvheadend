@@ -82,6 +82,26 @@ mpegts_network_scan_queue_del0 ( mpegts_mux_t *mm )
   }
 }
 
+/* whether everything that holds the tuned mux weighs less than its scan */
+static int
+mpegts_network_scan_outranks ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
+  const service_t *s;
+  const th_subscription_t *ths;
+  int r = 1;
+
+  if (mi == NULL)
+    return 0;
+  tvh_mutex_lock(&mi->mi_output_lock);
+  LIST_FOREACH(s, &mm->mm_transports, s_active_link)
+    LIST_FOREACH(ths, &s->s_subscriptions, ths_service_link)
+      if (ths->ths_weight >= mm->mm_scan_weight)
+        r = 0;
+  tvh_mutex_unlock(&mi->mi_output_lock);
+  return r;
+}
+
 static int
 mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
 {
@@ -91,8 +111,17 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
          state == MM_SCAN_STATE_IPEND ||
          state == MM_SCAN_STATE_ACTIVE);
 
-  /* Don't try to subscribe already tuned muxes */
-  if (mm->mm_active) return 0;
+  /* Don't try to subscribe already tuned muxes - but one that only work of
+   * less weight than the scan holds (an EPG grab, a keep): the scan joins it
+   * at once instead of waiting until it is let go */
+  if (mm->mm_active) {
+    if (!mpegts_network_scan_outranks(mm)) {
+      tvhtrace(LS_MPEGTS, "%s - scan skipped, mux is already tuned", mm->mm_nicename);
+      return 0;
+    }
+    tvhdebug(LS_MPEGTS, "%s - scan joins the tuned mux (only lighter work holds it)",
+             mm->mm_nicename);
+  }
 
   /* Attempt to tune */
   r = mpegts_mux_subscribe(mm, NULL, "scan", mm->mm_scan_weight,
@@ -109,9 +138,19 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   assert(state == MM_SCAN_STATE_PEND ||
          state == MM_SCAN_STATE_IPEND);
 
-  /* No free tuners - stop */
-  if (r == SM_CODE_NO_FREE_ADAPTER || r == SM_CODE_NO_ADAPTERS)
+  /* No tuners at all - stop */
+  if (r == SM_CODE_NO_ADAPTERS) {
+    tvhtrace(LS_MPEGTS, "%s - scan waits (%s)", mm->mm_nicename, streaming_code2txt(r));
     return -1;
+  }
+  /* No free tuner for this mux: it waits, the queue goes on - what is free
+   * depends on the mux (tuners that share an RF input take only what is of
+   * the polarisation and band it is set to, a dish stands at one place),
+   * so a mux further on may start where this one cannot */
+  if (r == SM_CODE_NO_FREE_ADAPTER) {
+    tvhtrace(LS_MPEGTS, "%s - scan waits (%s)", mm->mm_nicename, streaming_code2txt(r));
+    return 0;
+  }
 
   /* No valid tuners (subtly different, might be able to tuner a later
    * mux)

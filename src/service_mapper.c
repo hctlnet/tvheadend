@@ -374,7 +374,7 @@ service_mapper_thread ( void *aux )
   streaming_queue_t *sq;
   streaming_message_t *sm;
   const char *err = NULL;
-  uint64_t timeout, timeout_other;
+  uint64_t start, timeout, timeout_other;
 
   profile_chain_init(&prch, NULL, NULL, 1);
   prch.prch_st = &prch.prch_sq.sq_st;
@@ -427,8 +427,9 @@ service_mapper_thread ( void *aux )
 
     /* Wait */
     run = 1;
-    timeout = mclk() + sec2mono(30);
-    timeout_other = mclk() + sec2mono(5);
+    start = mclk();
+    timeout = start + sec2mono(30);
+    timeout_other = start + sec2mono(5);
     while(tvheadend_is_running() && run) {
 
       if (timeout < mclk()) {
@@ -463,7 +464,10 @@ service_mapper_thread ( void *aux )
 
       switch (sm->sm_type) {
       case SMT_GRACE:
-        timeout += sec2mono(sm->sm_code);
+        /* the time from the start of the subscription its start may take
+         * in all (it comes again when that grows): the wait is as much
+         * longer, not once more for each message */
+        timeout = MAX(timeout, start + sec2mono(30 + sm->sm_code));
         timeout_other = sec2mono(sm->sm_code);
         break;
       case SMT_PACKET:

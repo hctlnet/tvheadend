@@ -162,10 +162,20 @@ dvberr:
   return priv;
 }
 
+/* TSID 0 is a real one for the mux: the option of the mux, or of its DVB
+ * network (all its muxes) */
+static int
+mpegts_mux_tsid_zero_ok(mpegts_mux_t *mm)
+{
+  return mm->mm_tsid_accept_zero_value ||
+         (mm->mm_network && idnode_is_instance(&mm->mm_network->mn_id, &dvb_network_class) &&
+          ((dvb_network_t *)mm->mm_network)->ln_tsid_accept_zero);
+}
+
 static int
 mpegts_mux_tsid_check(mpegts_mux_t *mm, mpegts_table_t *mt, uint16_t tsid)
 {
-  if (tsid == 0 && !mm->mm_tsid_accept_zero_value) {
+  if (tsid == 0 && !mpegts_mux_tsid_zero_ok(mm)) {
     if (tvhlog_limit(&mm->mm_tsid_loglimit, 2)) {
       tvhwarn(mt->mt_subsys, "%s: %s: TSID zero value detected, ignoring", mt->mt_name, mm->mm_nicename);
     }
@@ -579,7 +589,16 @@ dvb_desc_service_list
     tvhdebug(mt->mt_subsys, "%s:    service %04X (%d) type %02X (%d)", mt->mt_name, sid, sid, stype, stype);
     if (mm) {
       int save = 0;
-      s = mpegts_service_find(mm, sid, 0, 1, &save);
+      /* the service list of a NIT or of a bouquet is a table of contents
+       * the operator keeps, not what the transport stream carries: it makes
+       * no service (PAT and SDT do - a service the list alone knows is not
+       * there; a bouquet that lists the services of all regional variants
+       * of a transport stream left them all on the one that is received). A
+       * bouquet takes up its services when it is read after they are
+       * scanned */
+      s = mpegts_service_find(mm, sid, 0, 0, &save);
+      if (s == NULL)
+        continue;
       if (bi)
         dvb_bat_find_service(bi, s, 0, UINT_MAX);
       if (save)
@@ -1497,7 +1516,10 @@ dvb_nit_callback
 
   /* Network Descriptors */
   *name   = 0;
-  charset = dvb_charset_find(mn, NULL, NULL);
+  /* (the character set told for the mux counts for the names of its NIT
+   * too: an operator that sends Latin-1 without saying so does it there
+   * as in its SDT) */
+  charset = dvb_charset_find(mn, mm, NULL);
   DVB_DESC_FOREACH(mt, ptr, len, 5, lptr, llen, dtag, dlen, dptr) {
     tvhtrace(mt->mt_subsys, "%s:  dtag %02X dlen %d", mt->mt_name, dtag, dlen);
 

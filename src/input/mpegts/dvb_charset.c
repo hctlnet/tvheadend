@@ -35,7 +35,7 @@ static void _charset_load_file()
   dvb_charset_t *enc;
   const char *charset;
   uint32_t tsid, onid, sid;
-  int i = 0;
+  int i = 0, network;
 
   l = hts_settings_load("charset");
   if (l)
@@ -44,12 +44,20 @@ static void _charset_load_file()
       if ((e = htsmsg_get_map_by_field(f))) {
         tsid = onid = sid = 0;
         htsmsg_get_u32(e, "onid", &onid);
-        htsmsg_get_u32(e, "tsid", &tsid);
+        network = htsmsg_get_u32(e, "tsid", &tsid) != 0;
         htsmsg_get_u32(e, "sid",  &sid);
         charset = htsmsg_get_str(e, "charset");
 
-        if (tsid == 0 || onid == 0 || !charset)
+        /* (no tsid: all the transport streams of the original network - a
+         * tsid 0 is the transport stream 0; a service is one of a transport
+         * stream: with no tsid it is no entry) */
+        if (onid == 0 || !charset)
           continue;
+        if (network && sid) {
+          tvhwarn(LS_CHARSET, "entry onid %u sid %u: a service needs its tsid, not taken",
+                  onid, sid);
+          continue;
+        }
 
         enc = calloc(1, sizeof(dvb_charset_t));
         if (enc)
@@ -57,6 +65,7 @@ static void _charset_load_file()
           enc->onid    = onid;
           enc->tsid    = tsid;
           enc->sid     = sid;
+          enc->network = network;
           enc->charset = tvh_strdup(charset);
           LIST_INSERT_HEAD(&dvb_charset_list, enc, link);
           i++;
@@ -111,16 +120,25 @@ const char *dvb_charset_find
   if (mn && mn->mn_charset && *mn->mn_charset)
     return mn->mn_charset;
 
-  /* Global overrides */
+  /* Global overrides: the entry of the service, else that of its transport
+   * stream, else that of the whole original network (an operator that
+   * sends another character set than it says, on all its transponders) */
   if (mm) {
+    int rank = 0, r;
     LIST_FOREACH(enc, &dvb_charset_list, link) {
-      if (mm->mm_onid == enc->onid && mm->mm_tsid == enc->tsid) {
-        if (s && service_id16(s) == enc->sid) {
-          ret = enc;
-          break;
-        } else if (!enc->sid) {
-          ret = enc;
-        }
+      if (mm->mm_onid != enc->onid)
+        continue;
+      if (enc->network)
+        r = 1;
+      else if (mm->mm_tsid != enc->tsid)
+        r = 0;
+      else if (enc->sid)
+        r = s && service_id16(s) == enc->sid ? 3 : 0;
+      else
+        r = 2;
+      if (r > rank) {
+        rank = r;
+        ret = enc;
       }
     }
   }

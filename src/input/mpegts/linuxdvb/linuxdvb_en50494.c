@@ -64,6 +64,138 @@
 /* prevention of self raised DiSEqC collisions */
 static tvh_mutex_t linuxdvb_en50494_lock;
 
+/* Unicable master/slave group management */
+static linuxdvb_unicable_group_list_t linuxdvb_unicable_groups;
+static tvh_mutex_t linuxdvb_unicable_groups_lock;
+
+/* the element of the tuner that marks it as a master of the group, or NULL */
+static linuxdvb_satconf_ele_t *
+linuxdvb_unicable_master_ele ( linuxdvb_frontend_t *lfe, uint16_t group_id )
+{
+  linuxdvb_satconf_ele_t *lse;
+  const linuxdvb_en50494_t *le;
+
+  if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_satconf)
+    return NULL;
+  TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link) {
+    le = (const linuxdvb_en50494_t *)lse->lse_en50494;
+    if (le && le->le_group_id == group_id && le->le_is_master)
+      return lse;
+  }
+  return NULL;
+}
+
+/* a has the lower number: adapter, then frontend */
+static int
+linuxdvb_unicable_fe_before
+  ( const linuxdvb_frontend_t *a, const linuxdvb_frontend_t *b )
+{
+  if (a->lfe_adapter->la_dvb_number != b->lfe_adapter->la_dvb_number)
+    return a->lfe_adapter->la_dvb_number < b->lfe_adapter->la_dvb_number;
+  return a->lfe_number < b->lfe_number;
+}
+
+/*
+ * The master of a unicable group: of the tuners marked as master the one
+ * with the lowest number (adapter, then frontend) whose device is open - a
+ * disabled tuner, or one idle with power save, cannot send. *masters: how
+ * many tuners are marked. NULL: none of them is open.
+ * Must be called WITHOUT groups_lock held
+ */
+static linuxdvb_satconf_ele_t *
+linuxdvb_unicable_find_master ( linuxdvb_unicable_group_t *group, int *masters )
+{
+  tvh_hardware_t *th;
+  linuxdvb_adapter_t *la;
+  linuxdvb_frontend_t *lfe;
+  linuxdvb_frontend_t *mfe = NULL;
+  linuxdvb_satconf_ele_t *lse;
+  linuxdvb_satconf_ele_t *master = NULL;
+
+  *masters = 0;
+  LIST_FOREACH(th, &tvh_hardware, th_link) {
+    if (!idnode_is_instance(&th->th_id, &linuxdvb_adapter_class))
+      continue;
+    la = (linuxdvb_adapter_t *)th;
+    LIST_FOREACH(lfe, &la->la_frontends, lfe_link) {
+      lse = linuxdvb_unicable_master_ele(lfe, group->lug_group_id);
+      if (lse == NULL)
+        continue;
+      (*masters)++;
+      if (lfe->lfe_fe_fd > 0 && (mfe == NULL || linuxdvb_unicable_fe_before(lfe, mfe))) {
+        master = lse;
+        mfe = lfe;
+      }
+    }
+  }
+  return master;
+}
+
+/*
+ * Find or create a unicable group by ID
+ */
+static linuxdvb_unicable_group_t *
+linuxdvb_unicable_group_get ( uint16_t group_id )
+{
+  linuxdvb_unicable_group_t *group;
+
+  if (group_id == 0)
+    return NULL;  /* group 0 means standalone, no master/slave */
+
+  tvh_mutex_lock(&linuxdvb_unicable_groups_lock);
+
+  /* Search for existing group */
+  TAILQ_FOREACH(group, &linuxdvb_unicable_groups, lug_link) {
+    if (group->lug_group_id == group_id) {
+      tvh_mutex_unlock(&linuxdvb_unicable_groups_lock);
+      return group;
+    }
+  }
+
+  /* Create new group */
+  group = calloc(1, sizeof(*group));
+  if (group) {
+    group->lug_group_id = group_id;
+    tvh_mutex_init(&group->lug_lock, NULL);
+    TAILQ_INSERT_TAIL(&linuxdvb_unicable_groups, group, lug_link);
+    tvhtrace(LS_EN50494, "created unicable group %d", group_id);
+  }
+
+  tvh_mutex_unlock(&linuxdvb_unicable_groups_lock);
+  return group;
+}
+
+/*
+ * Master element and frontend FD of a group. Looked up on every tune: a cached
+ * pointer would outlive the element when the master's satconf is destroyed
+ * (satconf type change, fewer positions, adapter gone).
+ * Must be called WITH group->lug_lock and global_lock held
+ */
+static int
+linuxdvb_unicable_get_master_fd ( linuxdvb_unicable_group_t *group,
+                                  linuxdvb_satconf_ele_t **master )
+{
+  linuxdvb_satconf_ele_t *lse;
+  linuxdvb_frontend_t *lfe;
+  int masters;
+
+  lock_assert(&global_lock);
+  lse = linuxdvb_unicable_find_master(group, &masters);
+  if (!lse) {
+    /* none marked, or all closed: disabled, or idle with power save */
+    if (masters)
+      tvhdebug(LS_EN50494, "none of the %d master tuner(s) of unicable group %d is open",
+               masters, group->lug_group_id);
+    else
+      tvhdebug(LS_EN50494, "no master found for unicable group %d", group->lug_group_id);
+    return -1;
+  }
+  lfe = (linuxdvb_frontend_t *)lse->lse_parent->ls_frontend;
+
+  *master = lse;
+  return lfe->lfe_fe_fd;
+}
+
 static void
 linuxdvb_en50494_class_get_title
   ( idnode_t *o, const char *lang, char *dst, size_t dstsize )
@@ -135,6 +267,29 @@ linuxdvb_en50494_pin_list ( void *o, const char *lang )
   return m;
 }
 
+htsmsg_t *
+linuxdvb_en50494_group_list ( void *o, const char *lang )
+{
+  htsmsg_t *m = htsmsg_create_list();
+  htsmsg_t *e;
+  int i;
+
+  e = htsmsg_create_map();
+  htsmsg_add_u32(e, "key", 0);
+  htsmsg_add_str(e, "val", tvh_gettext_lang(lang, N_("None (standalone)")));
+  htsmsg_add_msg(m, NULL, e);
+
+  for (i = 1; i <= 15; i++) {
+    char buf[32];
+    e = htsmsg_create_map();
+    htsmsg_add_u32(e, "key", i);
+    snprintf(buf, sizeof(buf), "%s %d", tvh_gettext_lang(lang, N_("Group")), i);
+    htsmsg_add_str(e, "val", buf);
+    htsmsg_add_msg(m, NULL, e);
+  }
+  return m;
+}
+
 extern const idclass_t linuxdvb_diseqc_class;
 
 const idclass_t linuxdvb_en50494_class =
@@ -190,6 +345,28 @@ const idclass_t linuxdvb_en50494_class =
       .desc   = N_("Position ID."),
       .off    = offsetof(linuxdvb_en50494_t, le_position),
       .list   = linuxdvb_en50494_position_list,
+    },
+    {
+      .type   = PT_U16,
+      .id     = "unicable_group",
+      .name   = N_("Unicable group"),
+      .desc   = N_("Unicable elements in the same group share one cable: their "
+                   "commands are sent one at a time, those of the slaves through the "
+                   "tuner of a master. None = no group."),
+      .off    = offsetof(linuxdvb_en50494_t, le_group_id),
+      .list   = linuxdvb_en50494_group_list,
+      .opts   = PO_ADVANCED,
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "is_master",
+      .name   = N_("Unicable master"),
+      .desc   = N_("This element's tuner can send the Unicable commands for the "
+                   "members of its group. Of several masters of a group the one "
+                   "with the lowest number whose tuner is open sends; without one "
+                   "(disabled, or idle with power save) a slave sends itself."),
+      .off    = offsetof(linuxdvb_en50494_t, le_is_master),
+      .opts   = PO_ADVANCED,
     },
     {}
   }
@@ -248,6 +425,28 @@ const idclass_t linuxdvb_en50607_class =
       .desc   = N_("Position ID."),
       .off    = offsetof(linuxdvb_en50494_t, le_position),
       .list   = linuxdvb_en50494_position_list,
+    },
+    {
+      .type   = PT_U16,
+      .id     = "unicable_group",
+      .name   = N_("Unicable group"),
+      .desc   = N_("Unicable elements in the same group share one cable: their "
+                   "commands are sent one at a time, those of the slaves through the "
+                   "tuner of a master. None = no group."),
+      .off    = offsetof(linuxdvb_en50494_t, le_group_id),
+      .list   = linuxdvb_en50494_group_list,
+      .opts   = PO_ADVANCED,
+    },
+    {
+      .type   = PT_BOOL,
+      .id     = "is_master",
+      .name   = N_("Unicable master"),
+      .desc   = N_("This element's tuner can send the Unicable commands for the "
+                   "members of its group. Of several masters of a group the one "
+                   "with the lowest number whose tuner is open sends; without one "
+                   "(disabled, or idle with power save) a slave sends itself."),
+      .off    = offsetof(linuxdvb_en50494_t, le_is_master),
+      .opts   = PO_ADVANCED,
     },
     {}
   }
@@ -309,18 +508,25 @@ linuxdvb_en50494_match
   return lm1 == lm2;
 }
 
+/*
+ * Internal tune function - sends unicable command using specified FD and satconf
+ * Parameters:
+ *   fd       - frontend FD to use for DiSEqC commands
+ *   volt_lsp - satconf to use for voltage control (master's satconf for slaves)
+ *   repeats  - number of DiSEqC repeats
+ */
 static int
-linuxdvb_en50494_tune
+linuxdvb_en50494_tune_internal
   ( linuxdvb_diseqc_t *ld, dvb_mux_t *lm,
-    linuxdvb_satconf_t *lsp, linuxdvb_satconf_ele_t *sc,
-    int vol, int pol, int band, int freq )
+    linuxdvb_satconf_ele_t *sc,
+    int vol, int pol, int band, int freq,
+    int fd, linuxdvb_satconf_t *volt_lsp, int repeats )
 {
-  int ret = 0, i, fd = linuxdvb_satconf_fe_fd(lsp), rfreq;
+  int ret = 0, i, rfreq;
   int ver2 = linuxdvb_unicable_is_en50607(ld->ld_type);
   linuxdvb_en50494_t *le = (linuxdvb_en50494_t*) ld;
   uint8_t data1, data2, data3;
   uint16_t t;
-
 
   if (!ver2) {
     /* tune frequency for the frontend */
@@ -349,19 +555,8 @@ linuxdvb_en50494_tune
     data3 |= band & 1;                    /* 1bit band lower(0)/upper(1) */
   }
 
-  /* wait until no other thread is setting up switch.
-   * when an other thread was blocking, waiting 20ms.
-   */
-  if (tvh_mutex_trylock(&linuxdvb_en50494_lock) != 0) {
-    if (tvh_mutex_lock(&linuxdvb_en50494_lock) != 0) {
-      tvherror(LS_EN50494,"failed to lock for tuning");
-      return -1;
-    }
-    tvh_safe_usleep(20000);
-  }
-
   /* setup en50494 switch */
-  for (i = 0; i <= sc->lse_parent->ls_diseqc_repeats; i++) {
+  for (i = 0; i <= repeats; i++) {
     /* to avoid repeated collision, wait a random time 68-118
      * 67,5 is the typical diseqc-time */
     if (i != 0) {
@@ -372,7 +567,7 @@ linuxdvb_en50494_tune
     }
 
     /* use 18V */
-    ret = linuxdvb_diseqc_set_volt(lsp, 1);
+    ret = linuxdvb_diseqc_set_volt(volt_lsp, 1);
     if (ret) {
       tvherror(LS_EN50494, "error setting lnb voltage to 18V");
       break;
@@ -412,8 +607,8 @@ linuxdvb_en50494_tune
     }
     if (ret != 0) {
       tvherror(LS_EN50494, "error send tune command");
-      /* the sequence ends at 13V, also when the command failed */
-      linuxdvb_diseqc_set_volt(lsp, 0);
+      /* not left at 18V: no tuner on the cable could send its command */
+      linuxdvb_diseqc_set_volt(volt_lsp, 0);
       break;
     }
 
@@ -421,15 +616,85 @@ linuxdvb_en50494_tune
     tvh_safe_usleep(MINMAX(le->le_cmd_time, 10, 300) * 1000); /* standard: 2ms < x < 60ms */
 
     /* return to 13V */
-    ret = linuxdvb_diseqc_set_volt(lsp, 0);
+    ret = linuxdvb_diseqc_set_volt(volt_lsp, 0);
     if (ret) {
       tvherror(LS_EN50494, "error setting lnb voltage back to 13V");
       break;
     }
   }
-  tvh_mutex_unlock(&linuxdvb_en50494_lock);
 
   return ret == 0 ? 0 : -1;
+}
+
+/* wait until no other thread is setting up the switch (lock); after
+ * waiting for another one, give the switch 20ms */
+static int
+linuxdvb_en50494_lock_cable ( tvh_mutex_t *lock )
+{
+  if (tvh_mutex_trylock(lock) != 0) {
+    if (tvh_mutex_lock(lock) != 0) {
+      tvherror(LS_EN50494, "failed to lock for tuning");
+      return -1;
+    }
+    tvh_safe_usleep(20000);
+  }
+  return 0;
+}
+
+/*
+ * Public tune function. The elements of a Unicable group share one cable:
+ * their commands go out one at a time (the group's lock) - so no two masters
+ * of a group ever send at once. A master sends itself; a slave sends through
+ * the frontend of a master and with its LNB voltage (the lowest open one,
+ * linuxdvb_unicable_find_master()) - for tuners that cannot drive the cable
+ * themselves (a splitter where only some of them power the LNB). Without a
+ * usable master a slave sends itself. An element without a group locks
+ * against all others.
+ */
+static int
+linuxdvb_en50494_tune
+  ( linuxdvb_diseqc_t *ld, dvb_mux_t *lm,
+    linuxdvb_satconf_t *lsp, linuxdvb_satconf_ele_t *sc,
+    int vol, int pol, int band, int freq )
+{
+  linuxdvb_en50494_t *le = (linuxdvb_en50494_t*) ld;
+  linuxdvb_unicable_group_t *group = NULL;
+  linuxdvb_satconf_ele_t *master;
+  linuxdvb_satconf_t *volt_lsp = lsp;
+  tvh_mutex_t *lock = &linuxdvb_en50494_lock;
+  int fd = linuxdvb_satconf_fe_fd(lsp), ret;
+  int repeats = sc->lse_parent->ls_diseqc_repeats;
+
+  if (le->le_group_id > 0) {
+    group = linuxdvb_unicable_group_get(le->le_group_id);
+    if (!group) {
+      tvherror(LS_EN50494, "failed to get unicable group %d", le->le_group_id);
+      return -1;
+    }
+    lock = &group->lug_lock;
+  }
+  if (linuxdvb_en50494_lock_cable(lock))
+    return -1;
+
+  if (group && !le->le_is_master) {
+    int mfd = linuxdvb_unicable_get_master_fd(group, &master);
+    if (mfd >= 0) {
+      fd = mfd;
+      volt_lsp = master->lse_parent;
+      tvhtrace(LS_EN50494, "slave routing through master: group=%d fd=%d",
+               le->le_group_id, fd);
+    } else {
+      /* each tune while the master is in power save: once an hour */
+      tvhlog(tvhlog_limit(&group->lug_nomaster_log, 3600) ? LOG_WARNING : LOG_DEBUG,
+             LS_EN50494, "group %d: master not available, the slave sends itself",
+             le->le_group_id);
+    }
+  }
+
+  ret = linuxdvb_en50494_tune_internal(ld, lm, sc, vol, pol, band, freq,
+                                       fd, volt_lsp, repeats);
+  tvh_mutex_unlock(lock);
+  return ret;
 }
 
 
@@ -443,6 +708,26 @@ linuxdvb_en50494_init (void)
   if (tvh_mutex_init(&linuxdvb_en50494_lock, NULL) != 0) {
     tvherror(LS_EN50494, "failed to init lock mutex");
   }
+  TAILQ_INIT(&linuxdvb_unicable_groups);
+  if (tvh_mutex_init(&linuxdvb_unicable_groups_lock, NULL) != 0) {
+    tvherror(LS_EN50494, "failed to init groups lock mutex");
+  }
+}
+
+void
+linuxdvb_en50494_done (void)
+{
+  linuxdvb_unicable_group_t *group;
+
+  tvh_mutex_lock(&linuxdvb_unicable_groups_lock);
+  while ((group = TAILQ_FIRST(&linuxdvb_unicable_groups)) != NULL) {
+    TAILQ_REMOVE(&linuxdvb_unicable_groups, group, lug_link);
+    tvh_mutex_destroy(&group->lug_lock);
+    free(group);
+  }
+  tvh_mutex_unlock(&linuxdvb_unicable_groups_lock);
+  tvh_mutex_destroy(&linuxdvb_unicable_groups_lock);
+  tvh_mutex_destroy(&linuxdvb_en50494_lock);
 }
 
 htsmsg_t *
