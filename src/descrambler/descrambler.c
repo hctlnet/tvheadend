@@ -832,7 +832,7 @@ cont:
     if (tk->key_timestamp[0] == 0 ||
         descrambler_data_key_check(dr, 0x80, dr->dr_queue_total) >= 0)
       insert |= 1;
-    tk->key_timestamp[0] = mclk();
+    tk->key_timestamp[0] = tk->key_written[0] = mclk();
     if (dr->dr_ecm_start[0] < dr->dr_ecm_start[1]) {
       dr->dr_ecm_start[0] = dr->dr_ecm_start[1];
       tvhdebug(LS_DESCRAMBLER,
@@ -849,7 +849,7 @@ cont:
     if (tk->key_timestamp[1] == 0 ||
         descrambler_data_key_check(dr, 0xc0, dr->dr_queue_total) >= 0)
       insert |= 2;
-    tk->key_timestamp[1] = mclk();
+    tk->key_timestamp[1] = tk->key_written[1] = mclk();
     if (dr->dr_ecm_start[1] < dr->dr_ecm_start[0]) {
       dr->dr_ecm_start[1] = dr->dr_ecm_start[0];
       tvhdebug(LS_DESCRAMBLER,
@@ -970,12 +970,20 @@ key_late( th_descrambler_runtime_t *dr, th_descrambler_key_t *tk, uint8_t ki, in
   /* constcw - do not handle keys */
   if (dr->dr_key_const)
     return 0;
-  /* required key is older than previous? */
-  if (tk->key_timestamp[kidx] < tk->key_timestamp[kidx^1]) {
-    /* but don't take in account the keys modified just now */
-    if (tk->key_timestamp[kidx^1] + ms2mono(350) < timestamp)
-      goto late;
-  }
+  /* required key not sent since the stream changed to the other parity?
+   * The key of the next period comes with the answer to the ECM of the
+   * current one, after that change; a key sent before it is one or two
+   * periods old. (Changes are seen up to a margin late, hence the room.)
+   * Not compared: the timestamps repeated ECMs move on (key_timestamp). A
+   * service with several ECM PIDs per parity stops that refresh at the
+   * first of them to change, often a CA system no client answers for, a
+   * fraction of a second before the stream changes; the two keys of the
+   * first answer after a start are both refreshed until then, and the next
+   * one looked older than the current one: declared late, it was dropped,
+   * and a client that sends a key only when it changes - OSCam - did not
+   * send it again: no picture until the key changed, a period later */
+  if (tk->key_written[kidx] + 2 * dr->dr_ecm_key_margin < tk->key_start)
+    goto late;
   /* ECM was sent, but no new key was received */
   if (dr->dr_ecm_last_key_time + dr->dr_ecm_key_margin < tk->key_start &&
       (!dr->dr_quick_ecm || dr->dr_ecm_start[kidx] + ms2mono(10) < tk->key_start)) {
