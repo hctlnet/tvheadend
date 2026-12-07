@@ -48,6 +48,11 @@ mpegts_init ( int linuxdvb_mask, int nosatip, str_list_t *satip_client,
   mpegts_network_scan_init();
 #endif
 
+  /* The input of sub-muxes */
+#if ENABLE_DECAP
+  mpegts_submux_init();
+#endif
+
   /* Setup DVB networks */
 #if ENABLE_MPEGTS_DVB
   dvb_network_init();
@@ -83,6 +88,11 @@ mpegts_init ( int linuxdvb_mask, int nosatip, str_list_t *satip_client,
   tvhdhomerun_init();
 #endif
 
+  /* Software defined radios */
+#if ENABLE_SDR
+  sdr_init();
+#endif
+
   /* Mux schedulers */
 #if ENABLE_MPEGTS
   mpegts_mux_sched_init();
@@ -110,8 +120,14 @@ mpegts_done ( void )
 #if ENABLE_HDHOMERUN_CLIENT
   tvhftrace(LS_MAIN, tvhdhomerun_done);
 #endif
+#if ENABLE_SDR
+  tvhftrace(LS_MAIN, sdr_done);
+#endif
 #if ENABLE_TSFILE
   tvhftrace(LS_MAIN, tsfile_done);
+#endif
+#if ENABLE_DECAP
+  tvhftrace(LS_MAIN, mpegts_submux_done);
 #endif
   dvb_fastscan_done();
 }

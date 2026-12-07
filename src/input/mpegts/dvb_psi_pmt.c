@@ -633,6 +633,12 @@ dvb_psi_parse_pmt
     else if (codec_receiver_mix >= 0)
       receiver_mix = codec_receiver_mix;
 
+    /* a PID a sub-mux is unpacked from: a stream of the service whatever is
+     * in it - carried and descrambled with it, not decoded */
+    if (set->set_service && set->set_service->s_source_type == S_MPEG_TS &&
+        mpegts_service_carries((mpegts_service_t *)set->set_service, pid))
+      hts_stream_type = SCT_PRIVATE;
+
     if (hts_stream_type != SCT_UNKNOWN) {
 
       st = elementary_stream_find(set, pid);
@@ -855,8 +861,10 @@ dvb_pmt_callback
       restart = s->s_status == SERVICE_RUNNING;
     }
   }
-  /* autoenable */
-  if (elementary_stream_has_audio_or_video(&s->s_components)) {
+  /* autoenable; a stream it carries for a sub-mux makes a service one as
+   * audio or video do */
+  if (elementary_stream_has_audio_or_video(&s->s_components) ||
+      elementary_stream_type_find(&s->s_components, SCT_PRIVATE)) {
     mpegts_service_autoenable(s, "PAT and PMT");
     s->s_verified = 1;
   }

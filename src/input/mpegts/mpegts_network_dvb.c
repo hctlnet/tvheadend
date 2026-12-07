@@ -499,6 +499,19 @@ const idclass_t dvb_network_dab_class =
   }
 };
 
+/* The networks of software defined radios: a mux is a carrier - an FM or AM
+ * station, a DAB block. A scan of the network looks through the bands for
+ * them, window by window of what a radio delivers at once */
+const idclass_t dvb_network_sdr_class =
+{
+  .ic_super      = &dvb_network_class,
+  .ic_class      = "dvb_network_sdr",
+  .ic_caption    = N_("SDR Network"),
+  .ic_properties = (const property_t[]) {
+    {}
+  }
+};
+
 /* ****************************************************************************
  * Class methods
  * ***************************************************************************/
@@ -709,6 +722,8 @@ dvb_network_mux_class
     return &dvb_mux_dtmb_class;
   if (idnode_is_instance(&mn->mn_id, &dvb_network_dab_class))
     return &dvb_mux_dab_class;
+  if (idnode_is_instance(&mn->mn_id, &dvb_network_sdr_class))
+    return &dvb_mux_sdr_class;
   return NULL;
 }
 
@@ -1009,6 +1024,9 @@ static const idclass_t * dvb_network_classes[] = {
 #if 0 /* TODO: write DAB stream parser */
   &dvb_network_dab_class,
 #endif
+#if ENABLE_SDR
+  &dvb_network_sdr_class,
+#endif
 };
 
 static const idclass_t * dvb_mux_classes[] = {
@@ -1023,6 +1041,9 @@ static const idclass_t * dvb_mux_classes[] = {
   &dvb_mux_isdb_s_class,
 #if 0 /* TODO: write DAB stream parser */
   &dvb_mux_dab_class,
+#endif
+#if ENABLE_SDR
+  &dvb_mux_sdr_class,
 #endif
 };
 
@@ -1109,6 +1130,8 @@ const idclass_t *dvb_network_class_by_fe_type(dvb_fe_type_t type)
     return &dvb_network_dtmb_class;
   else if (type == DVB_TYPE_DAB)
     return &dvb_network_dab_class;
+  else if (type == DVB_TYPE_SDR)
+    return &dvb_network_sdr_class;
 
   return NULL;
 }
@@ -1137,6 +1160,8 @@ dvb_fe_type_t dvb_fe_type_by_network_class(const idclass_t *idc)
     return DVB_TYPE_DTMB;
   else if (idc == &dvb_network_dab_class)
     return DVB_TYPE_DAB;
+  else if (idc == &dvb_network_sdr_class)
+    return DVB_TYPE_SDR;
 
   return DVB_TYPE_NONE;
 }

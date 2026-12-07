@@ -177,6 +177,9 @@ void api_init ( void )
   api_codec_init();
   api_profile_init();
   api_language_init();
+#if ENABLE_DECAP
+  api_decap_init();
+#endif
   api_satip_server_init();
   api_timeshift_init();
   api_wizard_init();

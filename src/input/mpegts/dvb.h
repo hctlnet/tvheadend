@@ -412,6 +412,7 @@ typedef enum dvb_fe_delivery_system {
   DVB_SYS_CMMB            =  900,
   DVB_SYS_DAB             = 1000,
   DVB_SYS_TURBO           = 1100,
+  DVB_SYS_SDR             = 1200,   /* the samples of a window of the spectrum */
   /* TVH internal */
   DVB_SYS_ATSC_ALL        = 9998,
   DVB_SYS_UNKNOWN         = 9999
@@ -435,7 +436,8 @@ typedef enum dvb_fe_type {
   DVB_TYPE_ISDB_S,              /* satellite - japan, brazil */
   DVB_TYPE_DTMB,                /* DTMB - china, cuba, hong kong, macau */
   DVB_TYPE_DAB,                 /* digital radio (europe) */
-  DVB_TYPE_LAST = DVB_TYPE_DAB
+  DVB_TYPE_SDR,                 /* software defined radio: windows of the spectrum */
+  DVB_TYPE_LAST = DVB_TYPE_SDR
 } dvb_fe_type_t;
 
 typedef enum dvb_fe_spectral_inversion {

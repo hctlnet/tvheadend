@@ -54,7 +54,9 @@ linuxdvb_satconf_class_active_get ( void *obj )
   linuxdvb_satconf_t *ls = obj;
   linuxdvb_satconf_ele_t *lse;
   active = 0;
-  if (*(int *)linuxdvb_frontend_class_active_get(ls->ls_frontend)) {
+  /* Use mpegts_input_class_active_get to check only THIS frontend's enabled status,
+   * not linuxdvb_frontend_class_active_get which also considers grouped frontends */
+  if (*(int *)mpegts_input_class_active_get(ls->ls_frontend)) {
     TAILQ_FOREACH(lse, &ls->ls_elements, lse_link) {
       if (lse->lse_enabled) {
         active = 1;
@@ -951,6 +953,7 @@ static linuxdvb_satconf_ele_t *
 linuxdvb_satconf_find_ele( linuxdvb_satconf_t *ls, mpegts_mux_t *mux )
 {
   linuxdvb_satconf_ele_t *lse;
+
   TAILQ_FOREACH(lse, &ls->ls_elements, lse_link) {
     if (idnode_set_exists(lse->lse_networks, &mux->mm_network->mn_id))
       return lse;
@@ -971,9 +974,13 @@ linuxdvb_satconf_post_stop_mux
   ( linuxdvb_satconf_t *ls )
 {
   ls->ls_mmi = NULL;
+  ls->ls_drive = NULL;
   /* the dish may be moved from elsewhere now: the external rotor command is
    * asked anew */
   ls->ls_ext_valid = 0;
+  /* no other try for the RF input of a mux that is gone */
+  mtimer_disarm(&ls->ls_rf_timer);
+  ls->ls_rf_retries = 0;
 }
 
 int
@@ -1038,6 +1045,13 @@ linuxdvb_satconf_start ( linuxdvb_satconf_t *ls, int delay, int vol )
 }
 
 static void linuxdvb_satconf_ele_tune_cb ( void *o );
+#if ENABLE_LINUXDVB_NEUMO
+static void linuxdvb_satconf_rf_retry_cb ( void *o );
+#endif
+
+/* FE_SET_RF_INPUT answered "busy": try again this often, this far apart */
+#define LINUXDVB_RF_RETRIES  8
+#define LINUXDVB_RF_RETRY_MS 250
 
 static int
 linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
@@ -1057,8 +1071,11 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
     linuxdvb_satconf_power_save(ls);
     return 0;
   }
+  /* the mux stopped while a timer was pending: nothing to tune */
+  if (mmi == NULL)
+    return 0;
 
-  linuxdvb_frontend_t   *lfe   = (linuxdvb_frontend_t*)ls->ls_frontend;
+  linuxdvb_frontend_t   *lfe   = (linuxdvb_frontend_t*)(ls->ls_drive ?: ls->ls_frontend);
   dvb_mux_t             *lm    = (dvb_mux_t*)mmi->mmi_mux;
   linuxdvb_diseqc_t     *lds[] = {
     ls->ls_switch_rotor ? (linuxdvb_diseqc_t*)lse->lse_switch :
@@ -1068,6 +1085,135 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
     (linuxdvb_diseqc_t*)lse->lse_en50494,
     (linuxdvb_diseqc_t*)lse->lse_lnb
   };
+
+#if ENABLE_LINUXDVB_NEUMO
+  /*
+   * RF Input selection (Neumo DVB driver): the RF input of a virtual
+   * frontend (-1 = the frontend has none, the driver default stays)
+   */
+  int8_t rf_input_to_use = lfe->lfe_rf_input;
+
+  tvhtrace(LS_DISEQC, "tune: lfe_rf_input=%d, neumo_supported=%d",
+           lfe->lfe_rf_input, lfe->lfe_neumo_supported);
+
+  /* the device closed to give a slave's reservation back: open it again */
+  if (rf_input_to_use >= 0 && lfe->lfe_neumo_supported && lfe->lfe_fe_fd <= 0 &&
+      linuxdvb_frontend_rf_input_reopen(lfe))
+    return -1;
+
+  /* Only attempt RF input selection if Neumo driver is supported and RF input is specified */
+  if (rf_input_to_use >= 0 && lfe->lfe_fe_fd > 0 && lfe->lfe_neumo_supported) {
+    struct dtv_property prop;
+    struct dtv_properties props;
+    struct dvb_frontend_event ev;
+    struct fe_rf_input_control ic;
+    int drained;
+
+    /* Clear frontend and drain events - repeat until fully drained */
+    prop.cmd = DTV_CLEAR;
+    props.num = 1;
+    props.props = &prop;
+
+    do {
+      linuxdvb_fe_set_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &props);
+      drained = 0;
+      while (ioctl(lfe->lfe_fe_fd, FE_GET_EVENT, &ev) >= 0)
+        drained++;
+    } while (drained > 0);
+
+    /* Set RF input */
+    memset(&ic, 0, sizeof(ic));
+    ic.owner = 0xffffffff;                /* Legacy owner */
+    /*
+     * config_id must be the same for all adapters sharing an RF input
+     * to allow proper master/slave sharing. Use config_id=1 to match
+     * the driver's legacy path which always uses config_id=1.
+     */
+    ic.config_id = 1;
+    ic.rf_in = rf_input_to_use;
+    ic.mode = FE_RESERVATION_MODE_MASTER_OR_SLAVE;
+
+    /* Unicable: set unicable_mode=1 to allow DiSEqC from slaves */
+    ic.unicable_mode = lse->lse_en50494 ? 1 : 0;
+
+    int rf_result = ioctl(lfe->lfe_fe_fd, FE_SET_RF_INPUT, &ic);
+    int rf_errno = errno;
+    /* this tuner sets up the input (tvh found it free), yet the driver makes
+     * it a slave: an idle demod still holds the input. Its device stayed
+     * open - close it - or it was closed a moment ago: the driver frees the
+     * input only when the frontend thread of a closed device has gone to
+     * sleep, some 10 ms later (the last tuner on the input stopped and the
+     * next mux, of the other band or polarisation, starts at once). Reserve
+     * again either way: as a slave the tuner may not change the voltage or
+     * the tone, it would listen to the wrong band. With Unicable a slave is
+     * normal */
+    /* (a device that stays open between tunes keeps its reservation: the
+     * driver tells "unchanged", and a slave's stays a slave's) */
+    if (rf_result == FE_RESERVATION_MASTER || rf_result == FE_RESERVATION_SLAVE)
+      lfe->lfe_rf_slave = rf_result == FE_RESERVATION_SLAVE;
+    if ((rf_result == FE_RESERVATION_SLAVE ||
+         (rf_result == FE_RESERVATION_UNCHANGED && lfe->lfe_rf_slave)) && !lse->lse_en50494 &&
+        ls->ls_rf_retries < LINUXDVB_RF_RETRIES && linuxdvb_frontend_rf_input_others(lfe) == 0) {
+      int closed = linuxdvb_frontend_rf_input_release(lfe, 1);
+      /* its own reservation is a slave's now, a second one with the same
+       * values only tells "unchanged": it gives it back, the next try opens
+       * the device anew */
+      linuxdvb_frontend_rf_input_drop(lfe);
+      ls->ls_rf_retries++;
+      tvhdebug(LS_DISEQC, "RF input %d still held by an idle tuner (%d device(s) closed now), "
+               "trying again (%d/%d)", rf_input_to_use, closed, ls->ls_rf_retries,
+               LINUXDVB_RF_RETRIES);
+      mtimer_arm_rel(&ls->ls_rf_timer, linuxdvb_satconf_rf_retry_cb, ls,
+                     ms2mono(LINUXDVB_RF_RETRY_MS));
+      return 0;
+    }
+    /* FE_SET_RF_INPUT returns enum fe_ioctl_result. Unless it succeeded, the
+     * driver did not switch: the demod would still listen on the previous RF
+     * input (another LNB/satellite), so the tune must not go on */
+    switch (rf_result) {
+    case FE_RESERVATION_MASTER:
+      /* the input was free: the driver turned voltage and tone off, a
+       * DiSEqC switch may have lost its position - send everything again */
+      ls->ls_last_switch = NULL;
+      ls->ls_last_toneburst = 0;
+      /* fall through */
+    case FE_RESERVATION_SLAVE:
+      /* RF input changed: the driver turned voltage/tone off on the old one,
+       * so re-apply them even if they look unchanged; a slave must send its
+       * FE_SET_VOLTAGE too, the driver decides (veto) */
+      ls->ls_last_vol = 0;
+      ls->ls_last_tone_off = 0;
+      /* fall through */
+    case FE_RESERVATION_UNCHANGED:
+      tvhtrace(LS_DISEQC, "set RF input %d (unicable=%d, config_id=%d, result=%d)",
+               rf_input_to_use, ic.unicable_mode, ic.config_id, rf_result);
+      /* Signal frontend to include DTV_SET_SEC_CONFIGURED in tune */
+      lfe->lfe_sec_configured = 1;
+      ls->ls_rf_retries = 0;
+      break;
+    case FE_RESERVATION_NOT_SUPPORTED:
+      /* this demod has no RF input selection: tune as without it */
+      tvhtrace(LS_DISEQC, "RF input selection not supported, tuning without");
+      break;
+    case FE_RESERVATION_RETRY:
+      /* RF input busy (e.g. its master demod has not configured it yet) */
+      if (++ls->ls_rf_retries <= LINUXDVB_RF_RETRIES) {
+        tvhdebug(LS_DISEQC, "RF input %d busy, trying again (%d/%d)",
+                 rf_input_to_use, ls->ls_rf_retries, LINUXDVB_RF_RETRIES);
+        mtimer_arm_rel(&ls->ls_rf_timer, linuxdvb_satconf_rf_retry_cb, ls,
+                       ms2mono(LINUXDVB_RF_RETRY_MS));
+        return 0;
+      }
+      tvherror(LS_DISEQC, "RF input %d still busy, tuning failed", rf_input_to_use);
+      return -1;
+    default:
+      /* FE_RESERVATION_FAILED, RELEASED (only for a release request), errors */
+      tvherror(LS_DISEQC, "FE_SET_RF_INPUT %d failed: result=%d%s%s", rf_input_to_use,
+               rf_result, rf_result < 0 ? ", " : "", rf_result < 0 ? strerror(rf_errno) : "");
+      return -1;
+    }
+  }
+#endif
 
   if (lse->lse_lnb) {
     pol  = lse->lse_lnb->lnb_pol (lse->lse_lnb, lm) & 0x1;
@@ -1085,6 +1231,19 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
   } else {
     vol  = 0; /* 13V */
   }
+
+#if ENABLE_LINUXDVB_NEUMO
+  /* the driver's slave on an input another tuner set up and uses now (its
+   * setup fits the mux, linuxdvb_frontend_is_enabled() saw to it): voltage,
+   * tone and switch are the master's - nothing to send, the driver refuses
+   * a change (the tone off before DiSEqC fails the tune). With Unicable each
+   * tuner sends for its own user band */
+  if (lfe->lfe_rf_slave && !lse->lse_en50494 && linuxdvb_frontend_rf_input_others(lfe) > 0) {
+    tvhdebug(LS_DISEQC, "RF input %d is set up by another tuner: tuning as its slave, "
+             "no LNB or DiSEqC commands", lfe->lfe_rf_input);
+    return linuxdvb_frontend_tune1(lfe, mmi, freq);
+  }
+#endif
 
   /*
    * Disable tone (en50494 don't use tone)
@@ -1153,12 +1312,42 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
   return linuxdvb_frontend_tune1(lfe, mmi, f);
 }
 
+/* a tune from a timer failed (the start of the mux had already returned):
+ * the subscriptions of the mux take another tuner */
+static void
+linuxdvb_satconf_tune_failed ( linuxdvb_satconf_t *ls )
+{
+  mpegts_mux_instance_t *mmi = ls->ls_mmi;
+
+  if (mmi && mmi->mmi_input)
+    mmi->mmi_input->mi_error(mmi->mmi_input, mmi->mmi_mux, TSS_TUNING);
+}
+
 static void
 linuxdvb_satconf_ele_tune_cb ( void *o )
 {
-  (void)linuxdvb_satconf_ele_tune(o);
-  // TODO: how to signal error
+  linuxdvb_satconf_ele_t *lse = o;
+
+  if (linuxdvb_satconf_ele_tune(lse))
+    linuxdvb_satconf_tune_failed(lse->lse_parent);
 }
+
+#if ENABLE_LINUXDVB_NEUMO
+/* the RF input was busy: try again, for the mux being tuned now (its
+ * element is looked up again, the configuration may have changed) */
+static void
+linuxdvb_satconf_rf_retry_cb ( void *o )
+{
+  linuxdvb_satconf_t *ls = o;
+  linuxdvb_satconf_ele_t *lse;
+
+  if (ls->ls_mmi == NULL)
+    return;
+  lse = linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux);
+  if (lse == NULL || linuxdvb_satconf_ele_tune(lse))
+    linuxdvb_satconf_tune_failed(ls);
+}
+#endif
 
 int
 linuxdvb_satconf_lnb_freq
@@ -1192,7 +1381,12 @@ linuxdvb_satconf_start_mux
 {
   int r, f;
   linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mmi->mmi_mux);
-  linuxdvb_frontend_t    *lfe = (linuxdvb_frontend_t*)ls->ls_frontend;
+  linuxdvb_frontend_t    *lfe;
+
+  /* skip_diseqc: the frontend of the satconf joins an RF input in use (its
+   * LNB settings are set), else the tuner setting it up (ls_drive) */
+  lfe = (linuxdvb_frontend_t*)(skip_diseqc ? ls->ls_frontend :
+                               (ls->ls_drive ?: ls->ls_frontend));
 
   /* Not fully configured */
   if (!lse) return SM_CODE_TUNING_FAILED;
@@ -1209,6 +1403,11 @@ linuxdvb_satconf_start_mux
     f = linuxdvb_satconf_lnb_freq(ls, mmi);
     if (f < 0)
       return SM_CODE_TUNING_FAILED;
+#if ENABLE_LINUXDVB_NEUMO
+    /* the input is set up by another tuner: listen on it, as its slave */
+    if (linuxdvb_frontend_rf_port(lfe) && linuxdvb_frontend_rf_input_slave(lfe))
+      return SM_CODE_TUNING_FAILED;
+#endif
     return linuxdvb_frontend_tune1(lfe, mmi, f);
   }
   if (ls->ls_early_tune) {
@@ -1226,6 +1425,8 @@ linuxdvb_satconf_start_mux
   /* Diseqc */
   ls->ls_mmi        = mmi;
   ls->ls_diseqc_idx = 0;
+  ls->ls_rf_retries = 0;
+  mtimer_disarm(&ls->ls_rf_timer);
   if (lse->lse_rotor)
     if (lse->lse_rotor->ld_start(lse->lse_rotor, (dvb_mux_t *)mmi->mmi_mux, ls, lse))
       return 0;
@@ -1250,6 +1451,29 @@ linuxdvb_satconf_reset
  * return 0 if passed mux cannot be used simultanously with given
  * diseqc config
  */
+/*
+ * A tuner of another demod with satconf ls on the same RF input can be
+ * joined for mm: it is set up for a mux of the same position, band and
+ * polarisation (in its satconf). With Unicable every tuner has its own user
+ * band: nothing to fit. Not while it is being set up.
+ */
+int
+linuxdvb_satconf_rf_input_fits
+  ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm )
+{
+  linuxdvb_satconf_ele_t *lse;
+
+  if (ls->ls_mmi == NULL || ls->ls_mmi->mmi_mux == NULL)
+    return 0;
+  lse = linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux);
+  if (lse && lse->lse_en50494)
+    return 1;
+  lse = own ? linuxdvb_satconf_find_ele(own, mm) : NULL;
+  if (lse && lse->lse_en50494)
+    return 1;
+  return linuxdvb_satconf_match_mux(ls, mm);
+}
+
 int
 linuxdvb_satconf_match_mux
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )
@@ -1389,7 +1613,7 @@ linuxdvb_satconf_save ( linuxdvb_satconf_t *ls, htsmsg_t *m )
   htsmsg_add_str(m, "type", ls->ls_type);
   idnode_save(&ls->ls_id, m);
   l = htsmsg_create_list();
-  TAILQ_FOREACH(lse, &ls->ls_elements, lse_link){ 
+  TAILQ_FOREACH(lse, &ls->ls_elements, lse_link){
     e = htsmsg_create_map();
     idnode_save(&lse->lse_id, e);
     htsmsg_add_str(e, "uuid", idnode_uuid_as_str(&lse->lse_id, ubuf));
@@ -1647,7 +1871,9 @@ linuxdvb_satconf_ele_class_active_get ( void *obj )
   static int active;
   linuxdvb_satconf_ele_t *lse = obj;
   active = 0;
-  if (*(int *)linuxdvb_frontend_class_active_get(lse->lse_parent->ls_frontend))
+  /* Use mpegts_input_class_active_get to check only THIS frontend's enabled status,
+   * not linuxdvb_frontend_class_active_get which also considers grouped frontends */
+  if (*(int *)mpegts_input_class_active_get(lse->lse_parent->ls_frontend))
     active = lse->lse_enabled;
   return &active;
 }
@@ -1770,6 +1996,7 @@ linuxdvb_satconf_ele_destroy ( linuxdvb_satconf_ele_t *ls )
     lsp->ls_active_diseqc = NULL;
     lsp->ls_last_orbital_pos = 0;
     lsp->ls_last_queued_pos = 0;
+    linuxdvb_satconf_tune_failed(lsp);
   }
   TAILQ_REMOVE(&ls->lse_parent->ls_elements, ls, lse_link);
   idnode_save_check(&ls->lse_id, 1);
@@ -1834,6 +2061,7 @@ linuxdvb_satconf_destroy ( linuxdvb_satconf_t *ls, int delconf )
   if (delconf)
     hts_settings_remove("input/linuxdvb/satconfs/%s", idnode_uuid_as_str(&ls->ls_id, ubuf));
   mtimer_disarm(&ls->ls_diseqc_timer);
+  mtimer_disarm(&ls->ls_rf_timer);
   for (lse = TAILQ_FIRST(&ls->ls_elements); lse != NULL; lse = nxt) {
     nxt = TAILQ_NEXT(lse, lse_link);
     linuxdvb_satconf_ele_destroy(lse);
@@ -1993,8 +2221,10 @@ linuxdvb_diseqc_send
 }
 
 int
-linuxdvb_diseqc_set_volt ( linuxdvb_satconf_t *ls, int vol )
+linuxdvb_diseqc_set_volt2 ( linuxdvb_satconf_t *ls, int vol )
 {
+  int r;
+
   vol = vol < 0 ? -1 : !!(vol > 0);
   /* Already set ? */
   if (vol >= 0 && ls->ls_last_vol == vol + 1)
@@ -2008,16 +2238,32 @@ linuxdvb_diseqc_set_volt ( linuxdvb_satconf_t *ls, int vol )
   }
   /* Set voltage */
   tvhtrace(LS_DISEQC, "set voltage %dV", vol ? (vol < 0 ? 0 : 18) : 13);
-  if (ioctl(linuxdvb_satconf_fe_fd(ls), FE_SET_VOLTAGE,
-            vol ? (vol < 0 ? SEC_VOLTAGE_OFF : SEC_VOLTAGE_18) : SEC_VOLTAGE_13)) {
-    tvherror(LS_DISEQC, "failed to set voltage (e=%s)", strerror(errno));
+  r = ioctl(linuxdvb_satconf_fe_fd(ls), FE_SET_VOLTAGE,
+            vol ? (vol < 0 ? SEC_VOLTAGE_OFF : SEC_VOLTAGE_18) : SEC_VOLTAGE_13);
+  if (r) {
     ls->ls_last_vol = 0;
+    /* > 0: a result of the driver, errno is not set (Neumo driver:
+     * FE_UNICABLE_DISEQC_RETRY, another tuner sends a Unicable command on
+     * the cable now) */
+    if (r > 0)
+      return r;
+    tvherror(LS_DISEQC, "failed to set voltage (e=%s)", strerror(errno));
     return -1;
   }
   if (vol >= 0)
     tvh_safe_usleep(15000);
   ls->ls_last_vol = vol + 1;
   return 0;
+}
+
+int
+linuxdvb_diseqc_set_volt ( linuxdvb_satconf_t *ls, int vol )
+{
+  int r = linuxdvb_diseqc_set_volt2(ls, vol);
+
+  if (r > 0)
+    tvherror(LS_DISEQC, "failed to set voltage (driver result %d)", r);
+  return r ? -1 : 0;
 }
 
 /******************************************************************************

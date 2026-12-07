@@ -67,7 +67,9 @@ enum streaming_component_type {
   SCT_FLAC,
   SCT_AC4,
   SCT_DSMCC,   /* DSM-CC stream descriptors: stream events (ISO/IEC 13818-6) */
-  SCT_LAST = SCT_DSMCC
+  SCT_PRIVATE, /* a stream of the service that is carried and descrambled with
+                * it, whatever is in it: what a sub-mux is unpacked from */
+  SCT_LAST = SCT_PRIVATE
 };
 
 #define SCT_MASK(t) (1 << (t))

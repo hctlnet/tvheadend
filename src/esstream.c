@@ -454,6 +454,16 @@ ignore:
     }
   }
 
+  /* the PIDs carried for sub-muxes, in no class: a filter must not take
+   * them (the input would not open them, no CA client would hear of them);
+   * after the classes, where no EXCLUSIVE takes them back */
+  TAILQ_FOREACH(st, &set->set_all, es_link)
+    if (st->es_type == SCT_PRIVATE) {
+      elementary_set_filter_build_add(set, st, sta, &p);
+      LIST_FOREACH(ca, &st->es_caids, link)
+        ca->use = 1;
+    }
+
   elementary_set_filter_print(set);
 }
 

@@ -384,13 +384,45 @@ mpegts_mux_class_get_network_uuid ( void *ptr )
   return &prop_sbuf_ptr;
 }
 
+#if !ENABLE_DECAP
+/* built without the stages: a sub-mux is named, but nothing unpacks it */
+void
+mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
+{
+  snprintf(buf, len, "%s", mm->mm_sub_chain ?: "");
+}
+
+void
+mpegts_submux_create_instance ( mpegts_mux_t *mm )
+{
+}
+#endif
+
+/* the name of a mux: what its class makes of its tuning; of a sub-mux the
+ * name of that (its parent's tuning) and what its chain ends with */
+static void
+mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
+{
+  size_t n;
+
+  if (mm->mm_display_name)
+    mm->mm_display_name(mm, buf, len);
+  else
+    *buf = '\0';
+  n = strlen(buf);
+  if (mpegts_mux_is_submux(mm) && n + 2 < len) {
+    buf[n++] = ' ';
+    mpegts_submux_label(mm, buf + n, len - n);
+  }
+}
+
 static const void *
 mpegts_mux_class_get_name ( void *ptr )
 {
   static char buf[512], *s = buf;
   mpegts_mux_t *mm = ptr;
-  if (mm && mm->mm_display_name)
-    mm->mm_display_name(mm, buf, sizeof(buf));
+  if (mm)
+    mpegts_mux_full_name(mm, buf, sizeof(buf));
   else
     *buf = 0;
   return &s;
@@ -562,6 +594,39 @@ const idclass_t mpegts_mux_class =
       .off      = offsetof(mpegts_mux_t, mm_epg_module_id),
       .list     = mpegts_mux_epg_module_id_list,
       .opts     = PO_DOC_NLIST,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "parent",
+      .name     = N_("Parent mux"),
+      .desc     = N_("The mux this one is carried in (its UUID). A "
+                     "sub-mux is not tuned itself: it is unpacked from "
+                     "the stream of its parent by its chain of stages."),
+      .off      = offsetof(mpegts_mux_t, mm_sub_parent),
+      .opts     = PO_EXPERT,
+    },
+    {
+      .type     = PT_U16,
+      .id       = "parent_service",
+      .name     = N_("Service of the parent"),
+      .desc     = N_("The service of the parent mux (its SID) the PIDs "
+                     "of a sub-mux are streams of. They are taken through "
+                     "that service then - descrambled, where it is "
+                     "scrambled. 0: the PIDs are taken as they are."),
+      .off      = offsetof(mpegts_mux_t, mm_sub_service),
+      .opts     = PO_EXPERT,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "chain",
+      .name     = N_("Chain of stages"),
+      .desc     = N_("How the transport stream of a sub-mux is unpacked "
+                     "from the stream of its parent: the stages and their "
+                     "addresses in it, \"stage address / stage address\" - "
+                     "for example \"bbf-ts stream=5\" or \"mpe pid=3000 / "
+                     "udp-ts 239.1.2.3:1234\". Empty: no sub-mux."),
+      .off      = offsetof(mpegts_mux_t, mm_sub_chain),
+      .opts     = PO_EXPERT,
     },
     {
       .type     = PT_STR,
@@ -775,6 +840,8 @@ mpegts_mux_free ( mpegts_mux_t *mm )
   free(mm->mm_crid_authority);
   free(mm->mm_charset);
   free(mm->mm_epg_module_id);
+  free(mm->mm_sub_parent);
+  free(mm->mm_sub_chain);
   free(mm->mm_nicename);
   free(mm);
 }
@@ -826,6 +893,12 @@ static void
 mpegts_mux_create_instances ( mpegts_mux_t *mm )
 {
   mpegts_network_link_t *mnl;
+
+  /* a sub-mux is of no tuner: the sub-mux input unpacks it from its parent */
+  if (mpegts_mux_is_submux(mm)) {
+    mpegts_submux_create_instance(mm);
+    return;
+  }
   LIST_FOREACH(mnl, &mm->mm_network->mn_inputs, mnl_mn_link) {
     mpegts_input_t *mi = mnl->mnl_input;
     if (mi->mi_is_enabled(mi, mm, 0, -1) != MI_IS_ENABLED_NEVER)
@@ -1403,10 +1476,7 @@ mpegts_mux_nice_name( mpegts_mux_t *mm, char *buf, size_t len )
       *buf = '\0';
     return;
   }
-  if (mm->mm_display_name)
-    mm->mm_display_name(mm, buf, len);
-  else
-    *buf = '\0';
+  mpegts_mux_full_name(mm, buf, len);
   len2 = strlen(buf);
   buf += len2;
   len -= len2;
@@ -1425,6 +1495,20 @@ mpegts_mux_update_nice_name( mpegts_mux_t *mm )
   char buf[256];
 
   mpegts_mux_nice_name(mm, buf, sizeof(buf));
+  /* a running mux is named anew too (a sub-mux after its parent): its input
+   * thread logs the name under mi_output_lock - the name changes only when
+   * it is another, under that lock */
+  if (mm->mm_nicename && !strcmp(mm->mm_nicename, buf))
+    return;
+  if (mm->mm_active && mm->mm_active->mmi_input) {
+    mpegts_input_t *mi = mm->mm_active->mmi_input;
+    char *old = mm->mm_nicename;
+    tvh_mutex_lock(&mi->mi_output_lock);
+    mm->mm_nicename = strdup(buf);
+    tvh_mutex_unlock(&mi->mi_output_lock);
+    free(old);
+    return;
+  }
   free(mm->mm_nicename);
   mm->mm_nicename = tvh_strdup(buf);
 }

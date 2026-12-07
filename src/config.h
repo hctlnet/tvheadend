@@ -75,6 +75,7 @@ typedef struct config {
   int dvr_show_seconds;
   uint32_t ticket_expires;
   char *hdhomerun_ip;
+  char *rtltcp_servers;
   char *local_ip;
   int local_port;
   int rtsp_udp_min_port;

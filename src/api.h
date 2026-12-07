@@ -80,6 +80,7 @@ void api_dvr_init           ( void );
 void api_caclient_init      ( void );
 void api_profile_init       ( void );
 void api_language_init      ( void );
+void api_decap_init         ( void );
 void api_satip_server_init  ( void );
 void api_timeshift_init     ( void );
 void api_wizard_init        ( void );

@@ -62,6 +62,8 @@ extern const idclass_t esfilter_class_other;
 #define ESF_MASK_CA \
   SCT_MASK(SCT_CA)
 
+/* (not SCT_PRIVATE: the PIDs sub-muxes are unpacked from, which no filter
+ * takes away - elementary_set_filter_build() adds them after the classes) */
 #define ESF_MASK_OTHER \
   (SCT_MASK(SCT_MPEGTS) | SCT_MASK(SCT_HBBTV) | SCT_MASK(SCT_RDS) | \
    SCT_MASK(SCT_DSMCC))

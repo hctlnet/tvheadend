@@ -530,6 +530,19 @@ const idclass_t dvb_mux_dvbs_class =
       .opts     = PO_EXPERT
     },
     {
+      .type     = PT_BOOL,
+      .id       = "frames",
+      .name     = N_("Tune for BBFrames"),
+      .desc     = N_("The tuner delivers the baseband frames of the "
+                     "transponder in place of a transport stream: what "
+                     "its sub-muxes are unpacked from (the input streams "
+                     "of a multistream transponder, GSE, a transport "
+                     "stream in generic frames). Needs a tuner whose "
+                     "driver puts them out."),
+      .off      = offsetof(dvb_mux_t, lm_frames),
+      .opts     = PO_EXPERT
+    },
+    {
       .type     = PT_STR,
       .id       = "orbital",
       .name     = N_("Orbital position"),
@@ -1130,6 +1143,45 @@ const idclass_t dvb_mux_dab_class =
   }
 };
 
+/*
+ * A carrier a software defined radio receives - or a window of the spectrum
+ * it is tuned to for the carriers in it
+ */
+
+#define dvb_mux_sdr_class_delsys_get dvb_mux_class_delsys_get
+#define dvb_mux_sdr_class_delsys_set dvb_mux_class_delsys_set
+
+static htsmsg_t *
+dvb_mux_sdr_class_delsys_enum (void *o, const char *lang)
+{
+  htsmsg_t *list = htsmsg_create_list();
+  htsmsg_add_str(list, NULL, dvb_delsys2str(DVB_SYS_SDR));
+  return list;
+}
+
+const idclass_t dvb_mux_sdr_class =
+{
+  .ic_super      = &dvb_mux_class,
+  .ic_class      = "dvb_mux_sdr",
+  .ic_caption    = N_("Radio carrier"),
+  .ic_properties = (const property_t[]){
+    {
+      MUX_PROP_STR("delsys", N_("Delivery system"), sdr, delsys, "SDR"),
+      .desc     = N_("The delivery system used by the mux."),
+    },
+    {
+      .type     = PT_U32,
+      .id       = "frequency",
+      .name     = N_("Frequency (Hz)"),
+      .desc     = N_("The frequency in the middle of the window (in Hertz): "
+                     "the radio delivers the megahertz to each side of it."),
+      .off      = offsetof(dvb_mux_t, lm_tuning.dmc_fe_freq),
+      .set      = dvb_mux_dvbt_class_frequency_set,
+    },
+    {}
+  }
+};
+
 /* **************************************************************************
  * Class methods
  * *************************************************************************/
@@ -1254,6 +1306,9 @@ dvb_mux_create0
   } else if (ln->ln_type == DVB_TYPE_DAB) {
     idc = &dvb_mux_dab_class;
     delsys = DVB_SYS_DAB;
+  } else if (ln->ln_type == DVB_TYPE_SDR) {
+    idc = &dvb_mux_sdr_class;
+    delsys = DVB_SYS_SDR;
   } else {
     tvherror(LS_DVB, "unknown FE type %d", ln->ln_type);
     return NULL;

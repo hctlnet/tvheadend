@@ -167,9 +167,14 @@ dvberr:
 static int
 mpegts_mux_tsid_zero_ok(mpegts_mux_t *mm)
 {
-  return mm->mm_tsid_accept_zero_value ||
-         (mm->mm_network && idnode_is_instance(&mm->mm_network->mn_id, &dvb_network_class) &&
-          ((dvb_network_t *)mm->mm_network)->ln_tsid_accept_zero);
+  if (mm->mm_tsid_accept_zero_value)
+    return 1;
+#if ENABLE_MPEGTS_DVB
+  return mm->mm_network && idnode_is_instance(&mm->mm_network->mn_id, &dvb_network_class) &&
+         ((dvb_network_t *)mm->mm_network)->ln_tsid_accept_zero;
+#else
+  return 0;
+#endif
 }
 
 static int
@@ -2365,6 +2370,7 @@ psi_tables_install ( mpegts_input_t *mi, mpegts_mux_t *mm,
       psi_tables_atsc_c(mm);
     break;
   case DVB_SYS_NONE:
+  case DVB_SYS_SDR:
   case DVB_SYS_DVBH:
   case DVB_SYS_DTMB:
   case DVB_SYS_CMMB:

@@ -368,6 +368,9 @@ int
 mpegts_input_is_enabled
   ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
+  /* a sub-mux is unpacked from its parent, no input tunes it */
+  if (mm != NULL && mpegts_mux_is_submux(mm))
+    return MI_IS_ENABLED_NEVER;
   if ((flags & SUBSCRIPTION_EPG) != 0 && !mi->mi_ota_epg)
     return MI_IS_ENABLED_NEVER;
   if ((flags & SUBSCRIPTION_USERSCAN) == 0) {
@@ -1221,7 +1224,7 @@ retry:
   off  = 0;
   tsb  = sb->sb_data;
   len  = sb->sb_ptr;
-  if (len < (MIN_TS_PKT * 188) && (flags & MPEGTS_DATA_CC_RESTART) == 0) {
+  if (len < (MIN_TS_PKT * 188) && (flags & (MPEGTS_DATA_CC_RESTART|MPEGTS_DATA_NO_HOLD)) == 0) {
     /* For slow streams, check also against the clock */
     if (monocmpfastsec(mclk(), atomic_add_s64(&mi->mi_last_dispatch, 0)))
       return;

@@ -571,6 +571,7 @@ static struct strtab streamtypetab[] = {
   { "CA",         SCT_CA },
   { "HBBTV",      SCT_HBBTV },
   { "RDS",        SCT_RDS },
+  { "PRIVATE",    SCT_PRIVATE },
   { "MPEG2VIDEO", SCT_MPEG2VIDEO },
   { "MPEG2AUDIO", SCT_MPEG2AUDIO },
   { "H264",       SCT_H264 },

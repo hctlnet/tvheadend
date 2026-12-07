@@ -442,6 +442,24 @@ SRCS-LINUXDVB = \
 SRCS-${CONFIG_LINUXDVB} += $(SRCS-LINUXDVB)
 I18N-C += $(SRCS-LINUXDVB)
 
+# The stages of sub-muxes (tvh-decap); its plugins are looked for where
+# that library was installed with them (configure: TVH_DECAP_PLUGINDIR)
+SRCS-DECAP = \
+	src/input/mpegts/mpegts_decap.c \
+	src/input/mpegts/mpegts_submux.c \
+	src/api/api_decap.c
+SRCS-${CONFIG_DECAP} += $(SRCS-DECAP)
+I18N-C += $(SRCS-DECAP)
+
+# Software defined radios (RTL-SDR): an input of I/Q samples, for the
+# stages that take them
+SRCS-SDR = \
+	src/input/mpegts/sdr/sdr.c \
+	src/input/mpegts/sdr/sdr_frontend.c \
+	src/input/mpegts/sdr/sdr_source.c
+SRCS-${CONFIG_SDR} += $(SRCS-SDR)
+I18N-C += $(SRCS-SDR)
+
 # SATIP Client
 SRCS-SATIP-CLIENT = \
 	src/input/mpegts/satip/satip.c \
