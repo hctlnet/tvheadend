@@ -278,7 +278,12 @@ tvhcsa_init ( tvhcsa_t *csa )
   if (!dvbcsa_dl_scanned)
   {
     dvbcsa_dl_scanned++;
-#if defined RTLD_DEFAULT
+#if ENABLE_LIBDVBCSA_STATIC
+    /* the libdvbcsa built with tvheadend has it; linked statically, its
+     * symbols are not in the dynamic symbol table dlsym() looks in */
+    dvbcsa_dl_bs_key_set_ecm = dvbcsa_bs_key_set_ecm;
+    tvhinfo(LS_DESCRAMBLER, "dvbcsa_bs_key_set_ecm() function of the libdvbcsa built with tvheadend");
+#elif defined RTLD_DEFAULT
     dvbcsa_dl_bs_key_set_ecm = (dvbcsa_dl_bs_key_set_type) dlsym(RTLD_DEFAULT, "dvbcsa_bs_key_set_ecm");
     tvhinfo(LS_DESCRAMBLER, "dvbcsa_bs_key_set_ecm() function%s detected in libdvbcsa", dvbcsa_dl_bs_key_set_ecm ? "" : " not");
 #else

@@ -175,6 +175,27 @@ CFLAGS  += -I$(BUILDDIR)/hdhomerun
 LDFLAGS += $(BUILDDIR)/hdhomerun/libhdhomerun/libhdhomerun.a
 endif
 
+# tvh-decap, librtlsdr and libdvbcsa built with tvheadend (Makefile.decap)
+DECAP_PREFIX := $(BUILDDIR)/decap/build/prefix
+ifeq ($(CONFIG_DECAP_STATIC),yes)
+CFLAGS  += -I$(DECAP_PREFIX)/include/tvh-decap
+LDFLAGS += $(DECAP_PREFIX)/lib/libtvhdecap.a -ldl
+DECAP_STATIC_LIBS = yes
+endif
+ifeq ($(CONFIG_LIBRTLSDR_STATIC),yes)
+CFLAGS  += -I$(DECAP_PREFIX)/include -Drtlsdr_STATIC
+# libusb-1.0 again behind it: the packages of configure come first
+LDFLAGS += $(DECAP_PREFIX)/lib/librtlsdr.a `$(PKG_CONFIG) --libs libusb-1.0`
+DECAP_STATIC_LIBS = yes
+endif
+ifeq ($(CONFIG_LIBDVBCSA_STATIC),yes)
+ifeq ($(CONFIG_TVHCSA),yes)
+CFLAGS  += -I$(DECAP_PREFIX)/include
+LDFLAGS += $(DECAP_PREFIX)/lib/libdvbcsa.a
+DECAP_STATIC_LIBS = yes
+endif
+endif
+
 vpath %.c $(ROOTDIR)
 vpath %.h $(ROOTDIR)
 
@@ -741,6 +762,9 @@ endif
 ifeq ($(CONFIG_HDHOMERUN_STATIC),yes)
 ALL-yes   += ${BUILDDIR}/libhdhomerun_stamp
 endif
+ifeq ($(DECAP_STATIC_LIBS),yes)
+ALL-yes   += ${BUILDDIR}/libdecap_stamp
+endif
 
 SRCS += build.c timestamp.c
 
@@ -961,6 +985,25 @@ ifeq ($(CONFIG_PCLOUD_CACHE),yes)
 	$(MAKE) -f Makefile.hdhomerun libcacheput
 else
 	$(MAKE) -f Makefile.hdhomerun build
+endif
+
+# The libraries of Makefile.decap (their headers come in through common
+# headers of the mpegts code, so every object waits for them)
+
+ifeq ($(DECAP_STATIC_LIBS),yes)
+$(OBJS): | ${BUILDDIR}/libdecap_stamp
+endif
+
+${BUILDDIR}/libdecap_stamp: ${BUILDDIR}/decap/build/.tvh_built
+	@touch $@
+
+${BUILDDIR}/decap/build/.tvh_built: Makefile.decap
+ifeq ($(CONFIG_PCLOUD_CACHE),yes)
+	$(MAKE) -f Makefile.decap libcacheget
+	$(MAKE) -f Makefile.decap build
+	$(MAKE) -f Makefile.decap libcacheput
+else
+	$(MAKE) -f Makefile.decap build
 endif
 
 .PHONY: ffmpeg_rebuild

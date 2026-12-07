@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# tvheadend-ng in an image, built from source together with the plugins of the
-# stages: tvh-decap (with libdvbdab for its DAB plugin) and tvh-decap-air. It
-# shows whether a tree builds with everything it needs, on Alpine, from
-# nothing; Containerfile.alpine is the image of tvheadend alone.
+# tvheadend-ng in an image, built from source with everything it builds
+# itself: FFmpeg with its codecs, and the libraries of the stages of
+# sub-muxes (Makefile.decap: tvh-decap with its plugins, tvh-decap-air,
+# libdvbdab with faad2), librtlsdr and libdvbcsa. It shows whether a tree
+# builds with everything it needs, on Alpine, from nothing;
+# Containerfile.alpine is the image of tvheadend alone.
 #
 # The image has every feature:
 #  - the Neumo driver API is compiled in; such a build runs on other drivers
@@ -12,26 +14,16 @@
 #    needs the USB device) and sticks an rtl_tcp server serves
 #  - transcoding (libav, with VAAPI)
 #
-# Contexts:
-#   .            the tvheadend tree (a git checkout; or a git archive with
-#                rpm/version written beside it, as configure then cannot ask git)
-#   tvhdecap     the tvh-decap tree (stages library, its plugins)
-#   decapair     the tvh-decap-air tree (plugin of the receivers from the air)
-#   dvbdab       the libdvbdab tree (for the DAB plugin)
-# libdvbcsa comes from its repository.
+# The context is the tvheadend tree (a git checkout; or a git archive with
+# rpm/version written beside it, as configure then cannot ask git):
 #
-#   docker build -f support/Containerfile.ng --build-context tvhdecap=<dir> \
-#       --build-context decapair=<dir> --build-context dvbdab=<dir> -t tvheadend-ng:<tag> .
+#   docker build -f support/Containerfile.ng -t tvheadend-ng:<tag> .
 
 ARG ALPINE_VERSION="3.22"
 ARG TARGET_ARCH="library"
 
 FROM docker.io/${TARGET_ARCH}/alpine:${ALPINE_VERSION} AS builder
 
-# libdvbcsa with dvbcsa_bs_key_set_ecm(); SSE2 is there on every x86-64 CPU
-ARG LIBDVBCSA_REPO="oe-mirrors/libdvbcsa"
-ARG LIBDVBCSA_REF="6c459854e737f3149666b3f842fbbe6eca9551eb"
-ARG LIBDVBCSA_OPTIONS="--enable-sse2"
 # further options of the tvheadend configure (options of later stages)
 ARG TVH_CONFIGURE_EXTRA=""
 
@@ -42,19 +34,18 @@ RUN apk add --no-cache \
         'bash' \
         'bsd-compat-headers' \
         'build-base' \
+        'bzip2' \
         'cmake' \
         'coreutils' \
         'dbus-dev' \
         'diffutils' \
-        'faad2-dev' \
-        'ffmpeg-dev' \
         'findutils' \
         'gettext-dev' \
         'git' \
         'gnu-libiconv-dev' \
         'libhdhomerun-dev' \
-        'librtlsdr-dev' \
         'libtool' \
+        'libusb-dev' \
         'libva-dev' \
         'linux-headers' \
         'musl-dev' \
@@ -75,42 +66,6 @@ RUN apk add --no-cache \
         'xz' \
         'zlib-dev'
 
-# libdvbcsa, into /usr (the image keeps its shared library)
-RUN wget -q -O '/tmp/libdvbcsa.tar.gz' \
-         "https://github.com/${LIBDVBCSA_REPO}/archive/${LIBDVBCSA_REF}.tar.gz" && \
-    mkdir '/tmp/libdvbcsa' && \
-    tar -xzf '/tmp/libdvbcsa.tar.gz' -C '/tmp/libdvbcsa' --strip-components=1 && \
-    cd '/tmp/libdvbcsa' && \
-    ./bootstrap && \
-    ./configure --prefix='/usr' ${LIBDVBCSA_OPTIONS} && \
-    make -j$(($(nproc) - 1)) && \
-    make install && \
-    install -d '/tvheadend/usr/lib' && \
-    cp -a /usr/lib/libdvbcsa.so.* '/tvheadend/usr/lib/'
-
-# libdvbdab, static, into /opt/dvbdab (linked into the DAB plugin)
-COPY --from=dvbdab . /src/libdvbdab
-RUN cmake -S '/src/libdvbdab' -B '/tmp/libdvbdab-build' -DCMAKE_BUILD_TYPE=Release \
-          -DBUILD_SHARED_LIBS=OFF -DDVBDAB_TRANSCODE=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-          -DCMAKE_INSTALL_PREFIX='/opt/dvbdab' && \
-    make -C '/tmp/libdvbdab-build' -j$(($(nproc) - 1)) && \
-    make -C '/tmp/libdvbdab-build' install
-
-# tvh-decap and its plugins, into /usr/local (pkg-config finds it there);
-# its tests run against the plugins just built
-COPY --from=tvhdecap . /src/tvh-decap
-RUN make -C '/src/tvh-decap' -j$(($(nproc) - 1)) PREFIX='/usr/local' \
-         DVBDAB='/opt/dvbdab' CSA_PREFIX='/usr' all && \
-    make -C '/src/tvh-decap' PREFIX='/usr/local' DVBDAB='/opt/dvbdab' CSA_PREFIX='/usr' install && \
-    make -C '/src/tvh-decap' PREFIX='/usr/local' DVBDAB='/opt/dvbdab' CSA_PREFIX='/usr' \
-         DESTDIR='/tvheadend' install
-
-# tvh-decap-air, the plugin of the receivers from the air
-COPY --from=decapair . /src/tvh-decap-air
-RUN make -C '/src/tvh-decap-air' -j$(($(nproc) - 1)) && \
-    make -C '/src/tvh-decap-air' install && \
-    make -C '/src/tvh-decap-air' DESTDIR='/tvheadend' install
-
 # The headers of the Neumo driver API: two files, made from the templates of
 # the driver tree the way its Makefile makes them; for tvheadend alone
 ARG NEUMO_DRIVERS_REPO="hctlnet/neumo-drivers"
@@ -124,8 +79,9 @@ RUN mkdir -p '/neumo-uapi/linux/dvb' && \
         exit 1; \
     done
 
-# tvheadend: decap, the Neumo API and the radios must be found (enable, not
-# auto), so that a build without one of them fails
+# tvheadend: decap, the Neumo API, the radios and the libraries it builds
+# itself must be found (enable, not auto), so that a build without one of
+# them fails
 WORKDIR /src/tvheadend
 COPY . /src/tvheadend/
 ENV CFLAGS="-I/neumo-uapi"
@@ -144,9 +100,12 @@ RUN git config --global --add safe.directory '/src/tvheadend' && \
                 --enable-vaapi \
                 --enable-vue_build \
                 --enable-decap \
+                --enable-decap_static \
+                --enable-libdvbcsa_static \
                 --enable-linuxdvb_neumo \
                 --enable-sdr \
                 --enable-sdr_usb \
+                --enable-librtlsdr_static \
                 --python=python3 \
                 ${TVH_CONFIGURE_EXTRA} \
         && \
@@ -163,17 +122,14 @@ RUN apk add --no-cache \
         'avahi' \
         'bzip2' \
         'dbus-libs' \
-        'faad2-libs' \
-        'ffmpeg-libavcodec' \
-        'ffmpeg-libavutil' \
         'gnu-libiconv-libs' \
         'intel-media-driver' \
         'libcrypto3' \
         'libhdhomerun-libs' \
-        'librtlsdr' \
         'libssl3' \
         'libstdc++' \
         'liburiparser' \
+        'libusb' \
         'libva' \
         'libva-intel-driver' \
         'mesa-va-gallium' \
