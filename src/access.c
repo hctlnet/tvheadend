@@ -472,7 +472,7 @@ access_dump_a(access_t *a)
   int first;
 
   tvh_strlcatf(buf, sizeof(buf), l,
-    "%s:%s [%c%c%c%c%c%c%c%c%c%c%c], conn=%u:s%u:r%u:l%u%s",
+    "%s:%s [%c%c%c%c%c%c%c%c%c%c%c%c], conn=%u:s%u:r%u:l%u%s",
     a->aa_representative ?: "<no-id>",
     a->aa_username ?: "<no-user>",
     a->aa_rights & ACCESS_STREAMING          ? 'S' : ' ',
@@ -485,6 +485,7 @@ access_dump_a(access_t *a)
     a->aa_rights & ACCESS_ALL_RW_RECORDER    ? 'D' : ' ',
     a->aa_rights & ACCESS_FAILED_RECORDER    ? 'F' : ' ',
     a->aa_rights & ACCESS_HTSP_ANONYMIZE     ? 'H' : ' ',
+    a->aa_rights & ACCESS_HTSP_INTERNAL_TAGS ? 'I' : ' ',
     a->aa_rights & ACCESS_ADMIN              ? '*' : ' ',
     a->aa_conn_limit,
     a->aa_conn_limit_streaming,
@@ -1314,6 +1315,8 @@ access_entry_update_rights(access_entry_t *ae)
     r |= ACCESS_FAILED_RECORDER;
   if (ae->ae_htsp_anonymize)
     r |= ACCESS_HTSP_ANONYMIZE;
+  if (ae->ae_htsp_internal_tags)
+    r |= ACCESS_HTSP_INTERNAL_TAGS;
   if (ae->ae_admin)
     r |= ACCESS_ADMIN;
   ae->ae_rights = r;
@@ -2122,6 +2125,18 @@ const idclass_t access_entry_class = {
                      "the HTSP client like signal strength, input source "
                      "etc."),
       .off      = offsetof(access_entry_t, ae_htsp_anonymize),
+      .opts     = PO_EXPERT | PO_HIDDEN,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "htsp_internal_tags",
+      .name     = N_("Internal channel tags for HTSP"),
+      .desc     = N_("An HTSP client may ask for the channel tags marked "
+                     "internal as well (\"internalTags\" in "
+                     "enableAsyncMetadata), e.g. a client that reads "
+                     "settings from them. Without this right (or admin "
+                     "rights) internal tags stay hidden from it."),
+      .off      = offsetof(access_entry_t, ae_htsp_internal_tags),
       .opts     = PO_EXPERT | PO_HIDDEN,
     },
     {

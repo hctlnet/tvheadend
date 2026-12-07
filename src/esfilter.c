@@ -285,10 +285,11 @@ esfilter_class_type_set_(void *o, const void *v, esfilter_class_t cls)
   htsmsg_field_t *f;
   uint32_t mask = 0, u32;
   uint32_t vmask = esfilterclsmask[cls];
-  int save;
+  int save, given = 0;
 
   HTSMSG_FOREACH(f, types) {
     if (!htsmsg_field_get_u32(f, &u32)) {
+      given++;
       if (SCT_MASK(u32) & vmask)
         mask |= SCT_MASK(u32);
     } else {
@@ -297,6 +298,19 @@ esfilter_class_type_set_(void *o, const void *v, esfilter_class_t cls)
   }
   save = esf->esf_type != mask;
   esf->esf_type = mask;
+  /* types were named and none of them is one of the class: a rule saved
+   * with other numbers (the T2MI and DAB types of an older fork, DSMCC and
+   * PRIVATE before they changed places). No type means every type - the
+   * rule would go for all of its class with its action (an "ignore" for
+   * T2MI took AIT and RDS out of every service). It is switched off, to
+   * be looked at ("enabled" is read before the types) */
+  if (given && !mask && esf->esf_enabled) {
+    tvhwarn(LS_ESFILTER, "a stream filter rule names only stream types this build does not "
+            "have in its class (%d of them): switched off - it would match every type",
+            given);
+    esf->esf_enabled = 0;
+    save = 1;
+  }
   return save;
 }
 
@@ -364,10 +378,11 @@ static htsmsg_t *
 esfilter_class_language_enum(void *o, const char *lang)
 {
   htsmsg_t *l = htsmsg_create_list();
-  const lang_code_t *lc = lang_codes;
+  const lang_code_t *lc = lang_codes, *lc2;
   const char *any = N_("ANY");
   const char *local = N_("Any code for local use");
-  char buf[128];
+  char buf[128], code[4];
+  int i;
 
   while (lc->code2b) {
     htsmsg_t *e;
@@ -379,8 +394,17 @@ esfilter_class_language_enum(void *o, const char *lang)
       e = htsmsg_create_key_val(lc->code2b, buf);
     }
     htsmsg_add_msg(l, NULL, e);
-    /* after "qaa", the one of them the table has: all of qaa..qtz */
+    /* after "qaa", the one of them the table has: the others, qab..qtz
+     * (each a language of its own), and all of them */
     if (!strcmp(lc->code2b, "qaa")) {
+      for (i = 1; i < ('t' - 'a' + 1) * 26; i++) {
+        snprintf(code, sizeof(code), "q%c%c", 'a' + i / 26, 'a' + i % 26);
+        lc2 = lang_code_get3(code);
+        if (strcmp(lc2->code2b, code))
+          continue;
+        snprintf(buf, sizeof(buf), "%s (%s)", lc2->desc, lc2->code2b);
+        htsmsg_add_msg(l, NULL, htsmsg_create_key_val(lc2->code2b, buf));
+      }
       snprintf(buf, sizeof(buf), "%s (%s)", tvh_gettext_lang(lang, local),
                LANG_CODE_LOCAL_ANY);
       htsmsg_add_msg(l, NULL, htsmsg_create_key_val(LANG_CODE_LOCAL_ANY, buf));

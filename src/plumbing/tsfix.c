@@ -77,6 +77,12 @@ typedef struct tsfix {
   struct th_pktref_queue tf_ptsq;
   struct th_pktref_queue tf_backlog;
 
+  int64_t tf_early;   /* without audio/video: reference from another stream
+                         this long after the start, no wait for the video size */
+  int64_t tf_started;
+  int tf_av_seen;     /* an audio/video packet came: the usual reference */
+  int tf_early_ref;   /* the reference came from another stream (tf_early) */
+
 } tsfix_t;
 
 
@@ -214,8 +220,8 @@ tsfix_add_stream(tsfix_t *tf, int index, streaming_component_type_t type)
     tfs->tfs_audio = 1;
   else if (SCT_ISSUBTITLE(type))
     tfs->tfs_subtitle = 1;
-  else if (type == SCT_HBBTV)
-    tfs->tfs_ait = 1;
+  else if (type == SCT_HBBTV || type == SCT_DSMCC)
+    tfs->tfs_ait = 1; /* stream events come with large time gaps as the AIT */
 
   tfs->tfs_index = index;
   tfs->tfs_local_ref = PTS_UNSET;
@@ -255,7 +261,10 @@ tsfix_start(tsfix_t *tf, streaming_start_t *ss)
   tf->tf_tsref = PTS_UNSET;
   tf->tf_last_dts_norm = tf->dts_offset_apply ? tf->dts_offset : 0;
   tf->tf_hasvideo = hasvideo;
-  tf->tf_wait_for_video = vwait;
+  tf->tf_wait_for_video = tf->tf_early ? 0 : vwait;
+  tf->tf_started = mclk();
+  tf->tf_av_seen = 0;
+  tf->tf_early_ref = 0;
 }
 
 
@@ -423,7 +432,11 @@ tsfix_update_ref(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     in += tf->dts_offset;
   in &= PTS_MASK;
 
-  if (tfs->tfs_audio) {
+  if (tfs->tfs_audio && tf->tf_early_ref) {
+    /* the clear streams started without audio/video (earlyStart): audio
+     * follows on their clock, however late it comes (a key) */
+    tfs->tfs_local_ref = tf->tf_tsref;
+  } else if (tfs->tfs_audio) {
     diff = tsfix_ts_diff(now, in);
     if (diff > 3 * 90000) {
       tvhwarn(LS_TSFIX, "The timediff for %s is big (%"PRId64"), using current dts",
@@ -644,6 +657,9 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
     return;
   }
 
+  if (tfs->tfs_audio || tfs->tfs_video)
+    tf->tf_av_seen = 1;
+
   if (tf->tf_tsref == PTS_UNSET && pkt->pkt_dts != PTS_UNSET &&
       ((!tf->tf_hasvideo && tfs->tfs_audio) ||
        (tfs->tfs_video && pkt->v.pkt_frametype == PKT_I_FRAME))) {
@@ -670,6 +686,29 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
     } else {
       tvhtrace(LS_TSFIX, "reference clock set to %"PRId64" (dts %"PRId64" pcr %"PRId64" backlog %"PRId64")", tf->tf_tsref, pkt->pkt_dts, pkt->pkt_pcr, diff2);
     }
+  } else if (tf->tf_tsref == PTS_UNSET && tf->tf_early && !tf->tf_av_seen &&
+             pkt->pkt_dts != PTS_UNSET && !pkt->pkt_err &&
+             mclk() - tf->tf_started >= tf->tf_early) {
+    /* no audio/video so far (scrambled, no key): the clear streams start
+     * without them, audio/video follow on the same clock - audio without
+     * the rule for a big distance (tsfix_update_ref), video from its first
+     * I frame; once one of them came (the key) before this, the reference
+     * waits for it as usual (an I frame), it is not taken from audio or a
+     * P/B frame */
+    tf->tf_early_ref = 1;
+    tf->tf_tsref = pkt->pkt_dts & PTS_MASK;
+    if (pts_is_greater_or_equal(pkt->pkt_pcr, pkt->pkt_dts) > 0)
+      tf->tf_tsref = pkt->pkt_pcr & PTS_MASK;
+    tvhdebug(LS_TSFIX, "reference clock set without audio/video to %"PRId64" (%s)",
+             tf->tf_tsref, streaming_component_type2txt(tfs->tfs_type));
+    tsfix_backlog(tf);
+  } else if (tf->tf_early_ref && tfs->tfs_video && tfs->tfs_local_ref == PTS_UNSET) {
+    /* video after a reference from another stream: from an I frame on */
+    if (pkt->pkt_err || pkt->pkt_dts == PTS_UNSET || pkt->v.pkt_frametype != PKT_I_FRAME) {
+      tsfix_packet_drop(tfs, pkt, "early reference, no I frame yet");
+      return;
+    }
+    tfs->tfs_local_ref = tf->tf_tsref;
   } else if (txfix_need_to_update_ref(tf, tfs, pkt)) {
     r = tsfix_update_ref(tf, tfs, pkt);
     if (r != REF_OK) {
@@ -682,8 +721,10 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
 
   if (pkt->pkt_dts == PTS_UNSET) {
     if (tfs->tfs_last_dts_in == PTS_UNSET) {
-      /* teletext, and the AIT without a PCR (parser_deliver) */
-      if (tfs->tfs_type == SCT_TELETEXT || tfs->tfs_type == SCT_HBBTV) {
+      /* teletext, and the AIT or stream events without a PCR
+       * (parser_deliver) */
+      if (tfs->tfs_type == SCT_TELETEXT || tfs->tfs_type == SCT_HBBTV ||
+          tfs->tfs_type == SCT_DSMCC) {
         sm = streaming_msg_create_pkt(pkt);
         streaming_target_deliver2(tf->tf_output, sm);
       }
@@ -797,6 +838,18 @@ tsfix_create(streaming_target_t *output)
   streaming_target_init(&tf->tf_input, &tsfix_input_ops, tf, 0);
   return &tf->tf_input;
 }
+
+/**
+ *
+ */
+void
+tsfix_early_start(streaming_target_t *pad, int ms)
+{
+  tsfix_t *tf = (tsfix_t *)pad;
+  if (ms > 0)
+    tf->tf_early = ms2mono(ms); /* stays: set on a tsfix of its own only */
+}
+
 
 /**
  *

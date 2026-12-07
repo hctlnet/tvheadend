@@ -154,12 +154,14 @@ const char      *tvheadend_cwd0;
 const char      *tvheadend_cwd;
 const char      *tvheadend_webroot;
 const tvh_caps_t tvheadend_capabilities[] = {
+  { "internaltags", NULL }, /* HTSP: internal channel tags on request */
 #if ENABLE_CWC || ENABLE_CAPMT || ENABLE_CONSTCW || ENABLE_CCCAM || ENABLE_LINUXDVB_CA
   { "caclient", NULL },
 #endif
 #if ENABLE_LINUXDVB || ENABLE_SATIP_CLIENT || ENABLE_HDHOMERUN_CLIENT
   { "tvadapters", NULL },
 #endif
+  { "dvbids", NULL }, /* HTSP: onid, tsid and sid in the sourceinfo */
 #if ENABLE_SATIP_CLIENT
   { "satip_client", NULL },
 #endif
@@ -175,6 +177,7 @@ const tvh_caps_t tvheadend_capabilities[] = {
 #if ENABLE_LIBAV
   { "libav",     NULL },
 #endif
+  { "streamevents", (uint32_t *)&config.hbbtv }, /* HTSP: stream DSMCC */
   { NULL, NULL }
 };
 

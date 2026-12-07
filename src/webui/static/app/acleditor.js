@@ -13,7 +13,7 @@ tvheadend.acleditor = function(panel, index)
     var list2 = 'enabled,username,password,prefix,change,' +
                 'lang,webui,themeui,langui,default_tab,uilevel,uilevel_nochange,admin,' +
                 'streaming,profile,conn_limit_type,conn_limit,' +
-                'dvr,htsp_anonymize,dvr_config,' +
+                'dvr,htsp_anonymize,htsp_internal_tags,dvr_config,' +
                 'channel_min,channel_max,channel_tag_exclude,' +
                 'channel_tag,xmltv_output_format,htsp_output_format,comment';
 

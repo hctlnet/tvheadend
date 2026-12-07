@@ -260,12 +260,14 @@ const cols: ColumnDef[] = [
  * its `password`: access entries have none, passwords are entries
  * of their own (Users → Passwords). ExtJS uses the SAME list for
  * both edit and create (no narrowing), so useEditorMode's
- * createList equals editList. */
+ * createList equals editList. A copy: a field the server adds to
+ * the access entry (as `htsp_internal_tags`) has to be added in
+ * both, or it shows in one interface only. */
 const ACCESS_LIST =
   'enabled,username,prefix,change,' +
   'lang,webui,themeui,langui,default_tab,uilevel,uilevel_nochange,admin,' +
   'streaming,profile,conn_limit_type,conn_limit,' +
-  'dvr,htsp_anonymize,dvr_config,' +
+  'dvr,htsp_anonymize,htsp_internal_tags,dvr_config,' +
   'channel_min,channel_max,channel_tag_exclude,' +
   'channel_tag,xmltv_output_format,htsp_output_format,comment'
 
