@@ -41,7 +41,8 @@ struct sdr_source
   int            ss_fd;     /* rtl_tcp: the connection, else -1 */
   int            ss_direct; /* direct sampling: the input, 0 the tuner */
   int            ss_ngains; /* the gains the tuner has, 0: not known */
-  int            ss_gains[64]; /* USB: each in tenths of a dB, rising */
+  int            ss_gains[64]; /* each in tenths of a dB, rising ... */
+  int            ss_gains_known; /* ... when they are known */
 #if ENABLE_SDR_USB
   rtlsdr_dev_t  *ss_dev;
   char          *ss_name;
@@ -235,6 +236,7 @@ sdr_usb_open
   n = direct ? 0 : rtlsdr_get_tuner_gains(ss->ss_dev, NULL);
   if (n > 0 && n <= (int)ARRAY_SIZE(ss->ss_gains))
     ss->ss_ngains = rtlsdr_get_tuner_gains(ss->ss_dev, ss->ss_gains);
+  ss->ss_gains_known = ss->ss_ngains > 0;
   sdr_usb_gain(ss, gain, ppm);
   rtlsdr_reset_buffer(ss->ss_dev);
 
@@ -318,6 +320,41 @@ sdr_usb_close ( sdr_source_t *ss )
  * gains, then sends the samples
  * *************************************************************************/
 
+/* The gains of the tuners as librtlsdr has them, in tenths of a dB, by the
+ * type of the tuner in the head of rtl_tcp (as in librtlsdr 2.0.1:
+ * rtlsdr_get_tuner_gains(), whose table rtl_tcp sets by index) */
+static const int sdr_tcp_e4000_gains[] =
+  { -10, 15, 40, 65, 90, 115, 140, 165, 190, 215, 240, 290, 340, 420 };
+static const int sdr_tcp_fc0012_gains[] = { -99, -40, 71, 179, 192 };
+static const int sdr_tcp_fc0013_gains[] =
+  { -99, -73, -65, -63, -60, -58, -54, 58, 61, 63, 65, 67, 68, 70, 71,
+    179, 181, 182, 184, 186, 188, 191, 197 };
+static const int sdr_tcp_r82xx_gains[] =
+  { 0, 9, 14, 27, 37, 77, 87, 125, 144, 157, 166, 197, 207, 229, 254,
+    280, 297, 328, 338, 364, 372, 386, 402, 421, 434, 439, 445, 480, 496 };
+
+/* the gains of the server's tuner, where the type has a table of as many
+ * gains as the server tells (a librtlsdr of other tables: not known) */
+static void
+sdr_tcp_gains ( sdr_source_t *ss, uint32_t type )
+{
+  const int *g = NULL;
+  int n = 0;
+
+  switch (type) {
+  case 1: g = sdr_tcp_e4000_gains;  n = ARRAY_SIZE(sdr_tcp_e4000_gains);  break;
+  case 2: g = sdr_tcp_fc0012_gains; n = ARRAY_SIZE(sdr_tcp_fc0012_gains); break;
+  case 3: g = sdr_tcp_fc0013_gains; n = ARRAY_SIZE(sdr_tcp_fc0013_gains); break;
+  case 5: /* R820T */
+  case 6: /* R828D */
+          g = sdr_tcp_r82xx_gains;  n = ARRAY_SIZE(sdr_tcp_r82xx_gains);  break;
+  }
+  if (g == NULL || n != ss->ss_ngains || n > (int)ARRAY_SIZE(ss->ss_gains))
+    return;
+  memcpy(ss->ss_gains, g, n * sizeof(*g));
+  ss->ss_gains_known = 1;
+}
+
 static int
 sdr_tcp_command ( int fd, uint8_t cmd, uint32_t param )
 {
@@ -359,29 +396,32 @@ sdr_tcp_open
     snprintf(err, errsize, "not an rtl_tcp server");
     return -1;
   }
-  /* the number of gains of the tuner: they are set by their index */
+  /* the number of gains of the tuner: they are set by their index; what
+   * they are in dB by the type of the tuner */
   ss->ss_ngains = (int)MIN(((uint32_t)hdr[8] << 24) | (hdr[9] << 16) | (hdr[10] << 8) | hdr[11], 1024u);
+  sdr_tcp_gains(ss, ((uint32_t)hdr[4] << 24) | (hdr[5] << 16) | (hdr[6] << 8) | hdr[7]);
   ss->ss_direct = direct;
   if (direct) {
     /* direct sampling and the gain control of the RTL2832, no tuner gain */
     ss->ss_ngains = 0;
-    if (sdr_tcp_command(ss->ss_fd, 0x09, (uint32_t)direct) ||
-        sdr_tcp_command(ss->ss_fd, 0x02, SDR_SAMPLE_RATE) ||
-        sdr_tcp_command(ss->ss_fd, 0x01, freq) ||
-        sdr_tcp_command(ss->ss_fd, 0x05, (uint32_t)ppm) ||
-        sdr_tcp_command(ss->ss_fd, 0x08, 1)) {
-      snprintf(err, errsize, "the rtl_tcp server closed the connection");
-      return -1;
-    }
-    return 0;
+    ss->ss_gains_known = 0;
   }
-  if (sdr_tcp_command(ss->ss_fd, 0x02, SDR_SAMPLE_RATE) ||
+  /* One list for both ways. The server keeps its stick over the
+   * connections, and what one connection set holds for the next: direct
+   * sampling and the gain control of the RTL2832 are said each time, also
+   * to switch them off (as rtlsdr_set_direct_sampling() and
+   * rtlsdr_set_agc_mode() are called for a stick, sdr_usb_open()). First:
+   * they decide what the frequency means */
+  if (sdr_tcp_command(ss->ss_fd, 0x09, (uint32_t)direct) ||
+      sdr_tcp_command(ss->ss_fd, 0x08, direct ? 1 : 0) ||
+      sdr_tcp_command(ss->ss_fd, 0x02, SDR_SAMPLE_RATE) ||
       sdr_tcp_command(ss->ss_fd, 0x01, freq) ||
       sdr_tcp_command(ss->ss_fd, 0x05, (uint32_t)ppm) ||
-      sdr_tcp_command(ss->ss_fd, 0x03, gain > 0 || ss->ss_ngains > 0 ? 1 : 0) ||
-      (gain > 0 && sdr_tcp_command(ss->ss_fd, 0x04, (uint32_t)gain)) ||
-      (gain <= 0 && ss->ss_ngains > 0 &&
-       sdr_tcp_command(ss->ss_fd, 0x0d, (uint32_t)ss->ss_ngains - 1))) {
+      (!direct &&
+       (sdr_tcp_command(ss->ss_fd, 0x03, gain > 0 || ss->ss_ngains > 0 ? 1 : 0) ||
+        (gain > 0 && sdr_tcp_command(ss->ss_fd, 0x04, (uint32_t)gain)) ||
+        (gain <= 0 && ss->ss_ngains > 0 &&
+         sdr_tcp_command(ss->ss_fd, 0x0d, (uint32_t)ss->ss_ngains - 1))))) {
     snprintf(err, errsize, "the rtl_tcp server closed the connection");
     return -1;
   }
@@ -471,8 +511,8 @@ sdr_source_gain_count ( const sdr_source_t *ss )
 int
 sdr_source_gain_value ( const sdr_source_t *ss, int index )
 {
-  if (index < 0 || index >= ss->ss_ngains || ss->ss_fd >= 0)
-    return -1;
+  if (index < 0 || index >= ss->ss_ngains || !ss->ss_gains_known)
+    return SDR_GAIN_UNKNOWN;
   return ss->ss_gains[index];
 }
 
@@ -480,18 +520,18 @@ int
 sdr_source_gain_set ( sdr_source_t *ss, int index )
 {
   if (index < 0 || index >= ss->ss_ngains)
-    return -1;
+    return SDR_GAIN_UNKNOWN;
   if (ss->ss_fd >= 0) {
     sdr_tcp_command(ss->ss_fd, 0x0d, (uint32_t)index);
-    return -1;
+    return sdr_source_gain_value(ss, index);
   }
 #if ENABLE_SDR_USB
   if (ss->ss_dev) {
     rtlsdr_set_tuner_gain(ss->ss_dev, ss->ss_gains[index]);
-    return ss->ss_gains[index];
+    return sdr_source_gain_value(ss, index);
   }
 #endif
-  return -1;
+  return SDR_GAIN_UNKNOWN;
 }
 
 ssize_t

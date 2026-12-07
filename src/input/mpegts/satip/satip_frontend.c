@@ -2348,6 +2348,8 @@ satip_frontend_create
   lfe->sf_position     = -1;
   lfe->sf_netlimit     = 1;
   lfe->sf_netgroup     = 0;
+  /* the client asks for an input stream with isi= (satip_rtsp.c) */
+  lfe->mi_isi          = type == DVB_TYPE_S;
 
 
   /* Callbacks */

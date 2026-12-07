@@ -133,6 +133,12 @@ struct linuxdvb_frontend
   int                       lfe_status2;
   int                       lfe_ioctls;
   int                       lfe_nodata;
+  int64_t                   lfe_search_failed;  /* Neumo: mclk() since the search has not locked */
+  int                       lfe_search_status;  /* the status seen then */
+  int                       lfe_search_fails;   /* Neumo: searches that ended without the carrier */
+  int                       lfe_blind_narrow;   /* Neumo: a blind tune of a narrow carrier */
+  int                       lfe_blind;          /* Neumo: a blind tune */
+  int64_t                   lfe_other_retry;    /* Neumo: mclk() of the next search after another carrier */
   int                       lfe_freq;
   int64_t                   lfe_monitor;
   mtimer_t                  lfe_monitor_timer;
@@ -169,6 +175,7 @@ struct linuxdvb_frontend
   int8_t                    lfe_default_rf_input;   /* Default RF input */
   int                       lfe_supports_bbframes;  /* the driver puts out the BBFrames of a transponder */
   int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
+  int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
   int64_t                   lfe_card_id;            /* card_mac_address: the same for the demods of a card */
 
   /*

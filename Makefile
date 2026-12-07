@@ -447,6 +447,7 @@ I18N-C += $(SRCS-LINUXDVB)
 SRCS-DECAP = \
 	src/input/mpegts/mpegts_decap.c \
 	src/input/mpegts/mpegts_submux.c \
+	src/input/mpegts/mpegts_probe.c \
 	src/api/api_decap.c
 SRCS-${CONFIG_DECAP} += $(SRCS-DECAP)
 I18N-C += $(SRCS-DECAP)

@@ -57,6 +57,13 @@ typedef struct dvb_mux
   int            lm_frames;
 
   /*
+   * MATYPE-1 of the stream the tuner locked at this tune (DVB-S2, EN 302
+   * 307-1 5.1.6: single or multiple input streams, TS or not); -1 not known.
+   * A scan decides by it whether the transponder is tuned for its BBFrames
+   */
+  int            lm_matype;
+
+  /*
    * Frequencies for Mapping
    */
   uint32_t mm_dvb_satip_dvbt_freq;
@@ -100,6 +107,14 @@ dvb_mux_t *dvb_network_find_mux
   ( dvb_network_t *ln, dvb_mux_conf_t *dmc, uint32_t onid, uint32_t tsid, int check, int approx_match );
 
 const idclass_t *dvb_network_mux_class(mpegts_network_t *mn);
+
+/* the TS of an input stream of a multistream transponder, from its NIT: the
+ * transponder (no ids, no TS of its own) and the input stream as its sub-mux
+ * ("bbf-ts stream=<n>", the ids of the TS); ts 0: a stream of another kind,
+ * only the transponder. Returns the sub-mux */
+mpegts_mux_t *dvb_network_create_isi_mux
+  ( mpegts_network_t *mn, void *origin, uint32_t onid, uint32_t tsid,
+    dvb_mux_conf_t *dmc, int force, int ts );
 int dvb_network_get_orbital_pos(mpegts_network_t *mn);
 
 void dvb_network_scanfile_set ( dvb_network_t *ln, const char *id );
@@ -128,5 +143,9 @@ dvb_mux_t *dvb_mux_create0
 
 #define dvb_mux_create1(n, u, c)\
   dvb_mux_create0(n, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE, NULL, u, c)
+
+/* an input stream tuned directly: the tuning of its transponder now, with
+ * its own stream id (nothing for other muxes) */
+void dvb_mux_isi_follow ( mpegts_mux_t *mm );
 
 #endif /* __TVH_MPEGTS_DVB_H__ */

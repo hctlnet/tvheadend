@@ -20,6 +20,9 @@
 #include "tvheadend.h"
 #include "access.h"
 #include "api.h"
+#include "input.h"
+#include "subscriptions.h"
+#include "input/mpegts/mpegts_network_scan.h"
 #include "input/mpegts/mpegts_decap.h"
 
 /* the stages there are, in the order they were registered: built in first */
@@ -51,11 +54,104 @@ api_decap_stage_list
   return 0;
 }
 
+/* a probe of a mux, by hand: "apply" (default 1) makes the sub-muxes of
+ * what it finds; it ends by itself, decap/probe/result tells the finds */
+static int
+api_decap_probe_start
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid = htsmsg_get_str(args, "uuid");
+  mpegts_mux_t *mm;
+  int r;
+
+  if (uuid == NULL)
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  mm = mpegts_mux_find(uuid);
+  r = mm ? mpegts_probe_start(mm, SUBSCRIPTION_PRIO_SCAN_USER, htsmsg_get_bool_or_default(args, "apply", 1))
+         : ENOENT;
+  tvh_mutex_unlock(&global_lock);
+  if (r == 0)
+    *resp = htsmsg_create_map();
+  return r ? EINVAL : 0;
+}
+
+/* what the last probe of a mux found; "running" while one looks */
+static int
+api_decap_probe_result
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid = htsmsg_get_str(args, "uuid");
+  mpegts_mux_t *mm;
+
+  if (uuid == NULL)
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  mm = mpegts_mux_find(uuid);
+  if (mm == NULL) {
+    tvh_mutex_unlock(&global_lock);
+    return ENOENT;
+  }
+  *resp = htsmsg_create_map();
+  htsmsg_add_bool(*resp, "running", mm->mm_probe != NULL);
+  htsmsg_add_msg(*resp, "entries", mm->mm_probe_finds ? htsmsg_copy(mm->mm_probe_finds)
+                                                       : htsmsg_create_list());
+  tvh_mutex_unlock(&global_lock);
+  return 0;
+}
+
+/* a sub-mux of a mux by hand: "chain" from the stream of the mux to the TS
+ * ("stage address / stage address"), "label" optional; it is scanned at
+ * once. The new uuid */
+static int
+api_decap_submux_create
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid = htsmsg_get_str(args, "uuid");
+  const char *chain = htsmsg_get_str(args, "chain");
+  const char *label = htsmsg_get_str(args, "label");
+  mpegts_mux_t *mm, *sub;
+  char err[160], ubuf[UUID_HEX_SIZE];
+  int r = 0;
+
+  if (uuid == NULL || chain == NULL || chain[0] == '\0')
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  mm = mpegts_mux_find(uuid);
+  /* why a sub-mux is not made goes back in the answer ("error"), as for a
+   * blindscan: the user typed the chain */
+  if (mm == NULL) {
+    r = ENOENT;
+  } else if (mpegts_submux_chain_check(mm, chain, err, sizeof(err))) {
+    tvhwarn(LS_DECAP, "%s - no sub-mux \"%s\": %s", mm->mm_nicename, chain, err);
+    *resp = htsmsg_create_map();
+    htsmsg_add_str(*resp, "error", err);
+  } else if (mpegts_submux_find(mm, chain)) {
+    tvhwarn(LS_DECAP, "%s - it has the sub-mux \"%s\" already", mm->mm_nicename, chain);
+    *resp = htsmsg_create_map();
+    htsmsg_add_str(*resp, "error", "the mux has this sub-mux already");
+  } else if ((sub = mpegts_submux_create(mm, chain, label && label[0] ? label : NULL)) == NULL) {
+    *resp = htsmsg_create_map();
+    htsmsg_add_str(*resp, "error", "the network of the mux makes no sub-muxes");
+  } else {
+    tvhinfo(LS_DECAP, "%s - new sub-mux \"%s\" (by hand)", mm->mm_nicename, chain);
+    if (sub->mm_enabled == MM_ENABLE)
+      mpegts_network_scan_queue_add(sub, SUBSCRIPTION_PRIO_SCAN_USER, SUBSCRIPTION_USERSCAN, 0);
+    *resp = htsmsg_create_map();
+    htsmsg_add_str(*resp, "uuid", idnode_uuid_as_str(&sub->mm_id, ubuf));
+  }
+  tvh_mutex_unlock(&global_lock);
+  return r;
+}
+
 void
 api_decap_init ( void )
 {
   static api_hook_t ah[] = {
-    { "decap/stage/list", ACCESS_ADMIN, api_decap_stage_list, NULL },
+    { "decap/stage/list",   ACCESS_ADMIN, api_decap_stage_list, NULL },
+    { "decap/probe/start",  ACCESS_ADMIN, api_decap_probe_start, NULL },
+    { "decap/probe/result", ACCESS_ADMIN, api_decap_probe_result, NULL },
+    { "decap/submux/create", ACCESS_ADMIN, api_decap_submux_create, NULL },
     { NULL },
   };
 

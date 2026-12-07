@@ -428,6 +428,56 @@ dvb_mux_dvbs_class_delsys_enum (void *o, const char *lang)
   return list;
 }
 
+void
+dvb_mux_isi_follow ( mpegts_mux_t *mm )
+{
+#if ENABLE_DECAP
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  mpegts_mux_t *parent;
+  dvb_mux_conf_t dmc;
+  char now[128], then[128];
+  const int isi = mpegts_submux_isi(mm);
+
+  if (isi < 0 || (parent = mpegts_mux_find(mm->mm_sub_parent)) == NULL ||
+      !idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
+    return;
+  dmc = ((dvb_mux_t *)parent)->lm_tuning;
+  dmc.dmc_fe_stream_id = isi;
+  dvb_mux_conf_str(&dmc, now, sizeof(now));
+  dvb_mux_conf_str(&lm->lm_tuning, then, sizeof(then));
+  if (strcmp(now, then)) {
+    tvhdebug(LS_MPEGTS, "%s - tuning of its transponder: %s (was %s)", mm->mm_nicename, now, then);
+    lm->lm_tuning = dmc;
+    idnode_changed(&mm->mm_id);
+  }
+#endif
+}
+
+/* the stream type of MATYPE-1 (bits 7-6) */
+static const char *
+dvb_matype_stream_type ( int matype )
+{
+  switch ((matype >> 6) & 3) {
+  case 3: return "TS";
+  case 2: return "GSE-HEM";
+  default: return "generic";
+  }
+}
+
+static const void *
+dvb_mux_dvbs_class_matype_get ( void *o )
+{
+  const dvb_mux_t *lm = o;
+
+  if (lm->lm_matype < 0)
+    prop_sbuf[0] = '\0';
+  else
+    snprintf(prop_sbuf, PROP_SBUF_LEN, "0x%02X (%s, %s)", lm->lm_matype,
+             lm->lm_matype & 0x20 ? "single stream" : "multistream",
+             dvb_matype_stream_type(lm->lm_matype));
+  return &prop_sbuf_ptr;
+}
+
 static const void *
 dvb_mux_dvbs_class_orbital_get ( void *o )
 {
@@ -541,6 +591,17 @@ const idclass_t dvb_mux_dvbs_class =
                      "driver puts them out."),
       .off      = offsetof(dvb_mux_t, lm_frames),
       .opts     = PO_EXPERT
+    },
+    {
+      .type     = PT_STR,
+      .id       = "matype",
+      .name     = N_("MATYPE"),
+      .desc     = N_("The MATYPE of the stream the tuner locked at this "
+                     "tune (DVB-S2): single or several input streams, a "
+                     "transport stream or not. A scan tunes a transponder "
+                     "for its BBFrames by it."),
+      .get      = dvb_mux_dvbs_class_matype_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
     },
     {
       .type     = PT_STR,
@@ -1320,6 +1381,7 @@ dvb_mux_create0
 
   /* Defaults */
   dvb_mux_conf_init((mpegts_network_t*)ln, &lm->lm_tuning, delsys);
+  lm->lm_matype = -1;
 
   /* Parent init and load config */
   if (!(mm = mpegts_mux_create0(mm, idc, uuid,
@@ -1342,6 +1404,11 @@ dvb_mux_create0
 
   /* No config */
   if (!conf) return lm;
+
+  /* What the stages found in it at the last probe */
+  c = htsmsg_get_list(conf, "probe_finds");
+  if (c != NULL)
+    mm->mm_probe_finds = htsmsg_copy(c);
 
   /* Services */
   c2 = NULL;

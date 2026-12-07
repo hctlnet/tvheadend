@@ -627,11 +627,14 @@ service_find_instance
 
   /* Start */
   tvhtrace(LS_SERVICE, "will start new instance %d", si->si_instance);
-  if (service_start(si->si_s, si->si_instance, weight, flags, timeout, postpone)) {
+  r = service_start(si->si_s, si->si_instance, weight, flags, timeout, postpone);
+  if (r) {
     tvhtrace(LS_SERVICE, "tuning failed");
-    si->si_error = SM_CODE_TUNING_FAILED;
-    if (*error < SM_CODE_TUNING_FAILED)
-      *error = SM_CODE_TUNING_FAILED;
+    /* what the instance needs is busy (the tuner of the parent of a
+     * sub-mux): it may be free later, as a tuner may */
+    si->si_error = r == SM_CODE_NO_FREE_ADAPTER ? r : SM_CODE_TUNING_FAILED;
+    if (*error < si->si_error)
+      *error = si->si_error;
     si = NULL;
   }
   return si;

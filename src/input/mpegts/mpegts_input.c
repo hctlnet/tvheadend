@@ -368,8 +368,10 @@ int
 mpegts_input_is_enabled
   ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
-  /* a sub-mux is unpacked from its parent, no input tunes it */
-  if (mm != NULL && mpegts_mux_is_submux(mm))
+  /* a sub-mux is unpacked from its parent, no input tunes it - but an input
+   * stream of a transponder, by a tuner that picks the stream itself */
+  if (mm != NULL && mpegts_mux_is_submux(mm) &&
+      !(mi->mi_isi && mpegts_submux_isi(mm) >= 0))
     return MI_IS_ENABLED_NEVER;
   if ((flags & SUBSCRIPTION_EPG) != 0 && !mi->mi_ota_epg)
     return MI_IS_ENABLED_NEVER;
@@ -1922,6 +1924,7 @@ mpegts_input_stream_status
   st->stats.tc_bit   = mmi->tii_stats.tc_bit;
   st->stats.ec_block = mmi->tii_stats.ec_block;
   st->stats.tc_block = mmi->tii_stats.tc_block;
+  st->stats.lock     = mmi->tii_stats.lock;
   tvh_mutex_unlock(&mmi->tii_stats_mutex);
   st->stats.unc   = atomic_get(&mmi->tii_stats.unc);
   st->stats.cc    = atomic_get(&mmi->tii_stats.cc);

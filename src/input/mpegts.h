@@ -373,6 +373,7 @@ struct mpegts_network
   uint16_t mn_nid;
   uint16_t mn_satip_source;
   int      mn_autodiscovery;
+  int      mn_submux_find;   /* a scan looks for the sub-muxes of a mux */
   int      mn_skipinitscan;
   int      mn_bouquet;
   int      mn_epgauto_default;
@@ -467,6 +468,7 @@ struct mpegts_mux
 
   mpegts_mux_scan_result_t mm_scan_result;  ///< Result of last scan
   int                      mm_scan_weight;  ///< Scan priority
+  int64_t                  mm_scan_queued;  ///< mono: when it entered a scan queue
   int                      mm_scan_flags;   ///< Subscription flags
   int                      mm_scan_init;    ///< Flag to timeout handler
   mtimer_t                 mm_scan_timeout; ///< Timer to handle timeout
@@ -548,6 +550,14 @@ struct mpegts_mux
                              * of (descrambled with it), 0: taken as they are */
   char    *mm_sub_chain;    /* "stage [address] / stage [address] ...": from
                              * the stream of the parent to this TS */
+  char    *mm_sub_label;    /* what the probe that found it calls it */
+  /* what the stages find in it (mpegts_probe.c): a probe running, what the
+   * last one found (for the API), one about to start with a scan */
+  struct mpegts_probe *mm_probe;
+  htsmsg_t           *mm_probe_finds;
+  int                 mm_probe_scan_pending;
+  int                 mm_probe_scan_fail; /* its scan failed while the probe looked */
+  mtimer_t            mm_probe_scan_timer;
   char    *mm_charset;
   int      mm_pmt_ac3;
   int      mm_eit_tsid_nocheck;
@@ -565,6 +575,8 @@ struct mpegts_mux
 
 /* Service */
 #define MPEGTS_SERVICE_CARRIED 8
+#define MPEGTS_SERVICE_ANNOUNCED 4
+#define MPEGTS_SERVICE_OTHER_PIDS 16
 
 struct mpegts_service
 {
@@ -578,6 +590,29 @@ struct mpegts_service
    */
   uint16_t s_carried_pids[MPEGTS_SERVICE_CARRIED];
   int      s_carried_count;
+
+  /*
+   * Streams of its PMT that tvheadend makes nothing of and a stage tells as
+   * its own (decap_stage_t pmt_stream): what a probe of the mux did not find
+   * in the PIDs as they are - the service is scrambled - it looks for through
+   * the service (mpegts_probe.c). Filled anew by each PMT, with
+   * s_stream_mutex
+   */
+  struct {
+    uint16_t    pid;
+    const void *stage;        /* decap_stage_t */
+    char        address[48];  /* of the stream in the TS, as the stage opens it */
+  } s_announced[MPEGTS_SERVICE_ANNOUNCED];
+  int      s_announced_count;
+
+  /*
+   * The PIDs of the streams of its PMT that tvheadend makes nothing of
+   * (T2-MI, a DAB ensemble, IP in MPE, any data): what a probe finds in such
+   * a PID of the mux is a stream of this service - its sub-mux is carried in
+   * it. Filled anew by each PMT, with s_stream_mutex
+   */
+  uint16_t s_other_pids[MPEGTS_SERVICE_OTHER_PIDS];
+  int      s_other_pids_count;
 
   int (*s_update_pids)(mpegts_service_t *t, struct mpegts_apids *pids);
   int (*s_link)(mpegts_service_t *master, mpegts_service_t *slave);
@@ -717,6 +752,13 @@ struct mpegts_input
   int mi_initscan;
   int mi_idlescan;
   uint32_t mi_free_weight;
+
+  /* it tunes a DVB-S2 transponder for its BBFrames (dvb_mux_t lm_frames) */
+  int mi_frames;
+  /* it picks an input stream of a multistream transponder itself: it tunes
+   * the sub-muxes of input streams ("bbf-ts stream=<n>") directly (every
+   * DVB-S tuner, linuxdvb and SAT>IP, as a mux with a stream id was before) */
+  int mi_isi;
 
   char *mi_linked;
 
@@ -1003,6 +1045,7 @@ void mpegts_mux_bouquet_rescan ( const char *src, const char *extra );
 
 void mpegts_mux_nice_name( mpegts_mux_t *mm, char *buf, size_t len );
 void mpegts_mux_update_nice_name( mpegts_mux_t *mm );
+void mpegts_mux_update_names ( mpegts_mux_t *mm );
 
 int mpegts_mux_class_scan_state_set ( void *, const void * );
 
@@ -1140,13 +1183,63 @@ static inline int mpegts_mux_is_submux ( const mpegts_mux_t *mm )
   return mm->mm_sub_chain != NULL && mm->mm_sub_chain[0] != '\0';
 }
 
-/* what follows the name of the parent in the name of a sub-mux: the address
- * of the last stage of its chain, or that stage; "" for no sub-mux */
+/* what follows the name of the parent in the name of a sub-mux: its label,
+ * else the address of the last stage of its chain, else the title of that
+ * stage; "" for no sub-mux */
 void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
 
 void mpegts_submux_init ( void );
 void mpegts_submux_done ( void );
+
+/* what the stages find in a mux: its sub-muxes (mpegts_probe.c). start: 0
+ * or why not; apply: make the sub-muxes of what is found. scan: a scan of
+ * the mux has started, a probe looks alongside (where its network finds
+ * sub-muxes). stop: the mux goes away */
+int  mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply );
+int  mpegts_probe_scan_result ( mpegts_mux_t *mm, int result );
+void mpegts_probe_stop ( mpegts_mux_t *mm );
+void mpegts_probe_scan ( mpegts_mux_t *mm );
 void mpegts_submux_create_instance ( mpegts_mux_t *mm );
+
+/* of a sub-mux: the title of the stage that makes it ("" none); what the
+ * last probe of its parent says it carries ("" none). Of a mux: what it gives
+ * the stages of its sub-muxes ("TS", "GS", "IQ"). Whether a chain fits a mux
+ * - known stages, each takes what the one before gives, a TS at the end (0;
+ * -1 and why) */
+void mpegts_submux_type ( const mpegts_mux_t *mm, char *buf, size_t len );
+void mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len );
+/* what the last probe of a mux found that makes no sub-mux of its own - an
+ * input stream or a PID that carries IP, no TS: a line each, "chain\tlabel\t
+ * info" */
+void mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len );
+const char *mpegts_submux_stream_kind ( mpegts_mux_t *mm );
+int  mpegts_submux_chain_check
+  ( mpegts_mux_t *parent, const char *chain, char *err, size_t errlen );
+
+/* the sub-mux of a mux with this chain, NULL none; a new one (the tuning of
+ * the parent, the chain, the label) */
+mpegts_mux_t *mpegts_submux_find ( mpegts_mux_t *parent, const char *chain );
+mpegts_mux_t *mpegts_submux_create
+  ( mpegts_mux_t *parent, const char *chain, const char *label );
+mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm );
+
+/* an input stream of a multistream transponder: a sub-mux of the transponder
+ * with the chain "bbf-ts stream=<n>" - also tuned directly, by a tuner that
+ * picks the stream itself. Its stream, -1 for another mux */
+#if ENABLE_DECAP
+int  mpegts_submux_isi ( const mpegts_mux_t *mm );
+/* a scan of a transponder no tuner of its network hears as BBFrames goes to
+ * its input streams (its own TS would be one of them, picked by the
+ * demodulator) where a tuner picks them itself: 1 when it did */
+int  mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int delay );
+/* a tuner of its network can take the input stream mm: out of the BBFrames
+ * of its transponder or directly (1 for other muxes) */
+int  mpegts_submux_isi_reachable ( mpegts_mux_t *mm );
+int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
+#else
+static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
+static inline mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm ) { return NULL; }
+#endif
 
 mpegts_service_t *mpegts_service_create0
   ( mpegts_service_t *ms, const idclass_t *class, const char *uuid,

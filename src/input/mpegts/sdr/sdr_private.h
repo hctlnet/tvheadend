@@ -72,6 +72,8 @@ struct sdr_frontend
   mtimer_t               sf_close_timer;  /* the radio is closed when no mux follows */
   uint32_t               sf_centre;     /* where the radio is tuned */
   int                    sf_looks;      /* of the monitor at this mux */
+  int                    sf_scan_looks; /* of the monitor in its scan, 0 = none */
+  uint64_t               sf_scan_bytes; /* delivered as its scan started */
 
   /* what the input thread last found, for the monitor */
   tvh_mutex_t            sf_stats_lock;
@@ -79,7 +81,7 @@ struct sdr_frontend
   int                    sf_level;      /* of the samples, 0..65535 of full scale */
   int                    sf_clipped;    /* of 10000 samples, at the limits of the converter */
   int                    sf_gain_index; /* the gain the level control chose, -1: none */
-  int                    sf_gain_now;   /* in tenths of a dB, -1: not known */
+  int                    sf_gain_now;   /* in tenths of a dB, SDR_GAIN_UNKNOWN */
   int                    sf_failed;     /* the radio stopped delivering */
 };
 
@@ -124,12 +126,15 @@ sdr_source_t *sdr_source_open
 /* lost: the bytes lost before what was read (a stick whose samples were not
  * fetched in time), 0 none */
 ssize_t sdr_source_read ( sdr_source_t *ss, uint8_t *buf, size_t len, int timeout_ms, uint64_t *lost );
+/* a gain in tenths of a dB that is not known (gains below 0 dB are real:
+ * the E4000 and the FC001x have them) */
+#define SDR_GAIN_UNKNOWN INT_MIN
 /* the gains the tuner has (0: not known), rising with their index; one of
- * them set: what it is in tenths of a dB, -1 where that is not known */
+ * them set: what it is in tenths of a dB, SDR_GAIN_UNKNOWN where that is not
+ * known (an rtl_tcp server with a tuner of other gains than librtlsdr has) */
 int sdr_source_gain_count ( const sdr_source_t *ss );
 int sdr_source_gain_set ( sdr_source_t *ss, int index );
-/* ... what the gain of an index is, in tenths of a dB, without setting it;
- * -1 where that is not known (a radio served by rtl_tcp) */
+/* ... what the gain of an index is, in tenths of a dB, without setting it */
 int sdr_source_gain_value ( const sdr_source_t *ss, int index );
 void sdr_source_close ( sdr_source_t *ss );
 /* A radio that stays open between muxes (a scan of a band tunes one after

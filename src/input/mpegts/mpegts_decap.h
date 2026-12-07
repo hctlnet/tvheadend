@@ -42,4 +42,16 @@ extern const decap_host_t mpegts_decap_host;
 /* "TS", "GS", "IP" or "IQ" */
 const char *mpegts_decap_kind_name ( decap_kind_t kind );
 
+/* a stream of the PMT of a service that tvheadend makes nothing of - its
+ * PID, stream type and descriptors: a stage that takes a TS and tells it as
+ * its own makes the service announce it (s_announced; with s_stream_mutex) */
+struct mpegts_service;
+void mpegts_decap_pmt_stream
+  ( struct mpegts_service *s, uint16_t pid, uint8_t stream_type,
+    const uint8_t *desc, size_t desc_len );
+
+/* the service of a mux whose PMT lists all these PIDs as its streams (what
+ * is unpacked from them is carried in it), 0: none, or more than one */
+uint16_t mpegts_decap_service_of_pids ( mpegts_mux_t *mm, const uint16_t *pids, int n );
+
 #endif /* __TVH_MPEGTS_DECAP_H__ */

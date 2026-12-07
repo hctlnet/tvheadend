@@ -36,6 +36,7 @@ void mpegts_network_scan_timer_cb ( void *p );
 void mpegts_network_scan_queue_add ( mpegts_mux_t *mm, int weight,
                                      int flags, int delay );
 void mpegts_network_scan_queue_del ( mpegts_mux_t *mm );
+void mpegts_network_scan_kick ( mpegts_network_t *skip );
 
 /*
  * Events

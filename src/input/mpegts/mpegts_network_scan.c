@@ -124,6 +124,17 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
              mm->mm_nicename);
   }
 
+#if ENABLE_DECAP
+  /* an input stream no tuner of its network can take, neither out of the
+   * BBFrames of its transponder nor directly: it fails now, it would wait
+   * for a tuner for good */
+  if (!mm->mm_active && !mpegts_submux_isi_reachable(mm)) {
+    tvhinfo(LS_MPEGTS, "%s - scan failed: no tuner gives BBFrames or picks an input stream",
+            mm->mm_nicename);
+    goto failed;
+  }
+#endif
+
   /* Attempt to tune */
   r = mpegts_mux_subscribe(mm, NULL, "scan", mm->mm_scan_weight,
                            mm->mm_scan_flags |
@@ -159,7 +170,13 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   if (r == SM_CODE_NO_VALID_ADAPTER && mm->mm_is_enabled(mm))
     return 0;
 
+  /* (why, at the mux: the input may have told more) */
+  tvhinfo(LS_MPEGTS, "%s - scan failed: %s", mm->mm_nicename, streaming_code2txt(r));
+
   /* Failed */
+#if ENABLE_DECAP
+failed:
+#endif
   TAILQ_REMOVE(q, mm, mm_scan_link);
   if (mm->mm_scan_result != MM_SCAN_FAIL) {
     mm->mm_scan_result = MM_SCAN_FAIL;
@@ -229,6 +246,11 @@ mpegts_network_scan_mux_done0
 {
   mpegts_network_t *mn = mm->mm_network;
   mpegts_mux_scan_state_t state = mm->mm_scan_state;
+
+#if ENABLE_DECAP
+  /* what the stages find in it counts too */
+  result = mpegts_probe_scan_result(mm, result);
+#endif
 
   if (result == MM_SCAN_OK || result == MM_SCAN_PARTIAL) {
     mm->mm_scan_last_seen = gclk();
@@ -321,6 +343,11 @@ mpegts_network_scan_mux_active ( mpegts_mux_t *mm )
   mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
   mm->mm_scan_init  = 0;
   TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
+
+#if ENABLE_DECAP
+  /* what the stages find in it: its sub-muxes */
+  mpegts_probe_scan(mm);
+#endif
 }
 
 /* Mux has been reactivated */
@@ -340,16 +367,104 @@ mpegts_network_scan_mux_reactivate ( mpegts_mux_t *mm )
  * Mux queue handling
  *****************************************************************************/
 
+/* since when the oldest mux of the scan queues of a network waits, 0 none;
+ * weight: the highest scan weight that waits (each queue has it first) */
+static int64_t
+mpegts_network_scan_waiting ( mpegts_network_t *mn, int *weight )
+{
+  mpegts_mux_t *mm;
+  int64_t first = 0;
+
+  *weight = 0;
+  TAILQ_FOREACH(mm, &mn->mn_scan_pend, mm_scan_link)
+    if (first == 0 || mm->mm_scan_queued < first)
+      first = mm->mm_scan_queued ?: 1;
+  TAILQ_FOREACH(mm, &mn->mn_scan_ipend, mm_scan_link)
+    if (first == 0 || mm->mm_scan_queued < first)
+      first = mm->mm_scan_queued ?: 1;
+  if ((mm = TAILQ_FIRST(&mn->mn_scan_pend)) != NULL)
+    *weight = mm->mm_scan_weight;
+  if ((mm = TAILQ_FIRST(&mn->mn_scan_ipend)) != NULL)
+    *weight = MAX(*weight, mm->mm_scan_weight);
+  return first;
+}
+
+typedef struct scan_kick {
+  mpegts_network_t *mn;
+  int64_t           since;
+  int               weight;
+} scan_kick_t;
+
+static int
+scan_kick_cmp ( const void *a, const void *b )
+{
+  const scan_kick_t *x = a, *y = b;
+
+  if (x->weight != y->weight)
+    return y->weight - x->weight;
+  return x->since < y->since ? -1 : x->since > y->since;
+}
+
+/*
+ * A tuner may be free now (a scan ended, a sub-mux or a probe let its
+ * transponder go): the queues of the networks that wait for one go on at
+ * once, not at their next timer - networks that share tuners, the sub-muxes
+ * a scan made. Not the one given, it goes on by itself (a network finishes
+ * first: no switch of LNB, DiSEqC or rotor for each mux). The others by the
+ * highest scan weight that waits in them, so the tuner goes to the scan that
+ * would take it over anyway (an initial or a user scan before an idle scan,
+ * which waits nearly always and is the oldest), then in the order of how long
+ * they wait, the longest first: one that comes late in the list of networks
+ * does not wait behind all the others each time.
+ */
+void
+mpegts_network_scan_kick ( mpegts_network_t *skip )
+{
+  mpegts_network_t *mn;
+  scan_kick_t *k;
+  int n = 0, i;
+
+  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link)
+    n++;
+  if (n == 0)
+    return;
+  k = malloc(n * sizeof(*k));
+  n = 0;
+  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link) {
+    if (mn == skip)
+      continue;
+    k[n].since = mpegts_network_scan_waiting(mn, &k[n].weight);
+    if (k[n].since == 0)
+      continue;
+    k[n++].mn = mn;
+  }
+  qsort(k, n, sizeof(*k), scan_kick_cmp);
+  /* (only sooner: a timer due before stays - the next try of a network
+   * was put off else at each kick) */
+  for (i = 0; i < n; i++) {
+    int64_t when = mclk() + ms2mono(500 + 100 * MIN(i, 50));
+    if (!mtimer_armed(&k[i].mn->mn_scan_timer) || k[i].mn->mn_scan_timer.mti_expire > when)
+      mtimer_arm_abs(&k[i].mn->mn_scan_timer, mpegts_network_scan_timer_cb, k[i].mn, when);
+  }
+  free(k);
+}
+
 void
 mpegts_network_scan_queue_del ( mpegts_mux_t *mm )
 {
   mpegts_network_t *mn = mm->mm_network;
+  const int active = mm->mm_scan_state == MM_SCAN_STATE_ACTIVE;
   tvhdebug(LS_MPEGTS, "removing mux %s from scan queue", mm->mm_nicename);
   mpegts_network_scan_queue_del0(mm);
   mm->mm_scan_state  = MM_SCAN_STATE_IDLE;
   mm->mm_scan_weight = 0;
   mtimer_disarm(&mm->mm_scan_timeout);
   mtimer_arm_rel(&mn->mn_scan_timer, mpegts_network_scan_timer_cb, mn, 0);
+  /* (the other networks only where a scan ended - its tuner may be free
+   * now: not for each mux that was only queued, or idle, when it stops or
+   * goes, nor while tvheadend ends) */
+  if (active && tvheadend_is_running())
+    mpegts_network_scan_kick(mn);
   mpegts_network_scan_notify(mm);
 }
 
@@ -363,6 +478,12 @@ mpegts_network_scan_queue_add
   if (!mm->mm_is_enabled(mm)) return;
 
   if (weight <= 0) return;
+
+#if ENABLE_DECAP
+  /* a transponder no tuner hears as BBFrames: its input streams instead */
+  if (mpegts_submux_scan_streams(mm, weight, flags, delay))
+    return;
+#endif
 
   if (weight > mm->mm_scan_weight) {
     mm->mm_scan_weight = weight;
@@ -379,6 +500,9 @@ mpegts_network_scan_queue_add
     if (!requeue)
       return;
     mpegts_network_scan_queue_del0(mm);
+  } else {
+    /* it waits from now on (a higher weight keeps its place in time) */
+    mm->mm_scan_queued = mclk();
   }
 
   tvhdebug(LS_MPEGTS, "adding mux %s to scan queue weight %d flags %04X",

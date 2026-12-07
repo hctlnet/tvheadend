@@ -25,6 +25,9 @@
 #include "dvb_psi_pmt.h"
 #include "dvb_psi_hbbtv.h"
 #include "tsdemux.h"
+#if ENABLE_DECAP
+#include "input/mpegts/mpegts_decap.h"
+#endif
 
 /*
  * PMT processing
@@ -353,6 +356,10 @@ dvb_psi_parse_pmt
   uint16_t pcr_pid, pid;
   uint8_t estype;
   int dllen;
+#if ENABLE_DECAP
+  const uint8_t *es_desc = NULL;
+  int es_desc_len = 0;
+#endif
   uint8_t dtag, dlen;
   streaming_component_type_t hts_stream_type;
   elementary_stream_t *st, *next;
@@ -422,6 +429,14 @@ dvb_psi_parse_pmt
     len -= dlen; ptr += dlen; dllen -= dlen;
   }
 
+#if ENABLE_DECAP
+  /* what the streams of this PMT announce */
+  if (set->set_service && set->set_service->s_source_type == S_MPEG_TS) {
+    ((mpegts_service_t *)set->set_service)->s_announced_count = 0;
+    ((mpegts_service_t *)set->set_service)->s_other_pids_count = 0;
+  }
+#endif
+
   position = 0;
   while(len >= 5) {
     estype  = ptr[0];
@@ -432,6 +447,10 @@ dvb_psi_parse_pmt
 
     ptr += 5;
     len -= 5;
+#if ENABLE_DECAP
+    es_desc = ptr;
+    es_desc_len = MIN(dllen, len);
+#endif
 
     hts_stream_type = SCT_UNKNOWN;
     composition_id = -1;
@@ -632,6 +651,19 @@ dvb_psi_parse_pmt
       receiver_mix = supp_receiver_mix;
     else if (codec_receiver_mix >= 0)
       receiver_mix = codec_receiver_mix;
+
+#if ENABLE_DECAP
+    /* a stream tvheadend makes nothing of: a stage may tell it as its own
+     * by what the PMT says of it, the service announces it then */
+    if (hts_stream_type == SCT_UNKNOWN && es_desc_len >= 0 && set->set_service &&
+        set->set_service->s_source_type == S_MPEG_TS) {
+      mpegts_service_t *ms = (mpegts_service_t *)set->set_service;
+      mpegts_decap_pmt_stream(ms, pid, estype, es_desc, es_desc_len);
+      /* ... and whatever it is, it is a stream of this service */
+      if (ms->s_other_pids_count < MPEGTS_SERVICE_OTHER_PIDS)
+        ms->s_other_pids[ms->s_other_pids_count++] = pid;
+    }
+#endif
 
     /* a PID a sub-mux is unpacked from: a stream of the service whatever is
      * in it - carried and descrambled with it, not decoded */
