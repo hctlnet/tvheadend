@@ -42,6 +42,8 @@ void mpegts_network_scan_kick ( mpegts_network_t *skip );
  * Events
  */
 void mpegts_network_scan_mux_fail    ( mpegts_mux_t *mm );
+void mpegts_network_scan_mux_failed  ( mpegts_mux_t *mm );
+void mpegts_network_scan_blind_end   ( mpegts_mux_t *mm, int result );
 void mpegts_network_scan_mux_done    ( mpegts_mux_t *mm );
 void mpegts_network_scan_mux_partial ( mpegts_mux_t *mm );
 void mpegts_network_scan_mux_cancel  ( mpegts_mux_t *mm, int reinsert );

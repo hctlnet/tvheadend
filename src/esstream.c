@@ -25,9 +25,9 @@
 #include "lang_codes.h"
 
 /**
- *
+ * The name of a stream in the logs (again after its type changed)
  */
-static void
+void
 elementary_stream_make_nicename(elementary_stream_t *st, const char *nicename)
 {
   char buf[256];
@@ -662,6 +662,12 @@ elementary_stream_build_start(elementary_set_t *set)
   TAILQ_FOREACH(st, &set->set_filter, es_filter_link) {
     streaming_start_component_t *ssc = &ss->ss_components[n++];
     *(elementary_info_t *)ssc = *(elementary_info_t *)st;
+    /* a PID carried for a sub-mux or a probe (SCT_PRIVATE): theirs, they
+     * take the packets as they come; for the other subscribers of the
+     * service it is no stream (HTSP lists none, the pass muxer leaves its
+     * packets and its PMT entry out) */
+    if (st->es_type == SCT_PRIVATE)
+      ssc->ssc_disabled = 1;
     if (st->es_type == SCT_CA) {
       /* a CA id tvh uses for this ECM stream (one a CA filter does not
        * exclude); es_caids is not in the order of the PMT (new ones go to

@@ -93,6 +93,12 @@ mpegts_init ( int linuxdvb_mask, int nosatip, str_list_t *satip_client,
   sdr_init();
 #endif
 
+  /* the tuners are there: the transponders of input streams made at the
+   * load learn whether one of them gives their BBFrames */
+#if ENABLE_MPEGTS_DVB && ENABLE_DECAP
+  dvb_network_isi_tuners_known();
+#endif
+
   /* Mux schedulers */
 #if ENABLE_MPEGTS
   mpegts_mux_sched_init();

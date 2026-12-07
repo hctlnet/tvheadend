@@ -429,6 +429,38 @@ dvb_mux_dvbs_class_delsys_enum (void *o, const char *lang)
   return list;
 }
 
+/* An input stream keeps its own tuning when a lock confirmed it: neither
+ * the tuning of its transponder as that locked (dvb_mux_isi_follow) nor
+ * what a NIT entry changes at the transponder (dvb_network_isi_retune) goes
+ * over it. One rule for both ways a stream follows its transponder. */
+int
+dvb_mux_isi_own_tuning ( const dvb_mux_t *lm )
+{
+  return dvb_mux_tuning_trusted(lm);
+}
+
+/* what an input stream takes from the tuning of its transponder (what:
+ * ISI_RETUNE_...). One function for both ways it follows: its start
+ * (dvb_mux_isi_follow) and a NIT entry that changed the transponder
+ * (dvb_network_isi_retune) - FEC, modulation and delivery system stay the
+ * stream's own on both */
+void
+dvb_mux_isi_take ( dvb_mux_conf_t *s, const dvb_mux_conf_t *t, int what )
+{
+  if (what & ISI_RETUNE_FREQ)
+    s->dmc_fe_freq = t->dmc_fe_freq;
+  if (what & ISI_RETUNE_RATE)
+    s->u.dmc_fe_qpsk.symbol_rate = t->u.dmc_fe_qpsk.symbol_rate;
+  if (what & ISI_RETUNE_PLS) {
+    s->dmc_fe_pls_mode = t->dmc_fe_pls_mode;
+    s->dmc_fe_pls_code = t->dmc_fe_pls_code;
+  }
+  if (what & ISI_RETUNE_PILOT)
+    s->dmc_fe_pilot = t->dmc_fe_pilot;
+  if (what & ISI_RETUNE_ROLLOFF)
+    s->dmc_fe_rolloff = t->dmc_fe_rolloff;
+}
+
 void
 dvb_mux_isi_follow ( mpegts_mux_t *mm )
 {
@@ -439,16 +471,17 @@ dvb_mux_isi_follow ( mpegts_mux_t *mm )
   char now[128], then[128];
   const int isi = mpegts_submux_isi(mm);
 
-  if (isi < 0 || (parent = mpegts_mux_find(mm->mm_sub_parent)) == NULL ||
+  if (isi < 0 || (parent = mpegts_submux_parent(mm)) == NULL ||
       !idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
     return;
   /* the transponder is found near the stream's own tuning only (other FEC,
    * delivery system, PLS: a mux of the transponder that never locked, an
    * upstream configuration made one for the NIT entry): the stream follows
    * a tuning that locked, and keeps its own when that locked */
-  if (!dvb_mux_tuning_trusted((dvb_mux_t *)parent) || dvb_mux_tuning_trusted(lm))
+  if (!dvb_mux_tuning_trusted((dvb_mux_t *)parent) || dvb_mux_isi_own_tuning(lm))
     return;
-  dmc = ((dvb_mux_t *)parent)->lm_tuning;
+  dmc = lm->lm_tuning;
+  dvb_mux_isi_take(&dmc, &((dvb_mux_t *)parent)->lm_tuning, ISI_RETUNE_ALL);
   dmc.dmc_fe_stream_id = isi;
   dvb_mux_conf_str(&dmc, now, sizeof(now));
   dvb_mux_conf_str(&lm->lm_tuning, then, sizeof(then));
@@ -642,10 +675,24 @@ const idclass_t dvb_mux_dvbs_class =
       .name     = N_("Tuning confirmed"),
       .desc     = N_("When a tune with the present tuning parameters last "
                      "locked. The NIT does not change such parameters, nor "
-                     "adds another mux for the carrier, unless scans failed "
+                     "adds another mux for the carrier, unless tunes failed "
                      "for a day after that."),
       .off      = offsetof(dvb_mux_t, lm_tuning_ok),
       .opts     = PO_RDONLY | PO_EXPERT,
+    },
+    {
+      .type     = PT_TIME,
+      .id       = "tuning_failed_first",
+      .name     = N_("Tuning failed since"),
+      .off      = offsetof(dvb_mux_t, lm_tuning_failed_first),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
+    },
+    {
+      .type     = PT_TIME,
+      .id       = "tuning_failed",
+      .name     = N_("Tuning failed last"),
+      .off      = offsetof(dvb_mux_t, lm_tuning_failed),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
     },
     {
       .type     = PT_U32,
@@ -1347,8 +1394,8 @@ dvb_mux_sdr_scan_through ( mpegts_mux_t *mm )
   if (!idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class) || lm->lm_sdr_window ||
       mpegts_mux_is_submux(mm) || mm->mm_sub_parent == NULL)
     return NULL;
-  window = mpegts_mux_find(mm->mm_sub_parent);
-  return window && window != mm && window->mm_hidden ? window : NULL;
+  window = mpegts_submux_parent(mm);
+  return window && window->mm_hidden ? window : NULL;
 }
 
 /* **************************************************************************
@@ -1394,8 +1441,10 @@ dvb_mux_tuning_confirmed ( dvb_mux_t *lm, int src )
   /* a later plain lock does not lower what the demodulator confirmed */
   if (key == lm->lm_tuning_ok_key && lm->lm_tuning_ok_src > src)
     src = lm->lm_tuning_ok_src;
+  /* (and after failures that were saved: the trust they took is back) */
   save = key != lm->lm_tuning_ok_key || src != lm->lm_tuning_ok_src ||
-         now - lm->lm_tuning_ok >= 24 * 3600;
+         now - lm->lm_tuning_ok_saved >= 24 * 3600 ||
+         lm->lm_tuning_failed_first > lm->lm_tuning_ok;
   lm->lm_tuning_ok = now;
   lm->lm_tuning_ok_key = key;
   lm->lm_tuning_ok_src = src;
@@ -1403,18 +1452,30 @@ dvb_mux_tuning_confirmed ( dvb_mux_t *lm, int src )
     idnode_changed(&lm->mm_id);
 }
 
-/* a scan with the present parameters failed */
+/* a tune with the present parameters failed (a scan, or a tune that did
+ * not lock in its grace time); saved when the failures begin and when
+ * they last a day (the trust ends then), not at each one */
 void
 dvb_mux_tuning_failed ( dvb_mux_t *lm )
 {
   time_t now = gclk();
+  int was = dvb_mux_tuning_trusted(lm), save = 0;
 
-  if (lm->lm_tuning_failed_first <= lm->lm_tuning_ok)
+  if (lm->lm_tuning_failed_first <= lm->lm_tuning_ok) {
     lm->lm_tuning_failed_first = now;
+    save = 1;
+  }
   lm->lm_tuning_failed = now;
+  if (was && !dvb_mux_tuning_trusted(lm)) {
+    tvhinfo(LS_MPEGTS, "%s - tunes failed for a day: the NIT may change its tuning again",
+            lm->mm_nicename);
+    save = 1;
+  }
+  if (save)
+    idnode_changed(&lm->mm_id);
 }
 
-/* the present parameters locked, and since then scans did not fail for
+/* the present parameters locked, and since then tunes did not fail for
  * a day (failures within a day may be the weather) */
 int
 dvb_mux_tuning_trusted ( const dvb_mux_t *lm )
@@ -1525,10 +1586,8 @@ dvb_mux_blindscan_done ( dvb_mux_t *lm, int result, htsmsg_t *content, int probi
     htsmsg_add_str(m, "fec", dvb_fec2str(lm->lm_tuning.u.dmc_fe_qpsk.fec_inner));
     if (lm->lm_matype >= 0)
       htsmsg_add_s32(m, "matype", lm->lm_matype);
-    idnode_uuid_as_str(&mm->mm_id, ubuf);
-    LIST_FOREACH(mm2, &mm->mm_network->mn_muxes, mm_network_link)
-      if (mm2->mm_sub_parent && !strcmp(mm2->mm_sub_parent, ubuf))
-        subs++;
+    MPEGTS_SUBMUX_FOREACH(mm2, mm)
+      subs++;
     htsmsg_add_s32(m, "submuxes", subs);
   }
   /* a new mux that locked a transponder the network has: that one */
@@ -1574,6 +1633,7 @@ dvb_mux_config_save ( mpegts_mux_t *mm, char *filename, size_t fsize )
     mpegts_mux_save(mm, c, 1);
   } else {
     mpegts_mux_save(mm, c, 0);
+    ((dvb_mux_t *)mm)->lm_tuning_ok_saved = ((dvb_mux_t *)mm)->lm_tuning_ok;
     snprintf(filename, fsize, "input/dvb/networks/%s/muxes/%s",
              idnode_uuid_as_str(&mm->mm_network->mn_id, ubuf1),
              idnode_uuid_as_str(&mm->mm_id, ubuf2));
@@ -1635,6 +1695,8 @@ dvb_mux_delete ( mpegts_mux_t *mm, int delconf )
     tvhinfo(LS_MPEGTS, "%s - blindscan: deleted", mm->mm_nicename);
     delconf = 1;
   }
+
+  mtimer_disarm(&((dvb_mux_t *)mm)->lm_twin_timer);
 
   /* Remove config */
   if (delconf)
@@ -1726,6 +1788,8 @@ dvb_mux_create0
   if (dmc)
     memcpy(&lm->lm_tuning, dmc, sizeof(dvb_mux_conf_t));
   lm->lm_tuning.dmc_fe_type = ln->ln_type;
+  /* (the confirmation the configuration has) */
+  lm->lm_tuning_ok_saved = lm->lm_tuning_ok;
 
   /* a window a radio is tuned to is shown nowhere */
   mm->mm_hidden = ln->ln_type == DVB_TYPE_SDR && lm->lm_sdr_window;

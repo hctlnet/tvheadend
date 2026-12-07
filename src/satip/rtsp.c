@@ -680,14 +680,12 @@ rtsp_start
     if (mux == NULL && mn2 &&
         (rtsp_muxcnf == MUXCNF_AUTO || rtsp_muxcnf == MUXCNF_KEEP)) {
       /* mn_create_mux() returns a mux the network has already when one
-       * matches as it searches (a disabled one too, and with "New muxes +
-       * changed muxes" one that matches only approximately): such a mux
-       * is used as it is, the end of the session must not delete it */
+       * matches as it searches (a disabled one too, with "New muxes +
+       * changed muxes" one that matches only approximately, and the mux of
+       * the carrier when a lock confirmed its tuning): such a mux is used as
+       * it is, the end of the session must not delete it */
       ln = (dvb_network_t *)mn2;
-      mux = (mpegts_mux_t *)
-            dvb_network_find_mux(ln, &rs->dmc,
-                                 MPEGTS_ONID_NONE, MPEGTS_TSID_NONE, 0,
-                                 ln->mn_autodiscovery == MN_DISCOVERY_CHANGE);
+      mux = (mpegts_mux_t *)dvb_network_find_mux_existing(ln, &rs->dmc);
       if (mux == NULL) {
         dvb_mux_conf_str(&rs->dmc, buf, sizeof(buf));
         tvhwarn(LS_SATIPS, "%i/%s/%i: create mux %s",

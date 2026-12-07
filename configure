@@ -611,10 +611,12 @@ fi
 
 #
 # tvh-decap: the stages that unpack a sub-mux out of its parent (BBFrames,
-# MPE, T2-MI, DAB ...), built in and as plugins
+# MPE, T2-MI, DAB ...), built in and as plugins. 0.5.0 at least: the limits
+# of a frame counter (DECAP_GS_ORDER_*), decap_iq_packer_skip() and
+# decap_gs_frame_plain_ts() are used
 #
 if enabled_or_auto decap; then
-  if check_pkg tvh-decap ">=0.4.0"; then
+  if check_pkg tvh-decap ">=0.5.0"; then
     enable decap
     # where its plugins are, fixed now (build.h): a make without the
     # PKG_CONFIG_PATH of configure would find none, and the stages of the

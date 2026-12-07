@@ -818,6 +818,27 @@ linuxdvb_frontend_rf_satconf ( linuxdvb_frontend_t *lfe )
   return lfe2 && lfe2->lfe_satconf ? lfe2->lfe_satconf : lfe->lfe_satconf;
 }
 
+/* what a scan gets with a lock: the grace without the time a narrow
+ * carrier is given to be found (it was found) */
+static int linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm );
+static int
+linuxdvb_frontend_get_grace_locked ( mpegts_input_t *mi, mpegts_mux_t *mm )
+{
+  int r = linuxdvb_frontend_get_grace(mi, mm);
+#if ENABLE_LINUXDVB_NEUMO
+  linuxdvb_frontend_t *lfe = (linuxdvb_frontend_t*)mi;
+  linuxdvb_frontend_t *lfe2 = NULL;
+
+  if (mm && lfe->lfe_neumo_supported && lfe->lfe_type == DVB_TYPE_S &&
+      linuxdvb_frontend_narrow(mm)) {
+    if (lfe->lfe_master)
+      lfe2 = linuxdvb_frontend_master(lfe);
+    r -= (lfe2 ?: lfe)->lfe_narrow_grace;
+  }
+#endif
+  return r;
+}
+
 static int
 linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
 {
@@ -1349,6 +1370,19 @@ linuxdvb_frontend_stop_mux
     tvhdebug(LS_LINUXDVB, "%s - stopped dvr thread", buf1);
   }
 
+#if ENABLE_MPEGTS_DVB
+  /* a tune that did not lock in its grace time failed with these
+   * parameters - for a viewer, a recording or the EPG as for a scan (the
+   * NIT may change them after a day of such, dvb_mux_tuning_trusted());
+   * one stopped sooner tells nothing (a zap away) */
+  if (lfe->lfe_ready && !lfe->lfe_locked && lfe->lfe_tune_start > 0 &&
+      mclk() - lfe->lfe_tune_start >= sec2mono(mi->mi_get_grace(mi, mmi->mmi_mux)) &&
+      dvb_mux_own_tune(mmi->mmi_mux) &&
+      idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class))
+    dvb_mux_tuning_failed((dvb_mux_t *)mmi->mmi_mux);
+#endif
+  lfe->lfe_tune_start = 0;
+
   /* Not locked */
   lfe->lfe_ready   = 0;
   lfe->lfe_locked  = 0;
@@ -1785,6 +1819,113 @@ ioctl_bad( linuxdvb_frontend_t *lfe, int bit )
 }
 
 #if ENABLE_LINUXDVB_NEUMO
+#define LINUXDVB_PLS_CANDIDATES 64
+
+/*
+ * The PLS codes the DVB-S networks know - as gold codes, the most used first,
+ * the default (gold 0) first of all where the mux has another one -, but that
+ * of the mux: for the driver to try when its search finds a carrier and no
+ * FEC lock, which a code that is missing in the mux, or wrong, gives (the
+ * PL header is not scrambled, the frames are). In the form of the driver:
+ * mode << 26 | code << 8 | the time a code is tried (0: its 100 ms). The
+ * number of them.
+ */
+static int
+linuxdvb_frontend_pls_candidates ( const dvb_mux_t *lm, uint32_t *out, int max )
+{
+  struct { int mode; uint32_t code; uint32_t gold; int n; } c[2 * LINUXDVB_PLS_CANDIDATES];
+  const uint32_t own = dvb_sat_pls(&lm->lm_tuning);
+  mpegts_network_t *mn;
+  mpegts_mux_t *mm;
+  const dvb_mux_t *m;
+  dvb_mux_conf_t dmc;
+  int nc = 0, i, j, k = 0, best;
+
+  LIST_FOREACH(mn, &mpegts_network_all, mn_global_link) {
+    if (!idnode_is_instance(&mn->mn_id, &dvb_network_dvbs_class))
+      continue;
+    LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
+      if (mpegts_mux_is_submux(mm) || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+        continue;
+      m = (const dvb_mux_t *)mm;
+      for (i = 0; i < nc; i++)
+        if (c[i].mode == m->lm_tuning.dmc_fe_pls_mode && c[i].code == m->lm_tuning.dmc_fe_pls_code)
+          break;
+      if (i < nc) {
+        c[i].n++;
+      } else if (nc < ARRAY_SIZE(c)) {
+        c[nc].mode = m->lm_tuning.dmc_fe_pls_mode;
+        c[nc].code = m->lm_tuning.dmc_fe_pls_code;
+        c[nc++].n = 1;
+      }
+    }
+  }
+  /* (one gold code may be written as a root code too: counted as one) */
+  for (i = 0; i < nc; i++) {
+    dmc = lm->lm_tuning;
+    dmc.dmc_fe_pls_mode = c[i].mode;
+    dmc.dmc_fe_pls_code = c[i].code;
+    c[i].gold = dvb_sat_pls(&dmc);
+    for (j = 0; j < i; j++)
+      if (c[j].n && c[j].gold == c[i].gold) {
+        c[j].n += c[i].n;
+        c[i].n = 0;
+        break;
+      }
+  }
+  if (own != 0 && k < max)
+    out[k++] = (DVB_PLS_GOLD << 26) | (0 << 8);
+  while (k < max) {
+    for (i = 0, best = -1; i < nc; i++)
+      if (c[i].n && c[i].gold != own && c[i].gold != 0 && (best < 0 || c[i].n > c[best].n))
+        best = i;
+    if (best < 0)
+      break;
+    out[k++] = (DVB_PLS_GOLD << 26) | ((c[best].gold & 0x3ffff) << 8);
+    c[best].n = 0;
+  }
+  return k;
+}
+
+/*
+ * The PLS the carrier locked with, after a tune that gave the driver codes to
+ * try: one other than that of the mux was found - the mux takes it. Only a
+ * code of the list or the default (gold 0): a driver may tell what it never
+ * tried (Neumo before 7e5abca told the default as gold 1).
+ */
+static void
+linuxdvb_frontend_pls_found ( linuxdvb_frontend_t *lfe, dvb_mux_t *lm )
+{
+  struct dtv_property props[3] = {
+    { .cmd = DTV_DELIVERY_SYSTEM }, { .cmd = DTV_PLS_MODE }, { .cmd = DTV_PLS_CODE } };
+  struct dtv_properties cmdseq = { .num = 3, .props = props };
+  dvb_mux_conf_t dmc = lm->lm_tuning;
+  uint32_t was, now;
+  int i, n = lfe->lfe_pls_list;
+
+  lfe->lfe_pls_list = 0;
+  if (linuxdvb_fe_get_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &cmdseq) ||
+      props[0].u.data != SYS_DVBS2 || props[1].u.data > DVB_PLS_COMBO)
+    return;
+  dmc.dmc_fe_pls_mode = props[1].u.data;
+  dmc.dmc_fe_pls_code = props[2].u.data & 0x3ffff;
+  was = dvb_sat_pls(&lm->lm_tuning);
+  now = dvb_sat_pls(&dmc);
+  if (now == was)
+    return;
+  for (i = 0; now != 0 && i < n && lfe->lfe_pls_gold[i] != now; i++);
+  if (now != 0 && i == n) {
+    tvhwarn(LS_LINUXDVB, "%s - the driver tells the PLS gold code %u, which it was not given to try:"
+            " the mux keeps %u", lm->mm_nicename, now, was);
+    return;
+  }
+  tvhinfo(LS_LINUXDVB, "%s - the carrier locked with the PLS gold code %u, not %u: the mux takes it",
+          lm->mm_nicename, now, was);
+  lm->lm_tuning.dmc_fe_pls_mode = DVB_PLS_GOLD;
+  lm->lm_tuning.dmc_fe_pls_code = now;
+  idnode_changed(&lm->mm_id);
+}
+
 /*
  * The MATYPE of the stream the tuner locked (DVB-S2): read a few times
  * after the lock, until the driver knows it. DVB-S has none (the driver may
@@ -1818,6 +1959,10 @@ linuxdvb_frontend_matype ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
   lfe->lfe_matype_tries = 0;
   lm->lm_matype = matype;
   tvhdebug(LS_LINUXDVB, "%s - MATYPE 0x%02X", mm->mm_nicename, matype);
+#if ENABLE_DECAP
+  /* (a scan of a stream that is no TS need not wait for tables) */
+  mpegts_probe_matype(mm);
+#endif
 }
 #endif
 
@@ -1966,7 +2111,7 @@ linuxdvb_frontend_blindscan_update_freq(linuxdvb_frontend_t *lfe, dvb_mux_t *lm)
  * told apart). A frequency read outside the search range is not judged.
  */
 static uint32_t
-linuxdvb_frontend_other_carrier ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+linuxdvb_frontend_other_carrier ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, uint32_t *ifreq )
 {
   struct dtv_property prop[2] = { { .cmd = DTV_SYMBOL_RATE }, { .cmd = DTV_FREQUENCY } };
   struct dtv_properties props = { .num = 2, .props = prop };
@@ -1988,7 +2133,71 @@ linuxdvb_frontend_other_carrier ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
   if (prop[1].u.data == 0 || lfe->lfe_freq <= 0 || df > 20000 ||
       2 * (uint64_t)df < ((uint64_t)want + got) / 1000)
     return 0;
+  if (ifreq)
+    *ifreq = prop[1].u.data;
   return got;
+}
+
+/*
+ * The other carrier a search locked (linuxdvb_frontend_other_carrier): its
+ * frequency on the satellite, from the one the demodulator tells in the
+ * direction of the LNB's conversion; 0: not known. Where no mux of the
+ * network is on that carrier (of any state: an ignored one stays so), it is
+ * made and scanned - a transponder that moved or a carrier not known yet
+ * (30W 11685.914V, 4968 kBd: a 1767 kBd carrier 4.2 MHz above it). Also
+ * in a network that takes no muxes from its NIT: it was locked, as a
+ * blindscan finds one.
+ */
+static int64_t
+linuxdvb_frontend_other_add ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, uint32_t ifreq, uint32_t sr )
+{
+  linuxdvb_frontend_t *conf = lfe->lfe_master ? linuxdvb_frontend_master(lfe) : lfe;
+  dvb_mux_t *lm = (dvb_mux_t *)mm, *known;
+  mpegts_network_t *mn = mm->mm_network;
+  struct dtv_property prop = { .cmd = DTV_DELIVERY_SYSTEM };
+  struct dtv_properties props = { .num = 1, .props = &prop };
+  dvb_mux_conf_t dmc;
+  mpegts_mux_t *nm;
+  htsmsg_t *c;
+  int64_t f;
+  int dir;
+
+  if (ifreq == 0 || lfe->lfe_freq <= 0 || conf == NULL || conf->lfe_satconf == NULL ||
+      !idnode_is_instance(&mn->mn_id, &dvb_network_dvbs_class))
+    return 0;
+  dir = linuxdvb_satconf_blindscan_dir(conf->lfe_satconf, mm);
+  if (dir == 0)
+    return 0;
+  f = (int64_t)linuxdvb_satconf_blindscan_ref(conf->lfe_satconf, mm) +
+      dir * ((int64_t)ifreq - lfe->lfe_freq);
+  if (f <= 0 || f > UINT32_MAX)
+    return 0;
+  dmc = lm->lm_tuning;
+  dmc.dmc_fe_freq = (uint32_t)f;
+  dmc.u.dmc_fe_qpsk.symbol_rate = sr;
+  /* (whether the network discovers muxes from its NIT or not: this one was
+   * locked, as a blindscan finds one) */
+  if ((known = dvb_network_carrier_at((dvb_network_t *)mn, &dmc)) != NULL)
+    return f;
+  c = htsmsg_create_map();
+  htsmsg_add_str(c, "delsys",
+                 !linuxdvb_fe_get_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &props) &&
+                 prop.u.data == SYS_DVBS ? "DVB-S" : "DVB-S2");
+  htsmsg_add_u32(c, "frequency", (uint32_t)f);
+  htsmsg_add_u32(c, "symbolrate", sr);
+  htsmsg_add_str(c, "polarisation", dvb_pol2str(lm->lm_tuning.u.dmc_fe_qpsk.polarisation));
+  htsmsg_add_str(c, "modulation", "AUTO");
+  htsmsg_add_str(c, "fec", "AUTO");
+  nm = mn->mn_mux_create2(mn, c);
+  htsmsg_destroy(c);
+  if (nm == NULL)
+    return f;
+  tvhinfo(LS_LINUXDVB, "%s - new mux %s: a carrier of %u Bd found beside it (not of %u Bd)",
+          mm->mm_nicename, nm->mm_nicename, sr, lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate);
+  if (nm->mm_enabled == MM_ENABLE)
+    mpegts_network_scan_queue_add(nm, mm->mm_scan_weight ?: SUBSCRIPTION_PRIO_SCAN_INIT,
+                                  mm->mm_scan_flags ?: SUBSCRIPTION_INITSCAN, 0);
+  return f;
 }
 
 /*
@@ -2076,6 +2285,7 @@ linuxdvb_frontend_monitor ( void *aux )
   int logit = 0, retune, e;
   uint32_t other = 0;
 #if ENABLE_LINUXDVB_NEUMO
+  uint32_t other_freq = 0;
   int again, was_held;
 #endif
   uint32_t period = MINMAX(lfe->lfe_status_period, 250, 8000);
@@ -2194,7 +2404,7 @@ linuxdvb_frontend_monitor ( void *aux )
     } else {
       again = 0;
       if (was_held) {
-        other = linuxdvb_frontend_other_carrier(lfe, mmi->mmi_mux);
+        other = linuxdvb_frontend_other_carrier(lfe, mmi->mmi_mux, NULL);
         lfe->lfe_other_hold = other != 0;
         if (other) {
           lfe->lfe_nodata_hold = 1;
@@ -2240,7 +2450,7 @@ linuxdvb_frontend_monitor ( void *aux )
 #if ENABLE_LINUXDVB_NEUMO
   /* the first lock: on the carrier of the mux, or on another one */
   if (!lfe->lfe_locked && status == SIGNAL_GOOD)
-    other = linuxdvb_frontend_other_carrier(lfe, mm);
+    other = linuxdvb_frontend_other_carrier(lfe, mm, &other_freq);
 #endif
 
   /* a scan of the mux runs: whether the tuner has a lock now (on its carrier)
@@ -2261,8 +2471,10 @@ linuxdvb_frontend_monitor ( void *aux )
         mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor,
                        lfe, ms2mono(50));
         if (mclk() >= lfe->lfe_other_retry) {
-          tvhdebug(LS_LINUXDVB, "%s - found a carrier of %u Bd, not of %u Bd, searching again",
-                   buf, other, ((dvb_mux_t *)mm)->lm_tuning.u.dmc_fe_qpsk.symbol_rate);
+          int64_t at = linuxdvb_frontend_other_add(lfe, mm, other_freq, other);
+          tvhdebug(LS_LINUXDVB, "%s - found a carrier of %u Bd at %"PRId64" kHz, not of %u Bd, "
+                   "searching again", buf, other, at,
+                   ((dvb_mux_t *)mm)->lm_tuning.u.dmc_fe_qpsk.symbol_rate);
           lfe->lfe_other_retry = mclk() + sec2mono(2);
           linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
         }
@@ -2289,6 +2501,9 @@ linuxdvb_frontend_monitor ( void *aux )
        * of the mux: linuxdvb_frontend_tune0() chose one for this tune (a
        * narrow carrier too) */
       blind = lfe->lfe_blind;
+      /* (a PLS the driver found by the codes it was given) */
+      if (lfe->lfe_pls_list && lfe->lfe_type == DVB_TYPE_S)
+        linuxdvb_frontend_pls_found(lfe, (dvb_mux_t *)mm);
 #endif
       /* the present tuning parameters locked: the NIT keeps them (after a
        * blind tune only those read from the demodulator) */
@@ -3216,10 +3431,28 @@ linuxdvb_frontend_tune0
 #if DVB_API_VERSION >= 5
   struct dtv_property cmds[32];
   struct dtv_properties cmdseq;
+#if ENABLE_LINUXDVB_NEUMO
+  uint32_t pls[LINUXDVB_PLS_CANDIDATES];
+  int npls, k;
+#endif
   
 
   if (freq == (uint32_t)-1)
     freq = p.frequency;
+
+  /* a frequency at the tuner it cannot tune (the LNB puts a carrier at the
+   * edge of its band beyond it): the driver would refuse it with EINVAL, and
+   * no other tuner of the input does better */
+  {
+    uint32_t fmin, fmax;
+    if (lfe->lfe_type == DVB_TYPE_S && linuxdvb_frontend_range(lfe, &fmin, &fmax) &&
+        (freq < fmin || freq > fmax)) {
+      tvhwarn(LS_LINUXDVB, "%s - %s: %u kHz at the tuner, it tunes %u to %u kHz", buf1,
+              mmi->mmi_mux->mm_nicename, freq, fmin, fmax);
+      mmi->mmi_tune_failed = 1;
+      return SM_CODE_TUNING_FAILED;
+    }
+  }
 
   memset(&cmdseq, 0, sizeof(cmdseq));
   cmdseq.props = cmds;
@@ -3351,6 +3584,21 @@ linuxdvb_frontend_tune0
         S2CMD(DTV_PLS_MODE,      dmc->dmc_fe_pls_mode);
         S2CMD(DTV_PLS_CODE,      dmc->dmc_fe_pls_code);
       }
+      /* a scan: the PLS codes the networks know, for the driver to try when
+       * its search finds a carrier and no FEC lock - not for a viewer, for
+       * whom a weak carrier would cost some seconds at every tune */
+      lfe->lfe_pls_list = 0;
+      if (lfe->lfe_neumo_supported && lm->mm_scan_state != MM_SCAN_STATE_IDLE &&
+          cmdseq.num < ARRAY_SIZE(cmds) - 2 &&
+          (npls = linuxdvb_frontend_pls_candidates(lm, pls, ARRAY_SIZE(pls))) > 0) {
+        cmds[cmdseq.num].cmd = DTV_PLS_SEARCH_LIST;
+        cmds[cmdseq.num].u.pls_search_codes.num_codes = npls;
+        cmds[cmdseq.num].u.pls_search_codes.codes = pls;
+        cmdseq.num++;
+        for (k = 0; k < npls && k < ARRAY_SIZE(lfe->lfe_pls_gold); k++)
+          lfe->lfe_pls_gold[k] = (pls[k] >> 8) & 0x3ffff;
+        lfe->lfe_pls_list = k;
+      }
 #endif
 #if DVB_VER_ATLEAST(5,9)
       S2CMD(DTV_STREAM_ID,       r);
@@ -3456,6 +3704,29 @@ linuxdvb_frontend_tune0
   return r;
 }
 
+/* the frequencies the tuner tunes, as its driver tells them (FE_GET_INFO;
+ * kHz for a satellite tuner): asked for once, at an open frontend */
+int
+linuxdvb_frontend_range ( linuxdvb_frontend_t *lfe, uint32_t *min, uint32_t *max )
+{
+  struct dvb_frontend_info dfi;
+  char buf[256];
+
+  if (!lfe->lfe_range_read && lfe->lfe_fe_fd > 0) {
+    lfe->lfe_range_read = 1;
+    memset(&dfi, 0, sizeof(dfi));
+    if (!ioctl(lfe->lfe_fe_fd, FE_GET_INFO, &dfi) && dfi.frequency_max > dfi.frequency_min) {
+      lfe->lfe_range_min = dfi.frequency_min;
+      lfe->lfe_range_max = dfi.frequency_max;
+      lfe->mi_display_name((mpegts_input_t*)lfe, buf, sizeof(buf));
+      tvhdebug(LS_LINUXDVB, "%s - tunes %u to %u", buf, lfe->lfe_range_min, lfe->lfe_range_max);
+    }
+  }
+  *min = lfe->lfe_range_min;
+  *max = lfe->lfe_range_max;
+  return lfe->lfe_range_max > lfe->lfe_range_min;
+}
+
 int
 linuxdvb_frontend_tune1
   ( linuxdvb_frontend_t *lfe, mpegts_mux_instance_t *mmi, uint32_t freq )
@@ -3492,6 +3763,7 @@ linuxdvb_frontend_tune1
 
   /* Start monitor */
   if (!r) {
+    lfe->lfe_tune_start = mclk();
     lfe->lfe_monitor = mclk() + sec2mono(4);
     mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
     lfe->lfe_ready = 1;
@@ -3697,6 +3969,7 @@ linuxdvb_frontend_create
   lfe->mi_get_weight   = linuxdvb_frontend_get_weight;
   lfe->mi_get_priority = linuxdvb_frontend_get_priority;
   lfe->mi_get_grace    = linuxdvb_frontend_get_grace;
+  lfe->mi_get_grace_locked = linuxdvb_frontend_get_grace_locked;
 
   /* Default name - include RF input for virtual frontends */
   if (!lfe->mi_name) {

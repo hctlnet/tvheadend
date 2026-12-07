@@ -49,6 +49,8 @@ export interface MuxRow {
   sub_name?: string
   sub_type?: string
   sub_info?: string
+  /* what it carries for the most part, by the probe of its parent ("tellicast") */
+  sub_content?: string
   /* what it gives the stages below it: TS, GS (BBFrames) or IQ */
   stream_kind?: string
   /* the input stream of a DVB-S2 mux, -1 none */
@@ -106,7 +108,7 @@ export interface MuxRow {
 /* the fields of the mux grid the tree uses: the `list` of its requests,
  * the server sends only these (and the uuid) */
 export const MUX_FIELDS = [
-  'name', 'network_uuid', 'parent', 'chain', 'parent_service', 'label', 'sub_name', 'sub_type', 'sub_info', 'stream_kind',
+  'name', 'network_uuid', 'parent', 'chain', 'parent_service', 'label', 'sub_name', 'sub_type', 'sub_info', 'sub_content', 'stream_kind',
   'stream_id', 'frames', 'matype', 'found_streams',
   'pnetwork_name', 'delsys', 'modulation', 'constellation', 'fec', 'symbolrate', 'rolloff', 'pilot',
   'pls_mode', 'pls_code', 'bandwidth', 'scan_result', 'scan_state', 'num_svc', 'num_chn', 'enabled',
@@ -153,16 +155,23 @@ export function orbitalOf(pos: unknown): number | undefined {
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
-/* the numbers in a text: runs of digits with dots between them */
-const NUMBERS = /(\d+(?:\.\d+)*)/
+/* the numbers in a text: a hexadecimal one ("0x01FF", as the tree writes
+ * ids), or runs of digits with dots between them */
+const NUMBERS = /(0x[0-9A-Fa-f]+|\d+(?:\.\d+)*)/
 
-/* two numbers of a text: one with a single dot is a decimal ("10720.691"
- * before "10720.7", "91.55" before "91.8"), one with more dots is compared
- * part by part, as an address ("230.0.0.6" before "230.0.0.10") */
+/* two numbers of a text: hexadecimal ones by their value, before the others;
+ * one with a single dot is a decimal ("10720.691" before "10720.7", "91.55"
+ * before "91.8"), one with more dots is compared part by part, as an
+ * address ("230.0.0.6" before "230.0.0.10"); a decimal before an address
+ * (so that the order is one: "1.10" < "1.9.0" as "1.9" < "1.9.0") */
 function compareNumbers(a: string, b: string): number {
+  const ah = /^0x/i.test(a)
+  const bh = /^0x/i.test(b)
+  if (ah || bh) return ah && bh ? parseInt(a, 16) - parseInt(b, 16) : ah ? -1 : 1
   const ap = a.split('.')
   const bp = b.split('.')
   if (ap.length <= 2 && bp.length <= 2) return Number(a) - Number(b)
+  if (ap.length <= 2 || bp.length <= 2) return ap.length - bp.length
   for (let i = 0; i < Math.min(ap.length, bp.length); i++) {
     const d = Number(ap[i]) - Number(bp[i])
     if (d) return d
@@ -183,6 +192,19 @@ export function compareText(a: string, b: string): number {
     if (d) return d
   }
   return at.length - bt.length
+}
+
+/* The kinds of networks the tree groups them by, in its order: those of
+ * the DVB tuners, IPTV (its automatic networks too), the software defined
+ * radios - by the class of the network (the field "class" of its row) */
+export const NETWORK_GROUPS = ['dvb', 'iptv', 'sdr'] as const
+export type NetworkGroup = (typeof NETWORK_GROUPS)[number]
+
+export function networkGroup(cls: unknown): NetworkGroup {
+  if (typeof cls !== 'string') return 'dvb'
+  if (cls === 'iptv_network' || cls === 'iptv_auto_network') return 'iptv'
+  if (cls === 'dvb_network_sdr') return 'sdr'
+  return 'dvb'
 }
 
 /* The order of the networks in the tree: by their orbital position from
@@ -328,6 +350,29 @@ export function idText(id: number | undefined, format: IdFormat): string {
   return format === 'hex' ? hexId(id) : String(id)
 }
 
+/* what a stream carries for the most part, as the probe of its stage tells
+ * it (`content` of a find, `sub_content` of a sub-mux), by its name */
+const CONTENT_NAMES: Record<string, string> = {
+  tellicast: 'TelliCast',
+  'dvb-nip': 'DVB-NIP',
+  rtp: 'RTP',
+  'rtp-ts': 'TS in RTP',
+  ts: 'TS',
+  edi: 'DAB EDI',
+  rtcp: 'RTCP',
+}
+
+export function contentName(content: string | undefined): string {
+  return content ? (CONTENT_NAMES[content] ?? content) : ''
+}
+
+/* a type with what the stream carries behind it: "MPE · TelliCast" */
+export function withContent(type: string, content: string | undefined): string {
+  const c = contentName(content)
+  if (!c) return type
+  return type ? `${type} · ${c}` : c
+}
+
 /* the type of a mux as the tree shows it: a sub-mux by the stage that makes
  * it, a mux at the top by what it gives its stages */
 export function muxTypeLabel(row: MuxRow): string {
@@ -467,25 +512,42 @@ export interface ServiceRow {
   /* what its PMT lists, stream by stream ("MPEG2AUDIO fre", "private
    * (0x89)"): what it carries, whatever its service type says */
   streams?: string
-  /* what the server takes it as: "HDTV", "SDTV", "FHDTV", "UHDTV", "Radio",
+  /* what the server takes it as: "TV" (television of no named size, its
+   * picture never seen), "HDTV", "SDTV", "FHDTV", "UHDTV", "Radio",
    * or "Other" - also a service its SDT calls television or radio whose PMT
-   * has no video or audio stream -, or "Unknown" while its streams were
-   * never read */
+   * has no video or audio stream -, "HbbTV" for one with neither whose PMT
+   * signals HbbTV applications, or "Unknown" while its streams were never
+   * read */
   kind?: string
+  /* what a service without sound and picture carries for receivers, as its
+   * PMT tells: "Software update (Sagemcom Broadband SAS)" - or "(OUI
+   * 00:60:4C)" -, "HbbTV application (M.E.N., https://...)" - the one it
+   * starts by itself, where its AIT was read -, "Data carousel" - '' or
+   * absent: nothing told */
+  data?: string
+  /* which tables of its own transponder listed it at the last scan that read
+   * both whole: 0 no such scan yet, 1 neither, 2 the PAT only (no SDT entry),
+   * 3 the SDT only (no PMT), 4 both */
+  listed?: number
   channel?: string[]
   enabled?: boolean
   multiplex_uuid?: string
 }
 
+/* `listed` of a service */
+export const LISTED_PAT_ONLY = 2
+export const LISTED_SDT_ONLY = 3
+
 /* the fields of the service grid the tree uses (`list`) */
 export const SERVICE_FIELDS = [
-  'svcname', 'sid', 'provider', 'dvb_servicetype', 'kind', 'encrypted', 'caid', 'streams', 'channel', 'enabled',
-  'multiplex_uuid', 'network',
+  'svcname', 'sid', 'provider', 'dvb_servicetype', 'kind', 'data', 'listed', 'encrypted', 'caid', 'streams', 'channel',
+  'enabled', 'multiplex_uuid', 'network',
 ].join(',')
 
 /* service_type of the service descriptor (EN 300 468 table 87) */
 const SERVICE_TYPES: Record<number, () => string> = {
-  0x01: () => t('SD TV'),
+  /* ("digital television service": it names no picture size) */
+  0x01: () => t('TV'),
   0x02: () => t('Radio'),
   0x03: () => t('Teletext'),
   0x0a: () => t('Radio'),
@@ -512,24 +574,73 @@ const AV_TYPES = new Set([0x01, 0x02, 0x0a, 0x11, 0x16, 0x19, 0x1c, 0x1f, 0x20])
 /* what the server calls the kinds a service turns out as by its streams,
  * where no SDT told its type */
 const KINDS: Record<string, () => string> = {
+  /* (television of no named size, its picture never seen) */
+  TV: () => t('TV'),
   SDTV: () => t('SD TV'),
   HDTV: () => t('HD TV'),
   FHDTV: () => t('Full HD TV'),
   UHDTV: () => t('UHD TV'),
   Radio: () => t('Radio'),
   Other: () => t('Other'),
+  HbbTV: () => t('HbbTV'),
 }
+
+const TV_KINDS = new Set(['TV', 'SDTV', 'HDTV', 'FHDTV', 'UHDTV'])
 
 /* The type column of a service. "Unknown" while its streams were never
  * read: a service that was not looked into may turn out as television of
- * any size, or as radio. Else what its SDT calls it - but television only
+ * any size, or as radio. One the SDT of its transponder lists and the PAT
+ * does not has no PMT to read: "Missing in PAT" - looking into it again
+ * tells no more. Else what its SDT calls it - but television only
  * with a video stream in its PMT, radio only with an audio stream (the
  * server tells: it takes such a service as "Other"); a service no SDT told
  * the type of: what its streams make it */
 export function serviceKindName(s: ServiceRow): string {
-  if (s.kind === 'Unknown') return t('Unknown')
+  if (s.kind === 'Unknown') return s.listed === LISTED_SDT_ONLY ? t('Missing in PAT') : t('Unknown')
+  /* no sound, no picture, an HbbTV application: that, whatever its SDT says
+   * (19.2E 12633.9H SID 12606 calls itself television) */
+  if (s.kind === 'HbbTV') return t('HbbTV')
+  /* no television or radio, but DSM-CC: what its data is where the server
+   * tells it (a carousel, a software update), else its PMT lists DSM-CC
+   * alone - whatever its SDT says (9.5E 11785.1H SID 60000: the type 0x0b,
+   * a mosaic, for a data carousel) */
+  if (s.kind === 'Other' && s.data) return t('DSM-CC: {0}', serviceDataKind(s.data))
+  if (s.kind === 'Other' && onlyDsmcc(s.streams)) return t('DSM-CC')
   if (s.kind === 'Other' && s.dvb_servicetype !== undefined && AV_TYPES.has(s.dvb_servicetype)) return t('Other')
+  /* television of no named size: what the height of its picture made it,
+   * once that was seen (the server tells "TV" until then) - or radio, when
+   * its PMT holds sound and no picture (some stations tell radio so) */
+  if (s.dvb_servicetype === 0x01 && s.kind && (TV_KINDS.has(s.kind) || s.kind === 'Radio')) return KINDS[s.kind]()
+  /* a type of no television or radio (0x0c data broadcast: 9E 11220V SID
+   * 8502, AAC radio) is no type for the server: what its streams make it */
+  if (s.dvb_servicetype && !AV_TYPES.has(s.dvb_servicetype) && s.kind && (TV_KINDS.has(s.kind) || s.kind === 'Radio'))
+    return KINDS[s.kind]()
   return serviceTypeName(s.dvb_servicetype) || (s.kind ? (KINDS[s.kind]?.() ?? '') : '')
+}
+
+/* the streams of a service as the server lists them: DSM-CC alone ("DSM-CC
+ * (0x0D)"; one with a data broadcast id has what that says behind it, after
+ * a colon and with commas: such a list is not taken here - the server tells
+ * its data) */
+function onlyDsmcc(streams: string | undefined): boolean {
+  return !!streams && streams.split(', ').every((p) => /^DSM-CC \(0x0[A-D]\)$/.test(p))
+}
+
+/* What the server tells of the data of a service ("Software update (OUI
+ * 00:02:78)", "Data carousel"): its kind, without the makers */
+function serviceDataKind(data: string): string {
+  if (data.startsWith('Software update')) return t('Software update')
+  if (data === 'Data carousel') return t('Data carousel')
+  if (data.startsWith('HbbTV application')) return t('HbbTV application')
+  return data
+}
+
+/* What stands for the name of a service that has none: what its data is,
+ * with the makers a software update is for - '' when nothing tells */
+export function serviceDataName(s: ServiceRow): string {
+  if (s.svcname || !s.data) return ''
+  const at = s.data.indexOf(' (')
+  return at < 0 ? serviceDataKind(s.data) : serviceDataKind(s.data) + s.data.slice(at)
 }
 
 /* what stands behind the type of a service: the type of its SDT and what
@@ -537,9 +648,18 @@ export function serviceKindName(s: ServiceRow): string {
 export function serviceTypeTitle(s: ServiceRow): string | undefined {
   const parts: string[] = []
   const dvb = serviceTypeName(s.dvb_servicetype)
-  if (s.kind === 'Unknown') parts.push(t('Its streams were never read: what it is shows when it is scanned or played'))
+  if (s.kind === 'Unknown' && s.listed === LISTED_SDT_ONLY)
+    parts.push(t('The SDT of its transponder lists it, the PAT does not: it has no PMT (a channel that is not on air)'))
+  else if (s.kind === 'Unknown')
+    parts.push(t('Its streams were never read: what it is shows when it is scanned or played'))
   if (dvb) parts.push(t('By its SDT: {0}', dvb))
   if (s.streams) parts.push(t('its PMT lists: {0}', s.streams))
+  /* (the HbbTV application it starts by itself: name and address) */
+  if (s.kind === 'HbbTV' && s.data?.includes(' ('))
+    parts.push(t('its application: {0}', s.data.slice(s.data.indexOf(' (') + 2, -1)))
+  /* (what it had the last time it was in the PAT) */
+  if (s.kind !== 'Unknown' && s.listed === LISTED_SDT_ONLY) parts.push(t('not in the PAT at the last scan'))
+  if (s.listed === LISTED_PAT_ONLY) parts.push(t('the SDT does not list it'))
   return parts.length ? parts.join(' — ') : undefined
 }
 
@@ -796,20 +916,24 @@ export interface FoundStream {
   info: string
   /* the service of the mux the stream is in (its SID), none: undefined */
   service?: number
+  /* what it carries for the most part ("tellicast"), not known: undefined */
+  content?: string
 }
 
-/* `found_streams`: a line "chain\tlabel\tinfo\tsid" each (label, info
- * and the SID of the service it is in may be empty, the SID missing) */
+/* `found_streams`: a line "chain\tlabel\tinfo\tsid\tcontent" each (label,
+ * info, the SID of the service it is in and the content may be empty, the
+ * last two missing) */
 export function parseFoundStreams(text: string | undefined): FoundStream[] {
   if (!text) return []
   const out: FoundStream[] = []
   for (const line of text.split('\n')) {
-    const [chain = '', label = '', info = '', sid = ''] = line.split('\t')
+    const [chain = '', label = '', info = '', sid = '', content = ''] = line.split('\t')
     const stages = parseChain(chain)
     if (!stages.length) continue
     const find: FoundStream = { stages, label: label.trim(), info: info.trim() }
     const service = /^\d+$/.test(sid.trim()) ? Number(sid) : 0
     if (service > 0) find.service = service
+    if (content.trim()) find.content = content.trim()
     out.push(find)
   }
   return out
@@ -947,7 +1071,7 @@ function childrenOf(
     if (!it.node) continue
     const p = place(it.stages)
     it.node.path = it.stages.slice(p.below)
-    it.node.type = pathType(it.node.path, stageTitle, stageOut, it.node.row.sub_type)
+    it.node.type = withContent(pathType(it.node.path, stageTitle, stageOut, it.node.row.sub_type), it.node.row.sub_content)
     it.node.stream = it.node.path.length === 1 ? inputStreamOf(it.node.path[0]) : null
     for (let n = it.stages.length - 1; n > p.below && !it.node.wayInfo; n--)
       it.node.wayInfo = told.get(chainText(it.stages.slice(0, n)))
@@ -965,6 +1089,7 @@ function childrenOf(
     if (it.find.label) node.label = it.find.label
     if (node.virtual) node.virtual.info = it.find.info
     if (it.find.service) node.carrier = { mux: owner, sid: it.find.service }
+    node.type = withContent(node.type, it.find.content)
     p.into.push(node)
   }
   for (const it of items) {
@@ -973,6 +1098,8 @@ function childrenOf(
     if (it.find.label) level.label = it.find.label
     if (it.find.info) level.virtual.info = it.find.info
     if (it.find.service) level.carrier = { mux: owner, sid: it.find.service }
+    /* (from its stages again: a chain found twice is told twice) */
+    level.type = withContent(pathType(level.path, stageTitle, stageOut), it.find.content)
   }
   for (const level of levels.values()) {
     const prefix = `${level.label} · `
@@ -1035,7 +1162,7 @@ export function buildMuxTree(
       children: [],
     }
     /* (one whose parent is missing stays at the top, with all of its chain) */
-    node.type = pathType(node.path, stageTitle, stageOut, row.sub_type)
+    node.type = withContent(pathType(node.path, stageTitle, stageOut, row.sub_type), row.sub_content)
     if (row.parent && row.parent_service) node.carrier = { mux: row.parent, sid: row.parent_service }
     const items: TreeItem[] = (children.get(row.uuid) ?? []).map((c) => ({
       node: build(c, name),

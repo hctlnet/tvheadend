@@ -67,6 +67,16 @@ mpegts_network_class_get_title
     mn->mn_display_name(mn, dst, dstsize);
 }
 
+/* the class of the network (DVB-S, IPTV, SDR...): what a list of all
+ * networks groups them by */
+static const void *
+mpegts_network_class_get_class ( void *ptr )
+{
+  static const char *s;
+  s = ((mpegts_network_t *)ptr)->mn_id.in_class->ic_class;
+  return &s;
+}
+
 static const void *
 mpegts_network_class_get_num_mux ( void *ptr )
 {
@@ -327,6 +337,14 @@ const idclass_t mpegts_network_class =
       .off      = offsetof(mpegts_network_t, mn_localtime),
       .list     = dvb_timezone_enum,
       .opts     = PO_EXPERT | PO_DOC_NLIST,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "class",
+      .name     = N_("Class"),
+      .desc     = N_("The kind of the network."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_NOUI,
+      .get      = mpegts_network_class_get_class,
     },
     {
       .type     = PT_INT,

@@ -234,6 +234,7 @@ import {
   SCAN_STATE_PEND,
   SERVICE_FIELDS,
   servicesByMux,
+  serviceDataName,
   serviceKindName,
   serviceTypeTitle,
   stagesFrom,
@@ -248,7 +249,10 @@ import {
   type ServiceRow,
   type TreeFilterResult,
   compareNetworks,
+  networkGroup,
   orbitalOf,
+  NETWORK_GROUPS,
+  type NetworkGroup,
 } from './muxTree'
 
 const { t, tn } = useI18n()
@@ -275,6 +279,8 @@ interface NetworkEntry {
   /* its orbital position, degrees east (west negative): the order of the
    * tree; none set: undefined */
   orbital?: number
+  /* the group of the tree it is in: DVB, IPTV, SDR */
+  group: NetworkGroup
 }
 
 interface GridResponse<T> {
@@ -284,6 +290,8 @@ interface GridResponse<T> {
 interface FlatRow {
   key: string
   depth: number
+  /* a group of networks: its kind and how many of them it shows */
+  group?: { id: NetworkGroup; count: number }
   network?: NetworkEntry
   /* a mux */
   node?: MuxTreeNode
@@ -338,6 +346,9 @@ const hideMode = ref<HideMode>('ignored')
 /* the Hide mode of the server (the services): the tree hides the ignored muxes itself */
 const serverHide = computed(() => (hideMode.value === 'ignored' ? 'none' : hideMode.value))
 const hidesNetwork = (net: NetworkEntry) => serverHide.value !== 'none' && !net.enabled
+/* ... of the service search: its hits on ignored muxes would have no row,
+ * and take places of the limit (SERVICE_HITS_MAX) and count as found */
+const searchHide = computed(() => hideMode.value)
 
 /* Columns. A view is a set of them: a preset, or the user's own
  * ("Custom") - the columns of the tree it hides and the fields of the grids
@@ -539,6 +550,7 @@ async function fetchNetworks() {
         row: r,
         dvbs: r.orbital_pos !== undefined,
         orbital: orbitalOf(r.orbital_pos),
+        group: networkGroup(r.class),
       }))
       .sort(compareNetworks)
     networksLoaded.value = true
@@ -715,7 +727,7 @@ function serviceTitle(s: ServiceRow): string {
 
 /* a copy of the set with the key in it or not (the sets are replaced, so
  * their refs trigger) */
-function withKey(set: Set<string>, key: string, on: boolean): Set<string> {
+function withKey<T>(set: Set<T>, key: T, on: boolean): Set<T> {
   const next = new Set(set)
   if (on) next.add(key)
   else next.delete(key)
@@ -739,7 +751,14 @@ async function toggleNetwork(net: NetworkEntry, open: boolean) {
   if (!trees.value[net.uuid]) await loadMuxes(net, true)
 }
 
+/* the groups of networks closed by hand (they open with the tree) */
+const closedGroups = shallowRef(new Set<NetworkGroup>())
+
 function toggle(row: FlatRow) {
+  if (row.group) {
+    closedGroups.value = withKey(closedGroups.value, row.group.id, row.open)
+    return
+  }
   if (row.network) {
     void toggleNetwork(row.network, !row.open)
     return
@@ -751,6 +770,7 @@ function toggle(row: FlatRow) {
 
 async function expandAll() {
   filterClosed.value = new Set()
+  closedGroups.value = new Set()
   const next = new Set(expanded.value)
   for (const n of networks.value) if (muxCount(n) > 0) next.add(n.uuid)
   expanded.value = next
@@ -945,7 +965,7 @@ async function fetchServiceHits() {
     apiCall<GridResponse<ServiceRow> & { total?: number }>('mpegts/service/grid', {
       start: 0,
       limit: ageOn.value ? SERVICE_AGE_MAX : SERVICE_HITS_MAX,
-      hidemode: serverHide.value,
+      hidemode: searchHide.value,
       sort: 'svcname',
       dir: 'ASC',
       list: serviceList.value,
@@ -1014,6 +1034,12 @@ watch(hideMode, () => {
   void searchServiceNames()
 })
 
+/* the depth of the muxes of a network: below its group and its row */
+const MUX_DEPTH = 2
+
+/* the name of a group of networks */
+const GROUP_LABEL: Record<NetworkGroup, string> = { dvb: 'DVB', iptv: 'IPTV', sdr: 'SDR' }
+
 const visible = computed<FlatRow[]>(() => {
   const out: FlatRow[] = []
   /* the services of a mux (loading: a row that says so), not those that
@@ -1051,7 +1077,7 @@ const visible = computed<FlatRow[]>(() => {
         if (open) walk(net, node.children, depth + 1, f, inMatch || self)
         continue
       }
-      const wide = depth === 1 && !isSubMux(node.row)
+      const wide = depth === MUX_DEPTH && !isSubMux(node.row)
       /* (a station is one row with its service: that is not listed below it) */
       const svc = ownServiceCount(node) > 0 && !isOneRow(node)
       out.push({ key: node.key, depth, node, net, hasChildren: node.children.length > 0 || svc, open, wide })
@@ -1066,18 +1092,29 @@ const visible = computed<FlatRow[]>(() => {
       }
     }
   }
-  for (const net of networks.value) {
-    if (hidesNetwork(net)) continue
+  /* the networks shown, in their groups (one with none shown is left out) */
+  const shown = networks.value.filter((net) => {
+    if (hidesNetwork(net)) return false
     const f = filterOn.value ? filterResults.value[net.uuid] : null
     /* a filter shows the networks with a match (and those still loading) */
-    if (f && (muxCount(net) === 0 || (trees.value[net.uuid] && f.show.size === 0))) continue
-    const open = (!!f && !filterClosed.value.has(net.uuid)) || expanded.value.has(net.uuid)
-    out.push({ key: net.uuid, depth: 0, network: net, hasChildren: muxCount(net) > 0, open, wide: true })
-    if (!open) continue
-    /* (the tree first: the rows of a network loaded do not follow its loads) */
-    if (!trees.value[net.uuid] && loadingNets.value.has(net.uuid))
-      out.push({ key: `${net.uuid}:loading`, depth: 1, hasChildren: false, open: false, loading: true })
-    walk(net, topNodes(trees.value[net.uuid] ?? []), 1, f, false)
+    return !(f && (muxCount(net) === 0 || (trees.value[net.uuid] && f.show.size === 0)))
+  })
+  for (const id of NETWORK_GROUPS) {
+    const nets = shown.filter((net) => net.group === id)
+    if (!nets.length) continue
+    const groupOpen = !closedGroups.value.has(id)
+    out.push({ key: `group:${id}`, depth: 0, group: { id, count: nets.length }, hasChildren: true, open: groupOpen })
+    if (!groupOpen) continue
+    for (const net of nets) {
+      const f = filterOn.value ? filterResults.value[net.uuid] : null
+      const open = (!!f && !filterClosed.value.has(net.uuid)) || expanded.value.has(net.uuid)
+      out.push({ key: net.uuid, depth: 1, network: net, hasChildren: muxCount(net) > 0, open, wide: true })
+      if (!open) continue
+      /* (the tree first: the rows of a network loaded do not follow its loads) */
+      if (!trees.value[net.uuid] && loadingNets.value.has(net.uuid))
+        out.push({ key: `${net.uuid}:loading`, depth: MUX_DEPTH, hasChildren: false, open: false, loading: true })
+      walk(net, topNodes(trees.value[net.uuid] ?? []), MUX_DEPTH, f, false)
+    }
   }
   return out
 })
@@ -1192,13 +1229,52 @@ function setActive(i: number) {
   scrollToRow(j)
 }
 
-function onTableFocus() {
-  if (activeIndex.value < 0) setActive(windowStart.value)
+/* where the keys start: the first network in view (the tree opens with the
+ * focus, its networks still loading) */
+function firstActive(): number {
+  const rows = visible.value
+  for (let i = windowStart.value; i < rows.length; i++) if (rows[i].network) return i
+  return windowStart.value
 }
 
+function onTableFocus() {
+  if (activeIndex.value < 0) setActive(firstActive())
+}
+
+/* The tree takes the focus as it opens (a click on its tab): the keys are
+ * its at once. The rows come later: the first network becomes the active
+ * row once they are there, while the focus is still in the tree */
+const tableEl = ref<HTMLElement | null>(null)
+onMounted(() => tableEl.value?.focus({ preventScroll: true }))
+watch(
+  () => visible.value.length,
+  () => {
+    if (activeIndex.value < 0 && tableEl.value && document.activeElement === tableEl.value) setActive(firstActive())
+  },
+)
+
+/* a button or a box of a row that gets the focus (a click on Play, Scan,
+ * the "On" box): its row is the active one - the keys go on from there */
+function onTableFocusin(ev: FocusEvent) {
+  if (ev.target === ev.currentTarget) return
+  const tr = (ev.target as HTMLElement).closest('tr')
+  const r = tr?.id ? windowRows.value.find((x) => rowId(x) === tr.id) : undefined
+  if (r) activeKey.value = r.key
+}
+
+const MOVE_KEYS = new Set(['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'PageDown', 'PageUp', 'Home', 'End'])
+
 function onKeydown(ev: KeyboardEvent) {
-  /* the inputs and buttons in the rows keep their keys */
-  if (ev.target !== ev.currentTarget) return
+  /* the keys that move go to the tree from a button or a box of a row too:
+   * one keeps the focus after a click (Play, while the player opens), and
+   * the browser would scroll the view under it, the active row left
+   * behind. Others (Space, Enter) and the other inputs keep their keys */
+  if (ev.target !== ev.currentTarget) {
+    const el = ev.target as HTMLElement
+    const own = el instanceof HTMLButtonElement || (el instanceof HTMLInputElement && el.type === 'checkbox')
+    if (!own || !MOVE_KEYS.has(ev.key)) return
+    ;(ev.currentTarget as HTMLElement).focus({ preventScroll: true })
+  }
   const i = activeIndex.value
   const r = i >= 0 ? visible.value[i] : undefined
   const page = Math.max(1, Math.floor(viewHeight.value / rowHeight.value) - 1)
@@ -1458,6 +1534,7 @@ function onNetworkPicked(uuid: string, name: string) {
       numChn: 0,
       row: {},
       dvbs: false,
+      group: 'dvb',
     },
   )
 }
@@ -2362,6 +2439,7 @@ onMounted(() => {
     <p v-if="loadError" class="mux-tree__error" role="alert">{{ t('Failed to load:') }} {{ loadError }}</p>
     <div ref="scrollEl" class="mux-tree__scroll" @scroll.passive="onScroll">
       <table
+        ref="tableEl"
         class="mux-tree__table"
         role="treegrid"
         tabindex="0"
@@ -2372,6 +2450,7 @@ onMounted(() => {
         :style="{ minWidth: tableMinWidth }"
         @keydown="onKeydown"
         @focus="onTableFocus"
+        @focusin="onTableFocusin"
       >
         <colgroup>
           <col :style="px(FIXED_WIDTH.select)" />
@@ -2444,6 +2523,7 @@ onMounted(() => {
               'mux-tree__row--active': r.key === activeKey,
               'mux-tree__row--selected': !!selectableUuid(r) && selected.has(selectableUuid(r) as string),
               'mux-tree__row--network': !!r.network,
+              'mux-tree__row--group': !!r.group,
               'mux-tree__row--off': (!!r.node && r.node.row.enabled !== 1) || r.service?.enabled === false,
               'mux-tree__row--virtual': !!r.virtual,
             }"
@@ -2481,7 +2561,11 @@ onMounted(() => {
                 <ChevronRight v-else :size="14" :stroke-width="2" />
               </button>
               <span v-else class="mux-tree__toggle-space" />
-              <template v-if="r.network">
+              <template v-if="r.group">
+                {{ GROUP_LABEL[r.group.id] }}
+                <span class="mux-tree__muted">({{ r.group.count }})</span>
+              </template>
+              <template v-else-if="r.network">
                 {{ r.network.name }}
                 <span class="mux-tree__muted">({{ muxCount(r.network) }})</span>
               </template>
@@ -2490,7 +2574,8 @@ onMounted(() => {
               </template>
               <template v-else-if="r.service">
                 <template v-if="r.service.svcname">{{ r.service.svcname }}</template>
-                <span v-else class="mux-tree__muted">–</span>
+                <!-- (no name: what its data is, when its PMT tells) -->
+                <span v-else class="mux-tree__muted">{{ serviceDataName(r.service) || '–' }}</span>
                 <span v-if="r.service.enabled === false" class="mux-tree__badge">{{ t('disabled') }}</span>
                 <!-- (with the name while it has no column of its own) -->
                 <span v-if="r.service.provider && !providerColumn" class="mux-tree__provider">
@@ -2621,7 +2706,7 @@ onMounted(() => {
             </template>
             <td v-else-if="spanColumns" :colspan="spanColumns" />
             <!-- the fields of the grids: a row shows those its kind has, as its grid does -->
-            <template v-if="!r.loading">
+            <template v-if="!r.loading && !r.group">
               <td v-for="fc in fieldCols" :key="fc.field" class="mux-tree__field" :data-field="fc.field">
                 <component
                   :is="fieldCell(r, fc)?.def.cellComponent"
@@ -3098,6 +3183,17 @@ onMounted(() => {
 
 .mux-tree__row--network td {
   font-weight: 600;
+}
+
+/* a group of networks (DVB, IPTV, SDR): a heading over them */
+/* (the band on the row: the cursor bar is on its cells, above it) */
+.mux-tree__row--group {
+  background: color-mix(in srgb, var(--tvh-text) 5%, transparent);
+}
+
+.mux-tree__row--group td {
+  font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .mux-tree__row--off td {

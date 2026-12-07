@@ -276,11 +276,11 @@ lb_slice ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
 {
   linuxdvb_frontend_t *lfe = lb->lb_lfe;
   linuxdvb_blindscan_path_t st = { 0 };
-  uint32_t ifreq, fref, ifl, ifh;
+  uint32_t ifreq, fref, ifl, ifh, fmin = 0, fmax = 0;
   int64_t a, b;
   double *f, *l;
   long n, i, k;
-  int dir, w;
+  int dir, w, range;
 
   /* (what the path waits for - an RF input still busy, the command of a
    * polarizer and the time it tells - is waited without global_lock) */
@@ -305,6 +305,8 @@ lb_slice ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
    * that is not a whole MHz: a LO correction in kHz) */
   dir = linuxdvb_satconf_blindscan_ele_dir(lb->lb_lse, ref, vertical);
   fref = linuxdvb_satconf_blindscan_ele_ref(lb->lb_lse, ref, vertical);
+  /* (what the tuner tunes: asked with global_lock, as a tune reads it) */
+  range = linuxdvb_frontend_range(lfe, &fmin, &fmax);
   tvh_mutex_unlock(&global_lock);
   a = (int64_t)ifreq + dir * ((int64_t)lo - ref);
   b = (int64_t)ifreq + dir * ((int64_t)hi - ref);
@@ -314,6 +316,20 @@ lb_slice ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
   }
   ifl = MIN(a, b);
   ifh = MAX(a, b);
+  /* only what the tuner tunes: a carrier beyond it shows in the spectrum
+   * of the driver, but no tune reaches it */
+  {
+    if (range) {
+      if (ifl < fmin)
+        ifl = fmin;
+      if (ifh > fmax)
+        ifh = fmax;
+      if (ifl >= ifh) {
+        lb_fail(lb, "%u to %u kHz: not at the tuner (it tunes %u to %u kHz)", lo, hi, fmin, fmax);
+        return -1;
+      }
+    }
+  }
   /* (the driver gives no more points than asked for, the rest is cut:
    * a single band LNB over a wide range) */
   if ((ifh - ifl) / BS_RESOLUTION >= BS_POINTS) {

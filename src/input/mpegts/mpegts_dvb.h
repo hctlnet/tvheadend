@@ -84,6 +84,13 @@ typedef struct dvb_mux
   int            lm_frames_refuted;
 
   /*
+   * A transponder of input streams made at the load, when its network had
+   * no tuners yet to tell whether one gives BBFrames: decided when they are
+   * there (dvb_network_isi_tuners_known(), not saved)
+   */
+  int            lm_frames_undecided;
+
+  /*
    * A mux of an SDR network is a carrier - an FM or AM station at its
    * frequency, a DAB block - or, this set, a window of the spectrum: what a
    * radio is tuned to and delivers the samples of. The carriers in a window
@@ -116,15 +123,28 @@ typedef struct dvb_mux
    * DVB-S: the present tuning parameters locked at lm_tuning_ok
    * (lm_tuning_ok_key: dvb_mux_tuning_key() of them then; lm_tuning_ok_src:
    * DVB_MUX_TUNING_LOCKED, or DVB_MUX_TUNING_READ when they were read from
-   * the demodulator); scans with them failed from lm_tuning_failed_first
-   * to lm_tuning_failed (not saved). The NIT does not change trusted
-   * parameters (dvb_mux_tuning_trusted)
+   * the demodulator); tunes with them failed from lm_tuning_failed_first
+   * to lm_tuning_failed. The NIT does not change trusted parameters
+   * (dvb_mux_tuning_trusted). lm_tuning_ok_saved: the lm_tuning_ok of
+   * the configuration saved last (not saved itself)
    */
   time_t   lm_tuning_ok;
   uint32_t lm_tuning_ok_key;
   int      lm_tuning_ok_src;
   time_t   lm_tuning_failed_first;
   time_t   lm_tuning_failed;
+  time_t   lm_tuning_ok_saved;
+
+  /*
+   * DVB-S: the orbital position its own entry in the NIT actual gives
+   * (lm_nit_pos_read: one was read since the start), and the timer that
+   * looks after a scan whether the mux is a transponder of a neighbouring
+   * satellite (dvb_network_twin_*) - outside the table callbacks, as that
+   * may set it to ignored
+   */
+  int       lm_nit_pos_read;
+  int       lm_nit_pos;
+  mtimer_t  lm_twin_timer;
 
   /*
    * Frequencies for Mapping
@@ -196,6 +216,10 @@ dvb_network_t *dvb_network_create0
 
 dvb_mux_t *dvb_network_find_mux
   ( dvb_network_t *ln, dvb_mux_conf_t *dmc, uint32_t onid, uint32_t tsid, int check, int approx_match );
+dvb_mux_t *dvb_network_find_mux_existing ( dvb_network_t *ln, dvb_mux_conf_t *dmc );
+/* a mux of the network whose carrier overlaps the one at dmc (DVB-S), of
+ * any state; NULL: none */
+dvb_mux_t *dvb_network_carrier_at ( dvb_network_t *ln, const dvb_mux_conf_t *dmc );
 
 const idclass_t *dvb_network_mux_class(mpegts_network_t *mn);
 
@@ -206,7 +230,21 @@ const idclass_t *dvb_network_mux_class(mpegts_network_t *mn);
 mpegts_mux_t *dvb_network_create_isi_mux
   ( mpegts_network_t *mn, void *origin, uint32_t onid, uint32_t tsid,
     dvb_mux_conf_t *dmc, int force, int ts );
+/* mm is a transponder of input streams, it has no TS of its own (tuned for
+ * its BBFrames, or an input stream of it is a sub-mux) */
+int dvb_network_isi_is_transponder ( mpegts_mux_t *mm );
+/* the tuners are there: the transponders made at the load are tuned for
+ * their BBFrames where a tuner of their network gives them */
+void dvb_network_isi_tuners_known ( void );
 int dvb_network_get_orbital_pos(mpegts_network_t *mn);
+
+/* transponders of a neighbouring satellite (a dish that receives it too):
+ * the NIT entry of the mux itself (1: it gives another position than that
+ * of the network - nothing of it goes into the mux), and the look after a
+ * scan that ended well */
+int dvb_network_twin_nit(mpegts_mux_t *mm, uint16_t onid, uint16_t tsid,
+                         const uint8_t *ptr, int len);
+void dvb_network_twin_scan_done(mpegts_mux_t *mm);
 
 void dvb_network_scanfile_set ( dvb_network_t *ln, const char *id );
 
@@ -242,6 +280,25 @@ dvb_mux_t *dvb_mux_create0
 /* an input stream tuned directly: the tuning of its transponder now, with
  * its own stream id (nothing for other muxes) */
 void dvb_mux_isi_follow ( mpegts_mux_t *mm );
+int  dvb_mux_isi_own_tuning ( const dvb_mux_t *lm );
+
+/* a mux a tuner tunes with the mux's own parameters: one at the top, or an
+ * input stream a tuner selects itself (one taken out of the BBFrames of
+ * its transponder has no tune of its own, nor has another sub-mux). Its
+ * locks confirm its tuning and its failed tunes count against it */
+static inline int dvb_mux_own_tune ( const mpegts_mux_t *mm )
+  { return !mpegts_mux_is_submux(mm) || mpegts_submux_isi(mm) >= 0; }
+
+/* what an input stream has from the tuning of its transponder: where the
+ * carrier is and how the stream is found on it. FEC, modulation and the
+ * delivery system are each stream's own (VCM, ACM) */
+#define ISI_RETUNE_FREQ    0x01
+#define ISI_RETUNE_RATE    0x02
+#define ISI_RETUNE_PLS     0x04
+#define ISI_RETUNE_PILOT   0x08
+#define ISI_RETUNE_ROLLOFF 0x10
+#define ISI_RETUNE_ALL     0x1f
+void dvb_mux_isi_take ( dvb_mux_conf_t *s, const dvb_mux_conf_t *t, int what );
 
 /*
  * SDR networks: the muxes are the carriers; the windows of the spectrum a

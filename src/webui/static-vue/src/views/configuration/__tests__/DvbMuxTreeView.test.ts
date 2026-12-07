@@ -236,9 +236,12 @@ function calls(ep: string): Row[] {
   return stubs.apiMock.mock.calls.filter((c) => c[0] === ep).map((c) => (c[1] ?? {}) as Row)
 }
 
-async function mountTree(s: FakeServer = server()) {
+async function mountTree(s: FakeServer = server(), attach = false) {
   serve(s)
-  const w = mount(DvbMuxTreeView, { global: { plugins: [PrimeVue], directives: { tooltip: {} } } })
+  const w = mount(DvbMuxTreeView, {
+    global: { plugins: [PrimeVue], directives: { tooltip: {} } },
+    ...(attach ? { attachTo: document.body } : {}),
+  })
   await flushPromises()
   return w
 }
@@ -356,7 +359,8 @@ describe('DvbMuxTreeView sub-muxes', () => {
     expect(shows(w, 'ISI 14')).toBe(true)
     expect(w.find('.mux-tree__count').text()).toContain('2 networks, 5 muxes loaded')
     await button(w, 'Collapse all').trigger('click')
-    expect(rowTexts(w)).toHaveLength(2)
+    /* the groups stay open: their networks are there, closed */
+    expect(rowTexts(w)).toHaveLength(4)
   })
 })
 
@@ -386,7 +390,7 @@ describe('DvbMuxTreeView groups and finds', () => {
     expect(riks.find('.mux-tree__address').text()).toBe('239.199.2.1:1234')
     expect(riks.find('.mux-tree__address').attributes('title')).toBe('gse stream=171 / dab-edi 239.199.2.1:1234')
     expect(riks.find('.mux-tree__type').text()).toBe('DAB ensemble in UDP (EDI)')
-    expect(riks.attributes('aria-level')).toBe('4')
+    expect(riks.attributes('aria-level')).toBe('5')
     /* the transponder counts the ensembles, not the group */
     expect(w.find('.mux-tree__count').text()).toContain('5 muxes loaded')
   })
@@ -478,10 +482,10 @@ describe('DvbMuxTreeView T2-MI and carrier services', () => {
     expect(texts[i + 1]).toMatch(/^T2MI 4096/)
     expect(texts[i + 2]).toMatch(/^T2MI 4097/)
     expect(texts[i + 3]).toMatch(/^Info/)
-    expect(rowOf(w, 'Info').attributes('aria-level')).toBe('3')
+    expect(rowOf(w, 'Info').attributes('aria-level')).toBe('4')
     const a = rowOf(w, 'T2MI 4096')
     expect(a.classes()).not.toContain('mux-tree__row--virtual')
-    expect(a.attributes('aria-level')).toBe('3')
+    expect(a.attributes('aria-level')).toBe('4')
     expect(a.find('.mux-tree__type').text()).toBe('T2-MI · TS in BBFrames')
     expect(a.find('.mux-tree__address').text()).toBe('PID 4096')
     expect(a.find('.mux-tree__address').attributes('title')).toBe('t2mi pid=4096 / bbf-ts')
@@ -492,7 +496,7 @@ describe('DvbMuxTreeView T2-MI and carrier services', () => {
     /* its services directly below it */
     await expand(w, 'T2MI 4096')
     expect(texts.length + 1).toBe(rowTexts(w).length)
-    expect(rowOf(w, 'Rai 1').attributes('aria-level')).toBe('4')
+    expect(rowOf(w, 'Rai 1').attributes('aria-level')).toBe('5')
   })
 
   it('shows the SID of the carrier service in the SID column of the sub-mux, its CA systems in the CA column', async () => {
@@ -663,7 +667,7 @@ describe('DvbMuxTreeView stations and ensembles of a radio', () => {
     /* the services of the network load for the names of its stations */
     expect(calls('mpegts/service/grid').length).toBeGreaterThan(0)
     const row = rowOf(w, 'OE 3')
-    expect(row.attributes('aria-level')).toBe('2')
+    expect(row.attributes('aria-level')).toBe('3')
     expect(row.find('button.mux-tree__toggle').exists()).toBe(false)
     /* the place in the band first, as every row below a network; what is there behind it */
     expect(row.find('.mux-tree__name').text()).toMatch(/^88\.8 MHz\s*OE 3\s*stereo$/)
@@ -730,7 +734,7 @@ describe('DvbMuxTreeView stations and ensembles of a radio', () => {
     await expand(w, 'DAB+ Austria')
     expect(rowOf(w, 'ENERGY').find('.mux-tree__sid').text()).toBe('44113')
     expect(rowOf(w, 'ENERGY').find('.mux-tree__tsid').exists()).toBe(false)
-    expect(rowOf(w, 'ENERGY').attributes('aria-level')).toBe('3')
+    expect(rowOf(w, 'ENERGY').attributes('aria-level')).toBe('4')
   })
 
   it('shows the SID of the service an ensemble is carried in and its ensemble id each in its column', async () => {
@@ -1330,6 +1334,15 @@ describe('DvbMuxTreeView Hide', () => {
     expect(asked.length).toBeGreaterThan(0)
     expect(asked[asked.length - 1].hidemode).toBe('all')
   })
+
+  it('asks the search without the services of ignored muxes while they are hidden', async () => {
+    const w = await mountTree()
+    await hide(w, 'ignored')
+    await searchServiceNames(w, 'erste')
+    const asked = calls('mpegts/service/grid').filter((c) => JSON.stringify(c.filter).includes('svcname'))
+    expect(asked.length).toBeGreaterThan(0)
+    expect(asked[asked.length - 1].hidemode).toBe('ignored')
+  })
 })
 
 /* choose which services the tree shows by their age */
@@ -1563,7 +1576,7 @@ describe('DvbMuxTreeView IPTV muxes', () => {
     expect(row.find('.mux-tree__type').text()).toBe('TS')
     expect(row.find('.mux-tree__sid').text()).toBe('')
     await expand(w, 'Feed')
-    expect(rowOf(w, 'Feed A').attributes('aria-level')).toBe('3')
+    expect(rowOf(w, 'Feed A').attributes('aria-level')).toBe('4')
     expect(rowOf(w, 'Feed B').find('.mux-tree__sid').text()).toBe('102')
   })
 })
@@ -1756,7 +1769,7 @@ describe('DvbMuxTreeView services', () => {
     expect(data.text()).toBe('Other')
     expect(data.attributes('title')).toBe('By its SDT: Radio — its PMT lists: PES private data (0x06)')
     expect(rowOf(w, 'NRJ').find('.mux-tree__type').text()).toBe('Radio')
-    expect(rowOf(w, 'Carousel').find('.mux-tree__type').text()).toBe('Data')
+    expect(rowOf(w, 'Carousel').find('.mux-tree__type').text()).toBe('DSM-CC')
     const svcList = String(calls('mpegts/service/grid')[0].list).split(',')
     expect(svcList).toEqual(expect.arrayContaining(['svcname', 'sid', 'multiplex_uuid', 'network', 'streams']))
     /* a field of fork main that ng's services do not have */
@@ -1807,11 +1820,12 @@ describe('DvbMuxTreeView services', () => {
     const w = await mountTree(s)
     await searchServiceNames(w, 'stray')
     const texts = rowTexts(w)
-    expect(texts).toHaveLength(3)
-    expect(texts[0]).toMatch(/^Astra/)
-    expect(texts[1]).toMatch(/^12226V/)
-    expect(texts[2]).toMatch(/^Stray/)
-    expect(rowOf(w, 'Stray').attributes('aria-level')).toBe('3')
+    expect(texts).toHaveLength(4)
+    expect(texts[0]).toMatch(/^DVB/)
+    expect(texts[1]).toMatch(/^Astra/)
+    expect(texts[2]).toMatch(/^12226V/)
+    expect(texts[3]).toMatch(/^Stray/)
+    expect(rowOf(w, 'Stray').attributes('aria-level')).toBe('4')
   })
 
   it('finds the services of a network with ( ) in its name', async () => {
@@ -2841,10 +2855,10 @@ describe('DvbMuxTreeView keyboard', () => {
     await expand(w, 'Astra (1)')
     expect(w.find('table').attributes('role')).toBe('treegrid')
     const net = rowOf(w, 'Astra (1)')
-    expect(net.attributes('aria-level')).toBe('1')
+    expect(net.attributes('aria-level')).toBe('2')
     expect(net.attributes('aria-expanded')).toBe('true')
     const mux = rowOf(w, '11494H')
-    expect(mux.attributes('aria-level')).toBe('2')
+    expect(mux.attributes('aria-level')).toBe('3')
     expect(mux.attributes('aria-expanded')).toBe('false')
     expect(mux.attributes('aria-selected')).toBe('false')
     await mux.trigger('click')
@@ -2868,6 +2882,68 @@ describe('DvbMuxTreeView keyboard', () => {
     expect(stubs.captured.editor.uuid).toBe('m1')
     /* Left: back to the network row */
     await table.trigger('keydown', { key: 'ArrowLeft' })
+    expect(table.attributes('aria-activedescendant')).toBe('mux-tree-row-n1')
+  })
+
+  it('goes on from the row of a button that has the focus (Play), the keys that move in the tree', async () => {
+    const w = await mountTree(server(), true)
+    const table = w.find('table')
+    await table.trigger('focus')
+    await table.trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    /* the focus on a button of the mux row (after a click on Play): that row is the active one */
+    const btn = rowOf(w, '11494H').find('button.mux-tree__scan')
+    await btn.trigger('focusin')
+    expect(table.attributes('aria-activedescendant')).toBe('mux-tree-row-m1')
+    /* Up from the button: the tree moves and takes the focus; Space stays the button's */
+    await btn.trigger('keydown', { key: 'ArrowUp' })
+    expect(table.attributes('aria-activedescendant')).toBe('mux-tree-row-n1')
+    expect(document.activeElement).toBe(table.element)
+    await btn.trigger('keydown', { key: ' ' })
+    expect(rowOf(w, '11494H').attributes('aria-selected')).toBe('false')
+  })
+})
+
+describe('DvbMuxTreeView groups of networks', () => {
+  it('groups the networks by their kind: DVB, IPTV, SDR, each with how many it shows', async () => {
+    const s = server()
+    s.networks.push({ uuid: 'n3', class: 'dvb_network_sdr', networkname: 'Radio', num_mux: 0, num_svc: 0, num_chn: 0 })
+    s.networks.push({ uuid: 'n4', class: 'dvb_network_dvbt', networkname: 'Terrestrial', num_mux: 0, num_svc: 0, num_chn: 0 })
+    const w = await mountTree(s)
+    expect(rowTexts(w).map((r) => r.replace(/ \(\d+\).*/, ''))).toEqual([
+      'DVB', 'Astra', 'Terrestrial', 'IPTV', 'IPTV Automatic Network', 'SDR', 'Radio',
+    ])
+    expect(rowOf(w, 'DVB (2)').classes()).toContain('mux-tree__row--group')
+    expect(rowOf(w, 'DVB (2)').attributes('aria-level')).toBe('1')
+    expect(rowOf(w, 'Radio').attributes('aria-level')).toBe('2')
+    /* a group has no box to select and none to enable */
+    expect(rowOf(w, 'DVB (2)').findAll('input')).toHaveLength(0)
+  })
+
+  it('closes a group by its toggle and by Left from a network in it', async () => {
+    const w = await mountTree()
+    await rowOf(w, 'DVB (1)').find('button.mux-tree__toggle').trigger('click')
+    expect(shows(w, 'Astra')).toBe(false)
+    expect(shows(w, 'IPTV Automatic Network')).toBe(true)
+    await rowOf(w, 'DVB (1)').find('button.mux-tree__toggle').trigger('click')
+    const table = w.find('table')
+    await table.trigger('focus')
+    expect(table.attributes('aria-activedescendant')).toBe('mux-tree-row-n1')
+    /* Left on a closed network: up to its group; again: the group closes */
+    await table.trigger('keydown', { key: 'ArrowLeft' })
+    expect(table.attributes('aria-activedescendant')).toBe('mux-tree-row-group%3Advb')
+    await table.trigger('keydown', { key: 'ArrowLeft' })
+    expect(shows(w, 'Astra')).toBe(false)
+    /* Expand all opens it again */
+    await button(w, 'Expand all').trigger('click')
+    await flushPromises()
+    expect(shows(w, 'Astra')).toBe(true)
+  })
+
+  it('has the focus as it opens, the first network its active row', async () => {
+    const w = await mountTree(server(), true)
+    const table = w.find('table')
+    expect(document.activeElement).toBe(table.element)
     expect(table.attributes('aria-activedescendant')).toBe('mux-tree-row-n1')
   })
 })
@@ -2989,7 +3065,7 @@ describe('DvbMuxTreeView add a sub-mux', () => {
     ])
     expect(shows(w, 'NRK Riks')).toBe(true)
     const riks = w.findAll('tbody tr').find((tr) => tr.text().trim().startsWith('Riks'))
-    expect(riks?.attributes('aria-level')).toBe('4')
+    expect(riks?.attributes('aria-level')).toBe('5')
     expect(riks?.classes()).toContain('mux-tree__row--active')
   })
 

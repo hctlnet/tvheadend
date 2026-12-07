@@ -207,6 +207,7 @@ static inline elementary_stream_t *elementary_stream_find
       return set->set_last_es;
   }
 elementary_stream_t *elementary_stream_find_parent(elementary_set_t *set, int pid, int parent_pid);
+void elementary_stream_make_nicename(elementary_stream_t *st, const char *nicename);
 elementary_stream_t *elementary_stream_type_modify
   (elementary_set_t *set, int pid, streaming_component_type_t type);
 void elementary_stream_type_destroy

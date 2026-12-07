@@ -247,8 +247,13 @@ mpegts_mux_instance_start
   mpegts_mux_update_nice_name(mm);
 
   /* Dead service check */
-  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
     s->s_dvb_check_seen = s->s_dvb_last_seen;
+    s->s_dvb_own_listed = 0;
+  }
+  mm->mm_own_tables = 0;
+  mm->mm_own_pat_ver = mm->mm_own_sdt_ver = -1;
+  mm->mm_sdt_cand_tsid = mm->mm_sdt_alias_tsid = MPEGTS_TSID_NONE;
 
   mm->mm_tsid_checks = 0;
 
@@ -399,11 +404,57 @@ mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len )
     *buf = '\0';
 }
 
+char *
+mpegts_submux_chain_canon ( const char *text )
+{
+  return strdup(text ?: "");
+}
+
+int
+mpegts_submux_chain_same ( const char *a, const char *b )
+{
+  return a && b && !strcmp(a, b);
+}
+
 void
 mpegts_submux_create_instance ( mpegts_mux_t *mm )
 {
 }
+
+/* (no stages: no service of the parent carries it, it is called by its
+ * chain) */
+uint16_t
+mpegts_submux_chain_new ( mpegts_mux_t *sub )
+{
+  mpegts_mux_update_names(sub);
+  return 0;
+}
 #endif
+
+/* (a mux that names itself as its parent has none: a walk up ends) */
+mpegts_mux_t *
+mpegts_submux_parent ( const mpegts_mux_t *mm )
+{
+  mpegts_mux_t *p = mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
+  return p == mm ? NULL : p;
+}
+
+/* (the muxes of its network: a mux is in the network of the mux it is in) */
+mpegts_mux_t *
+mpegts_submux_child ( const mpegts_mux_t *parent, const mpegts_mux_t *prev )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  if (parent->mm_network == NULL)
+    return NULL;
+  idnode_uuid_as_str(&parent->mm_id, ubuf);
+  for (sub = prev ? LIST_NEXT(prev, mm_network_link) : LIST_FIRST(&parent->mm_network->mn_muxes);
+       sub != NULL; sub = LIST_NEXT(sub, mm_network_link))
+    if (sub != parent && sub->mm_sub_parent && !strcmp(sub->mm_sub_parent, ubuf))
+      return sub;
+  return NULL;
+}
 
 /* the name of a mux: what its class makes of its tuning; of a sub-mux the
  * name of that (the tuning of its transponder), what the sub-muxes it is in
@@ -425,7 +476,7 @@ mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
   else
     *buf = '\0';
   for (m = mm; m && mpegts_mux_is_submux(m) && i < MPEGTS_MUX_NAME_DEPTH; m = parent) {
-    parent = m->mm_sub_parent ? mpegts_mux_find(m->mm_sub_parent) : NULL;
+    parent = mpegts_submux_parent(m);
     /* (what a radio receives in one of its windows is a carrier at its own
      * frequency: that is its name - the window is no mux anyone sees) */
     if (parent && parent->mm_hidden)
@@ -484,6 +535,18 @@ mpegts_mux_class_get_sub_info ( void *ptr )
   *buf = '\0';
   if (mm)
     mpegts_submux_info(mm, buf, sizeof(buf));
+  return &s;
+}
+
+static const void *
+mpegts_mux_class_get_sub_content ( void *ptr )
+{
+  static char buf[64], *s = buf;
+  mpegts_mux_t *mm = ptr;
+
+  *buf = '\0';
+  if (mm)
+    mpegts_submux_content(mm, buf, sizeof(buf));
   return &s;
 }
 
@@ -557,10 +620,109 @@ mpegts_mux_class_parent_set ( void *o, const void *v )
                mm->mm_nicename ?: "mux", s);
       return 0;
     }
-    p = p->mm_sub_parent ? mpegts_mux_find(p->mm_sub_parent) : NULL;
+    p = mpegts_submux_parent(p);
   }
   free(mm->mm_sub_parent);
   mm->mm_sub_parent = s ? strdup(s) : NULL;
+  return 1;
+}
+
+/* whether an address of the chain holds a key ("biss=<key>", which a stage
+ * descrambles a PID with outside tvheadend). Not taken in a chain: here the
+ * CA client gives the keys and the service of the parent descrambles the
+ * PIDs (a scrambled packet never reaches the first stage), and the chain is
+ * kept in the configuration and told in the log as it is: a key is left out
+ * (mpegts_submux_chain_no_key). (Here, not in mpegts_submux.c: the setter
+ * of the chain keeps to it in a build without the stages too) */
+int
+mpegts_submux_chain_has_key ( const char *text )
+{
+  const char *p = text;
+
+  while (p && (p = strstr(p, "biss=")) != NULL) {
+    if (p == text || p[-1] == ' ' || p[-1] == ';' || p[-1] == '\t')
+      return 1;
+    p += 5;
+  }
+  return 0;
+}
+
+/* the chain without its keys: each field "biss=<key>" of an address goes,
+ * with the ";" before it (or after it, as the first field) */
+char *
+mpegts_submux_chain_no_key ( const char *text )
+{
+  const char *p = text ?: "", *f, *e;
+  size_t o = 0;
+  char *s = malloc(strlen(p) + 1);
+
+  if (s == NULL)
+    return NULL;
+  while ((f = strstr(p, "biss=")) != NULL) {
+    if (f != text && f[-1] != ' ' && f[-1] != ';' && f[-1] != '\t') {
+      memcpy(s + o, p, f + 5 - p);
+      o += f + 5 - p;
+      p = f + 5;
+      continue;
+    }
+    for (e = f + 5; *e && *e != ';' && *e != ' ' && *e != '\t' && *e != '/'; e++);
+    memcpy(s + o, p, f - p);
+    o += f - p;
+    if (o > 0 && s[o - 1] == ';')
+      o--;                      /* "pid=8001;biss=..." */
+    else if (*e == ';')
+      e++;                      /* "biss=...;pid=8001" */
+    p = e;
+  }
+  strcpy(s + o, p);
+  return s;
+}
+
+/* the chain of a sub-mux in the one spelling the probe writes and finds
+ * again: "mpe pid=3000/udp-ts 239.1.2.3:1234" by hand would else be a
+ * second sub-mux next to the "mpe pid=3000 / udp-ts 239.1.2.3:1234" of a
+ * scan. (Whether its stages fit is told where it starts: at the load of
+ * the configuration its parent and the plugins may not be there yet) */
+static int
+mpegts_mux_class_chain_set ( void *o, const void *v )
+{
+  mpegts_mux_t *mm = o;
+  char *s, *k = NULL;
+
+  /* a key is not kept, nor told in the log (the chain is not named). Given
+   * by hand the chain is refused, as the API that makes a sub-mux refuses
+   * it: the sub-mux goes on as it is. As the configuration is loaded it is
+   * left out, and the sub-mux stays a sub-mux, switched off (create0 does
+   * it, whatever order the fields load in) and saved without it */
+  if (mpegts_submux_chain_has_key(v)) {
+    if (!mm->mm_in_load) {
+      tvhwarn(LS_DECAP, "%s - a chain with a key is not taken (the CA client gives the keys, "
+              "the service of the parent descrambles its PIDs)", mm->mm_nicename ?: "");
+      return 0;
+    }
+    tvhwarn(LS_DECAP, "%s - a key in the chain is not taken (the CA client gives the keys, "
+            "the service of the parent descrambles its PIDs): left out, the sub-mux is "
+            "switched off", mm->mm_nicename ?: "");
+    if ((k = mpegts_submux_chain_no_key(v)) == NULL)
+      return 0;
+    v = k;
+    mm->mm_sub_key_left = 1;
+  }
+  s = mpegts_submux_chain_canon(v);
+  free(k);
+  if (s == NULL || strcmp(s, mm->mm_sub_chain ?: "") == 0) {
+    free(s);
+    return 0;
+  }
+  /* (a chain changed, not the first one of the load: the service it is
+   * carried in and its name follow) */
+  k = mm->mm_sub_chain;
+  mm->mm_sub_chain = s;
+  if (k) {
+    free(k);
+    if (mm->mm_sub_parent)
+      mpegts_submux_chain_new(mm);
+  }
   return 1;
 }
 
@@ -639,8 +801,23 @@ mpegts_mux_class_enabled_notify ( void *p, const char *lang )
     if (mm->mm_enabled == MM_IGNORE) {
       mpegts_mux_do_stop(mm, 1);
       mm->mm_scan_result = MM_SCAN_IGNORE;
+      /* what its probe found is of a transponder that is not here (the twin
+       * of one of the satellite beside): it goes - a disabled mux keeps it */
+      htsmsg_destroy(mm->mm_probe_finds);
+      mm->mm_probe_finds = NULL;
+      mm->mm_probe_fresh = 0;
     }
   }
+}
+
+void
+mpegts_mux_ignore ( mpegts_mux_t *mm )
+{
+  if (mm->mm_enabled == MM_IGNORE)
+    return;
+  mm->mm_enabled = MM_IGNORE;
+  mpegts_mux_class_enabled_notify(mm, NULL);
+  idnode_changed(&mm->mm_id);
 }
 
 static htsmsg_t *
@@ -749,7 +926,10 @@ const idclass_t mpegts_mux_class =
       .desc     = N_("The service of the parent mux (its SID) the PIDs "
                      "of a sub-mux are streams of. They are taken through "
                      "that service then - descrambled, where it is "
-                     "scrambled. 0: the PIDs are taken as they are."),
+                     "scrambled. A scan sets it for a sub-mux it finds, "
+                     "and a sub-mux made by hand gets it too: the one "
+                     "service whose PMT lists the PIDs of its first "
+                     "stage. 0: the PIDs are taken as they are."),
       .off      = offsetof(mpegts_mux_t, mm_sub_service),
       .opts     = PO_EXPERT,
     },
@@ -761,8 +941,12 @@ const idclass_t mpegts_mux_class =
                      "from the stream of its parent: the stages and their "
                      "addresses in it, \"stage address / stage address\" - "
                      "for example \"bbf-ts stream=5\" or \"mpe pid=3000 / "
-                     "udp-ts 239.1.2.3:1234\". Empty: no sub-mux."),
+                     "udp-ts 239.1.2.3:1234\". Empty: no sub-mux. A key "
+                     "(\"biss=\") is not taken in a chain: the CA "
+                     "client gives the keys, and the service of the "
+                     "parent descrambles its PIDs."),
       .off      = offsetof(mpegts_mux_t, mm_sub_chain),
+      .set      = mpegts_mux_class_chain_set,
       .opts     = PO_EXPERT,
     },
     {
@@ -775,6 +959,18 @@ const idclass_t mpegts_mux_class =
                      "between. It is part of the name of the sub-mux; a "
                      "scan sets it."),
       .off      = offsetof(mpegts_mux_t, mm_sub_label),
+      .opts     = PO_EXPERT,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "sub_given",
+      .name     = N_("Name given"),
+      .desc     = N_("The name the mux a sub-mux is in gives it beside its "
+                     "stream (a session announcement, as a table of a "
+                     "transport stream names its services). The sub-mux is "
+                     "called so, and the service of a stream that names "
+                     "nothing itself. A scan of the mux sets it."),
+      .off      = offsetof(mpegts_mux_t, mm_sub_given),
       .opts     = PO_EXPERT,
     },
 #if ENABLE_DECAP
@@ -810,6 +1006,18 @@ const idclass_t mpegts_mux_class =
     },
     {
       .type     = PT_STR,
+      .id       = "sub_content",
+      .name     = N_("Carries for the most part"),
+      .desc     = N_("What more than half of what a sub-mux carries is, "
+                     "by the last scan of its parent, as one word "
+                     "(\"tellicast\", \"rtp\"), or \"dvb-nip\" for a "
+                     "DVB-NIP stream (it has the announcement channel); "
+                     "empty when that is not known."),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT | PO_HIDDEN,
+      .get      = mpegts_mux_class_get_sub_content,
+    },
+    {
+      .type     = PT_STR,
       .id       = "stream_kind",
       .name     = N_("Gives its stages"),
       .desc     = N_("What the stages of the sub-muxes of this mux take: "
@@ -826,8 +1034,10 @@ const idclass_t mpegts_mux_class =
                      "no sub-mux of its own - an input stream or a PID "
                      "that carries IP, no transport stream, or a stream "
                      "that was told but nothing installed decodes: a line "
-                     "each, with the chain, the label and what it carries, "
-                     "separated by tabs."),
+                     "each, with the chain, the label, what it carries, the "
+                     "service it is in and what it carries for the most "
+                     "part, separated by tabs (the last two may be left "
+                     "out)."),
       .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT | PO_HIDDEN,
       .get      = mpegts_mux_class_get_found_streams,
     },
@@ -871,6 +1081,15 @@ const idclass_t mpegts_mux_class =
       .desc     = N_("The provider's network ID."),
       .opts     = PO_RDONLY | PO_ADVANCED,
       .off      = offsetof(mpegts_mux_t, mm_onid),
+    },
+    {
+      .type     = PT_U32,
+      .id       = "sdt_onid",
+      .name     = N_("Original network ID of its own SDT"),
+      .desc     = N_("The original network ID the SDT of the transport "
+                     "stream itself told when it was read the last time."),
+      .opts     = PO_RDONLY | PO_NOUI,
+      .off      = offsetof(mpegts_mux_t, mm_sdt_onid),
     },
     {
       .type     = PT_U32,
@@ -1087,6 +1306,12 @@ mpegts_mux_do_stop ( mpegts_mux_t *mm, int delconf )
     mmi->tii_delete((tvh_input_instance_t *)mmi);
   }
 
+#if ENABLE_DECAP
+  /* the hold after a probe: the raw subscriber of a timer, which ends
+   * with it (the others belong to their clients, which free them) */
+  mpegts_probe_hold_release(mm);
+#endif
+
   /* Remove raw subscribers */
   while ((ths = LIST_FIRST(&mm->mm_raw_subs))) {
     subscription_unsubscribe(ths, 0);
@@ -1108,6 +1333,7 @@ mpegts_mux_free ( mpegts_mux_t *mm )
   free(mm->mm_sub_parent);
   free(mm->mm_sub_chain);
   free(mm->mm_sub_label);
+  free(mm->mm_sub_given);
   htsmsg_destroy(mm->mm_probe_finds);
   free(mm->mm_nicename);
   free(mm);
@@ -1129,7 +1355,7 @@ mpegts_mux_delete ( mpegts_mux_t *mm, int delconf )
   mpegts_fire_event(mm, ml_mux_delete);
 
 #if ENABLE_DECAP
-  /* what the stages look at in it */
+  /* what the stages look at in it (its hold ends in mpegts_mux_do_stop) */
   mtimer_disarm(&mm->mm_probe_scan_timer);
   mpegts_probe_stop(mm);
 #endif
@@ -1203,6 +1429,7 @@ mpegts_mux_has_subscribers ( mpegts_mux_t *mm, const char *name )
 static void
 mpegts_mux_stop ( mpegts_mux_t *mm, int force, int reason )
 {
+  mpegts_service_t *ms;
   char *s;
   mpegts_mux_instance_t *mmi = mm->mm_active, *mmi2;
   mpegts_input_t *mi = NULL, *mi2;
@@ -1292,6 +1519,13 @@ mpegts_mux_stop ( mpegts_mux_t *mm, int force, int reason )
 
   /* Scanning */
   mpegts_network_scan_mux_cancel(mm, 1);
+
+  /* the names its SDT gave while it ran (dvb_sdt_mux) */
+  LIST_FOREACH(ms, &mm->mm_services, s_dvb_mux_link)
+    if (ms->s_dvb_name_unsaved) {
+      ms->s_dvb_name_unsaved = 0;
+      idnode_changed(&ms->s_id);
+    }
 
   /* Events */
   mpegts_fire_event1(mm, ml_mux_stop, reason);
@@ -1462,11 +1696,90 @@ mpegts_mux_close_table ( mpegts_mux_t *mm, mpegts_table_t *mt )
  * Scanning
  * *************************************************************************/
 
+/*
+ * The services the transport stream of the mux lists no more. A tune that
+ * read the PAT and the SDT of the stream itself whole knows what the stream
+ * has: a service neither of them lists is gone - or was never there. By the
+ * option of its network it is deleted, or disabled as missing (and enabled
+ * again when the stream lists it again). A service in the SDT only stays: a
+ * channel that is on air at times is in the PAT only then.
+ *
+ * Nothing is concluded from a tune in which the stream told another TSID or
+ * ONID than it did the last time: that may be another transponder than the
+ * one meant (a switch that did not turn, a neighbour). A service whose automatic
+ * checking is off is left alone, as by the rule of the time last seen.
+ *
+ * And the other way round: a service the PAT or the SDT of this tune lists
+ * is not missing. One that was disabled as missing is enabled again, and it
+ * counts as seen for the rule by the time. The SDT and a PMT with audio or
+ * video did that already - a data service that only the PAT lists had
+ * nothing that did, and was disabled as "missing in PAT/SDT" at its first
+ * scan.
+ *
+ * 1: the tables told what there is (the rule by the time is not needed).
+ */
+static int
+mpegts_mux_scan_unlisted ( mpegts_mux_t *mm )
+{
+  mpegts_service_t *s;
+#if ENABLE_MPEGTS_DVB
+  const int whole = MM_OWN_PAT | MM_OWN_SDT;
+  mpegts_network_t *mn = mm->mm_network;
+  mpegts_service_t *snext;
+#endif
+
+  if (!(mm->mm_own_tables & MM_OWN_CHANGED))
+    LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+      if (s->s_dvb_own_listed)
+        mpegts_service_autoenable(s, "PAT/SDT");
+
+#if ENABLE_MPEGTS_DVB
+  if (!idnode_is_instance(&mn->mn_id, &dvb_network_class))
+    return 0;
+  if ((mm->mm_own_tables & whole) != whole)
+    return 0;
+  if (mm->mm_own_tables & MM_OWN_CHANGED) {
+    tvhinfo(LS_MPEGTS, "%s - its transport stream tells another TSID or ONID than before: "
+            "the services it does not list are left as they are this time", mm->mm_nicename);
+    return 0;
+  }
+  for (s = LIST_FIRST(&mm->mm_services); s; s = snext) {
+    const int listed = MS_LISTED_NONE + (s->s_dvb_own_listed & (MM_OWN_PAT | MM_OWN_SDT));
+    snext = LIST_NEXT(s, s_dvb_mux_link);
+    /* (where it stood is kept with the service: the interface tells one
+     * that is in the SDT only from one that was never looked into) */
+    if (s->s_dvb_listed != listed) {
+      s->s_dvb_listed = listed;
+      idnode_changed(&s->s_id);
+    }
+    if (s->s_dvb_own_listed || s->s_auto == SERVICE_AUTO_OFF)
+      continue;
+    if (mn->mn_unlisted == MN_UNLISTED_DISABLE) {
+      if (!s->s_enabled)
+        continue;
+      tvhinfo(LS_MPEGTS, "disabling service %s [sid %04X/%d] (missing in PAT/SDT)",
+              s->s_nicename ?: "<unknown>", service_id16(s), service_id16(s));
+      service_set_enabled((service_t *)s, 0, SERVICE_AUTO_PAT_MISSING);
+    } else {
+      tvhinfo(LS_MPEGTS, "deleting service %s [sid %04X/%d] (neither the PAT nor the SDT of its transport stream lists it)",
+              s->s_nicename ?: "<unknown>", service_id16(s), service_id16(s));
+      service_destroy((service_t *)s, 1);
+    }
+  }
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 static void
 mpegts_mux_scan_service_check ( mpegts_mux_t *mm )
 {
   mpegts_service_t *s, *snext;
   time_t last_seen;
+
+  if (mpegts_mux_scan_unlisted(mm))
+    return;
 
   /*
    * Disable "not seen" services. It's quite easy algorithm which
@@ -1528,6 +1841,8 @@ mpegts_mux_scan_done ( mpegts_mux_t *mm, const char *buf, int res )
     if (incomplete > 0 && total > incomplete && incomplete <= 3) {
       tvhinfo(LS_MPEGTS, "%s - scan complete (partial - %d/%d tables)", buf, incomplete, total);
       mpegts_network_scan_mux_partial(mm);
+      /* (the PAT and the SDT of the stream itself may be whole all the same) */
+      mpegts_mux_scan_unlisted(mm);
     } else {
       tvhwarn(LS_MPEGTS, "%s - scan timed out (%d/%d tables)", buf, incomplete, total);
       mpegts_network_scan_mux_fail(mm);
@@ -1540,6 +1855,43 @@ mpegts_mux_scan_done ( mpegts_mux_t *mm, const char *buf, int res )
     tvhinfo(LS_MPEGTS, "%s - scan no data, failed", buf);
     mpegts_network_scan_mux_fail(mm);
   }
+}
+
+/*
+ * The first lock of the input a scan runs on: the time it was given for a
+ * search of the carrier (a narrow carrier gets much more) is not needed
+ * any more - from now on the tables get what the input gives a scan with a
+ * lock. Only shortened: a scan whose first look is nearer stays as it is.
+ */
+void
+mpegts_mux_scan_locked ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
+  int64_t left, want;
+  int g;
+
+  if (mm->mm_scan_init || !mtimer_armed(&mm->mm_scan_timeout) ||
+      mi == NULL || mi->mi_get_grace_locked == NULL)
+    return;
+  g = mi->mi_get_grace_locked(mi, mm);
+  if (g < 5)
+    g = 5;
+  left = mm->mm_scan_timeout.mti_expire - mclk();
+  want = sec2mono(g);
+  if (left <= want)
+    return;
+  tvhdebug(LS_MPEGTS, "%s - locked: the tables get %d s from now (not %"PRId64" s more)",
+           mm->mm_nicename, g, mono2sec(left));
+  mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, want);
+}
+
+/* the scan looks at its tables now, as when its time is up: whether it
+ * has any - none, and it fails - or waits for more */
+void
+mpegts_mux_scan_check_now ( mpegts_mux_t *mm )
+{
+  if (mtimer_armed(&mm->mm_scan_timeout))
+    mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, 0);
 }
 
 static void
@@ -1640,6 +1992,9 @@ mpegts_mux_create0
   /* Identification */
   mm->mm_onid                = onid;
   mm->mm_tsid                = tsid;
+  mm->mm_sdt_onid            = MPEGTS_ONID_NONE;
+  mm->mm_sdt_cand_tsid       = MPEGTS_TSID_NONE;
+  mm->mm_sdt_alias_tsid      = MPEGTS_TSID_NONE;
 
   /* Add to network */
   LIST_INSERT_HEAD(&mn->mn_muxes, mm, mm_network_link);
@@ -1675,10 +2030,14 @@ mpegts_mux_create0
   /* Configuration */
   if (conf) {
     htsmsg_t *c;
+    mm->mm_in_load = 1;
     idnode_load(&mm->mm_id, conf);
+    mm->mm_in_load = 0;
+    if (mm->mm_sub_key_left)    /* (whatever order the fields load in) */
+      mm->mm_enabled = MM_DISABLE;
     /* what the stages found in it at the last probe (saved by
      * mpegts_mux_save for every kind of mux) */
-    if ((c = htsmsg_get_list(conf, "probe_finds")) != NULL)
+    if ((c = htsmsg_get_list(conf, "probe_finds")) != NULL && mm->mm_enabled != MM_IGNORE)
       mm->mm_probe_finds = htsmsg_copy(c);
   }
 
@@ -1699,6 +2058,12 @@ mpegts_mux_post_create ( mpegts_mux_t *mm )
 
   mpegts_mux_update_nice_name(mm);
   tvhtrace(LS_MPEGTS, "%s - created", mm->mm_nicename);
+
+  /* saved again without the key its chain held */
+  if (mm->mm_sub_key_left) {
+    mm->mm_sub_key_left = 0;
+    idnode_changed(&mm->mm_id);
+  }
 
   /* Initial scan */
   if (mm->mm_scan_result == MM_SCAN_NONE || !mn->mn_skipinitscan)
@@ -1860,14 +2225,11 @@ static void
 mpegts_mux_update_names_below ( mpegts_mux_t *mm, int depth )
 {
   mpegts_mux_t *sub;
-  char ubuf[UUID_HEX_SIZE];
 
-  if (mm->mm_network == NULL || depth >= MPEGTS_MUX_NAME_DEPTH)
+  if (depth >= MPEGTS_MUX_NAME_DEPTH)
     return;
-  idnode_uuid_as_str(&mm->mm_id, ubuf);
-  LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link) {
-    if (sub == mm || !mpegts_mux_is_submux(sub) || sub->mm_sub_parent == NULL ||
-        strcmp(sub->mm_sub_parent, ubuf))
+  MPEGTS_SUBMUX_FOREACH(sub, mm) {
+    if (!mpegts_mux_is_submux(sub))
       continue;
     mpegts_mux_update_nice_name(sub);
     idnode_changed(&sub->mm_id);
@@ -1943,16 +2305,14 @@ mpegts_mux_find_subscription_by_name
   return NULL;
 }
 
-void
-mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
+static void
+mpegts_mux_grace_extend0 ( mpegts_mux_t *mm, int secs, int depth )
 {
   mpegts_service_t *s;
   th_subscription_t *ths;
+  mpegts_mux_t *sub;
   int64_t left;
 
-  lock_assert(&global_lock);
-  if (secs <= 0)
-    return;
   LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
     service_grace_extend((service_t *)s, secs);
   LIST_FOREACH(ths, &mm->mm_raw_subs, ths_mux_link)
@@ -1963,6 +2323,22 @@ mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
     mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm,
                    (left > 0 ? left : 0) + sec2mono(secs));
   }
+  /* the sub-muxes that run out of it wait for the same dish: their
+   * services and scans took the grace time of the mux as it was when they
+   * started (submux_input_get_grace), and theirs in turn */
+  if (depth >= MPEGTS_MUX_NAME_DEPTH)
+    return;
+  MPEGTS_SUBMUX_FOREACH(sub, mm)
+    if (sub->mm_active && sub->mm_active->mmi_submux)
+      mpegts_mux_grace_extend0(sub, secs, depth + 1);
+}
+
+void
+mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
+{
+  lock_assert(&global_lock);
+  if (secs > 0)
+    mpegts_mux_grace_extend0(mm, secs, 0);
 }
 
 /* a subscription on the mux that is not of one try (SUBSCRIPTION_ONESHOT) */
