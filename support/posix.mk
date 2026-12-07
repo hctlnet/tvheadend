@@ -20,7 +20,13 @@ install: ${PROG} ${MAN}
 
 	find ${DESTDIR}${datadir}/tvheadend -name .git -exec rm -rf {} \; &>/dev/null || /bin/true
 
+	if [ "$(CONFIG_DECAP_STATIC)" = "yes" ]; then \
+		install -d ${DESTDIR}${TVH_DECAP_PLUGINDIR} ;\
+		install -m 755 $(BUILDDIR)/decap/build/plugins/*.so ${DESTDIR}${TVH_DECAP_PLUGINDIR}/ ;\
+	fi
+
 uninstall:
 	rm -f ${DESTDIR}${bindir}/tvheadend
 	rm -f ${DESTDIR}${mandir}/man1/tvheadend.1
 	rm -rf ${DESTDIR}${datadir}/tvheadend
+	if [ "$(CONFIG_DECAP_STATIC)" = "yes" ]; then rm -rf ${DESTDIR}${TVH_DECAP_PLUGINDIR}; fi

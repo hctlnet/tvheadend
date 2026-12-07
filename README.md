@@ -159,47 +159,95 @@ Other changes
 Building
 --------
 
-tvheadend-ng builds like Tvheadend:
+tvheadend-ng builds like Tvheadend, from the packages of the system alone.
+What it needs besides is downloaded and built in the course of its own build,
+as Tvheadend does with FFmpeg and its codecs, at fixed versions checked by
+SHA-1 (`Makefile.decap`): [tvh-decap](https://github.com/hctlnet/tvh-decap)
+with its plugins, [tvh-decap-air](https://github.com/hctlnet/tvh-decap-air),
+[libdvbdab](https://github.com/hctlnet/libdvbdab) with faad2 (and an FFmpeg
+of their own with the AAC and MP2 encoders, for the plugins), librtlsdr and
+libdvbcsa. None of them has to be installed first; one that is installed is
+taken instead (configure says which).
+
+### Packages
+
+Debian 13 (trixie):
+
+	$ sudo apt-get install autoconf automake bzip2 ca-certificates cmake g++ gcc \
+	    gettext git libavahi-client-dev libdbus-1-dev libhdhomerun-dev libpcre2-dev \
+	    libpugixml-dev libssl-dev libtool liburiparser-dev libusb-1.0-0-dev libva-dev \
+	    make nodejs npm patch pkgconf python3 python-is-python3 wget xz-utils zlib1g-dev
+
+Alpine 3.22: the packages of the builder stage of `support/Containerfile.ng`;
+there `configure` gets `--python=python3`.
+
+### Build
 
 	$ ./configure
 	$ make
-	$ ./build.linux/tvheadend
+	$ ./build.linux/tvheadend --decap_plugins build.linux/decap/build/plugins
 
-Settings are stored in `$HOME/.hts/tvheadend`; `sudo make install` installs
-the binary and its files.
+Settings are stored in `$HOME/.hts/tvheadend`. `sudo make install` installs
+the binary, its files and the plugins of the stages (to
+`<libdir>/tvheadend/decap`); the installed Tvheadend finds them without
+`--decap_plugins`. The log lists the stages that were loaded (subsystem
+`decap`).
 
-These options of `configure` are new:
+### The headers of the Neumo driver
+
+The RF inputs, the BBFrames and the blindscan of cards with the
+[Neumo driver](https://github.com/hctlnet/neumo-drivers) need its headers when
+Tvheadend is built (`linuxdvb_neumo`). Installing the driver puts them into
+`/usr/include/linux/dvb`. Without it, two files made from templates of the
+driver tree serve:
+
+	$ mkdir -p neumo-uapi/linux/dvb
+	$ for h in frontend dmx; do
+	    wget -qO- https://raw.githubusercontent.com/hctlnet/neumo-drivers/main/neumo/templates/common-$h.h |
+	    sed -e 's/common_//g' -e 's/neumo_//g' -e 's/COMMON_//g' -e 's/NEUMO_//g' \
+	    > neumo-uapi/linux/dvb/$h.h
+	  done
+	$ CFLAGS="-I$PWD/neumo-uapi" ./configure --enable-linuxdvb_neumo
+
+A build with them runs on other drivers too; the features show up on frontends
+of a Neumo driver only.
+
+### Options of configure
+
+These options are new:
 
 | Option | Default | Needs | For |
 | --- | --- | --- | --- |
-| `decap` | auto | [tvh-decap](https://github.com/hctlnet/tvh-decap) 0.5.0 or later, found by pkg-config | sub-muxes |
+| `decap` | auto | [tvh-decap](https://github.com/hctlnet/tvh-decap) 0.5.0 or later, installed or built (`decap_static`) | sub-muxes |
+| `decap_static` | auto | cmake, c++, pugixml | tvh-decap, tvh-decap-air and libdvbdab built with tvheadend |
 | `sdr` | auto | `decap` | software defined radios |
-| `sdr_usb` | auto | librtlsdr | sticks at this computer (without it, `rtl_tcp` servers only) |
+| `sdr_usb` | auto | librtlsdr, installed or built (`librtlsdr_static`) | sticks at this computer (without it, `rtl_tcp` servers only) |
+| `librtlsdr_static` | auto | cmake, libusb-1.0 | librtlsdr built with tvheadend |
+| `libdvbcsa_static` | auto | autoreconf | libdvbcsa built with tvheadend (descrambler, T2-MI stage) |
 | `linuxdvb_neumo` | auto | the headers of the Neumo driver | RF inputs, BBFrames, blindscan |
 | `dvbbuffer` | yes | - | instant zapping |
 
-Build and install, in this order:
+### Installed or built
 
-1. [libdvbdab](https://github.com/hctlnet/libdvbdab), if the DAB stages are
-   wanted;
+The three `_static` options choose for tvh-decap (with tvh-decap-air and
+libdvbdab), librtlsdr and libdvbcsa. `auto`, the default, takes an installed
+one (pkg-config; for libdvbcsa its header and library) and builds the library
+otherwise. `--enable-..._static` always builds it, at the fixed version;
+`--disable-..._static` takes the installed one only. Without `decap_static`,
+build and install these first, in this order:
+
+1. libdvbdab, if the DAB stages are wanted;
 2. tvh-decap, with `make DVBDAB=<prefix of libdvbdab>` for the DAB stages;
-3. [tvh-decap-air](https://github.com/hctlnet/tvh-decap-air), for the
-   receivers of software defined radios;
-4. tvheadend-ng.
+3. tvh-decap-air, for the receivers of software defined radios.
 
-The plugin directory of tvh-decap is taken at configure time;
-`--decap_plugins <dir>` names another one when Tvheadend starts. The log lists
-the stages that were loaded (subsystem `decap`).
+The plugin directory of an installed tvh-decap is taken at configure time;
+`--decap_plugins <dir>` names another one when Tvheadend starts.
 
 ### Container image
 
-`support/Containerfile.ng` builds tvheadend-ng on Alpine together with
-tvh-decap (and libdvbdab for its DAB stages) and tvh-decap-air, each from its
-own build context:
+`support/Containerfile.ng` builds tvheadend-ng on Alpine with all of it:
 
-	$ docker build -f support/Containerfile.ng \
-	    --build-context tvhdecap=<dir> --build-context decapair=<dir> \
-	    --build-context dvbdab=<dir> -t tvheadend-ng:<tag> .
+	$ docker build -f support/Containerfile.ng -t tvheadend-ng:<tag> .
 
 Going back to upstream Tvheadend
 --------------------------------

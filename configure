@@ -67,10 +67,13 @@ OPTIONS=(
   "pcre2:auto"
   "uriparser:auto"
   "decap:auto"
+  "decap_static:auto"
   "sdr:auto"
   "sdr_usb:auto"
+  "librtlsdr_static:auto"
   "ccache:auto"
   "tvhcsa:auto"
+  "libdvbcsa_static:auto"
   "bundle:no"
   "pngquant:no"
   "kqueue:no"
@@ -616,9 +619,33 @@ fi
 # of a frame counter (DECAP_GS_ORDER_*), decap_iq_packer_skip() and
 # decap_gs_frame_plain_ts() are used
 #
+# decap_static: tvh-decap, tvh-decap-air and libdvbdab (with faad2 and an
+# FFmpeg of their own) downloaded and built with tvheadend (Makefile.decap),
+# their plugins installed with it. auto: an installed tvh-decap first
+# (pkg-config), otherwise built here when the tools for it are there.
+#
+# libdvbcsa (the descrambler, the T2-MI plugin): the one of the system, or
+# one built here (libdvbcsa_static; auto: the one of the system first)
+#
+dvbcsa_resolve ()
+{
+  [ -n "${DVBCSA_RESOLVED}" ] && return ${DVBCSA_RESOLVED}
+  DVBCSA_RESOLVED=1
+  if ! enabled libdvbcsa_static &&\
+     check_cc_header "dvbcsa/dvbcsa" dvbcsa_h && check_cc_lib dvbcsa dvbcsa_l; then
+    disable libdvbcsa_static
+    DVBCSA_RESOLVED=0
+  elif ! disabled libdvbcsa_static && check_bin autoreconf; then
+    enable libdvbcsa_static
+    DVBCSA_RESOLVED=0
+  fi
+  return ${DVBCSA_RESOLVED}
+}
+
 if enabled_or_auto decap; then
-  if check_pkg tvh-decap ">=0.5.0"; then
+  if ! enabled decap_static && check_pkg tvh-decap ">=0.5.0"; then
     enable decap
+    disable decap_static
     # where its plugins are, fixed now (build.h): a make without the
     # PKG_CONFIG_PATH of configure would find none, and the stages of the
     # plugins (DAB, T2-MI ...) would be missing without a word
@@ -629,9 +656,46 @@ if enabled_or_auto decap; then
       die "tvh-decap: pkg-config gives no plugindir (use --disable-decap)"
     fi
     echo "ok (${TVH_DECAP_PLUGINDIR})"
+  elif ! disabled decap_static; then
+    missing=
+    check_bin cmake || missing="${missing} cmake"
+    # (not check_bin: its option would be the macro ENABLE_BIN_C++)
+    printf "$TAB" "checking for c++ ..."
+    if command -v c++ > /dev/null 2>&1; then
+      echo "ok"
+    else
+      echo "fail"
+      missing="${missing} c++"
+    fi
+    printf "$TAB" "checking for pkg pugixml (libdvbdab) ..."
+    if ${PKG_CONFIG} --exists pugixml; then
+      echo "ok"
+    else
+      echo "fail"
+      missing="${missing} pugixml"
+    fi
+    dvbcsa_resolve || missing="${missing} libdvbcsa-or-autoreconf"
+    if [ -z "${missing}" ]; then
+      enable decap
+      enable decap_static
+      TVH_DECAP_PLUGINDIR="$(eval echo ${libdir})/tvheadend/decap"
+      printf "$TAB" "tvh-decap ..."
+      echo "built with tvheadend (plugins: ${TVH_DECAP_PLUGINDIR})"
+    elif enabled decap_static || enabled decap; then
+      die "tvh-decap is not installed, and building it needs:${missing} (use --disable-decap)"
+    else
+      printf "$TAB" "tvh-decap ..."
+      echo "neither installed nor buildable (missing:${missing}): no sub-muxes"
+      disable decap
+      disable decap_static
+    fi
   elif enabled decap; then
     die "tvh-decap not found (use --disable-decap)"
+  else
+    disable decap
   fi
+else
+  disable decap_static
 fi
 
 #
@@ -648,16 +712,24 @@ else
   enabled sdr && die "software defined radios need tvh-decap (use --disable-sdr)"
   disable sdr
 fi
+# librtlsdr: the one of the system, or one built with tvheadend
+# (librtlsdr_static, with libusb-1.0 of the system; auto: the system one first)
 if enabled sdr && enabled_or_auto sdr_usb; then
-  if check_pkg librtlsdr; then
+  if ! enabled librtlsdr_static && check_pkg librtlsdr; then
     enable sdr_usb
-  elif enabled sdr_usb; then
-    die "librtlsdr not found (use --disable-sdr_usb)"
+    disable librtlsdr_static
+  elif ! disabled librtlsdr_static && check_bin cmake && check_pkg libusb-1.0; then
+    enable sdr_usb
+    enable librtlsdr_static
+  elif enabled sdr_usb || enabled librtlsdr_static; then
+    die "librtlsdr not found, and building it needs cmake and libusb-1.0 (use --disable-sdr_usb)"
   else
     disable sdr_usb
+    disable librtlsdr_static
   fi
 else
   disable sdr_usb
+  disable librtlsdr_static
 fi
 
 #
@@ -907,16 +979,20 @@ if enabled_or_auto tvhcsa; then
   if enabled cwc || enabled cccam || enabled capmt || enabled constcw; then
     enable tvhcsa
     enable dvbcsa
-    if enabled dvbcsa; then
-      (check_cc_header "dvbcsa/dvbcsa" dvbcsa_h &&\
-       check_cc_lib    dvbcsa dvbcsa_l) ||\
-      die "Failed to find dvbcsa library"
-      LDFLAGS="$LDFLAGS -ldvbcsa"
-    fi
+    dvbcsa_resolve ||\
+      die "Failed to find dvbcsa library (or autoreconf to build one)"
+    # the one built here is linked by the Makefile
+    disabled libdvbcsa_static && LDFLAGS="$LDFLAGS -ldvbcsa"
   else
     disable tvhcsa
   fi
 fi
+
+# libdvbcsa is built here only for the descrambler or the plugins built here
+if ! enabled tvhcsa && ! enabled decap_static; then
+  disable libdvbcsa_static
+fi
+enabled libdvbcsa_static || disable libdvbcsa_static
 
 #
 # DVB scan
@@ -1020,6 +1096,7 @@ if enabled decap; then
   cat >> "${CONFIG_H}" <<EOF
 #define TVH_DECAP_PLUGINDIR "${TVH_DECAP_PLUGINDIR}"
 EOF
+  echo "TVH_DECAP_PLUGINDIR = ${TVH_DECAP_PLUGINDIR}" >> "${CONFIG_MK_FINAL}"
 fi
 
 # Output config
