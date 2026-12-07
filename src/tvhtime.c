@@ -100,7 +100,8 @@ tvhtime_update ( time_t utc, const char *srcname )
 
   /* Update local clock */
   if (config.tvhtime_update_enabled) {
-    if ((diff = llabs(t2 - t1)) > config.tvhtime_tolerance) {
+    /* (the tolerance is in ms, the times in us) */
+    if ((diff = llabs(t2 - t1)) > (int64_t)config.tvhtime_tolerance * 1000) {
 #if ENABLE_STIME
       if (stime(&utc) < 0)
         tvherror(LS_TIME, "%s - unable to update system time: %s", srcname, strerror(errno));

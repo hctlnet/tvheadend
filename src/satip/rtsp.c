@@ -1258,7 +1258,7 @@ rtsp_parse_cmd
     if (ds < 0 || ds > 255) goto end;
     s = http_arg_get_remove(&hc->hc_req_args, "plp");
     if (s && s[0]) {
-      plp = atoi(http_arg_get_remove(&hc->hc_req_args, "plp"));
+      plp = atoi(s);
       if (plp < 0 || plp > 255) goto end;
     } else {
       plp = DVB_NO_STREAM_ID_FILTER;
@@ -1277,7 +1277,7 @@ rtsp_parse_cmd
     dmc->u.dmc_fe_qam.fec_inner = fec;
     dmc->dmc_fe_inversion = specinv;
     dmc->dmc_fe_stream_id = plp;
-    dmc->dmc_fe_pls_code = ds; /* check */
+    dmc->dmc_fe_data_slice = ds;
 
   } else if (msys == DVB_SYS_ISDBT || msys == DVB_SYS_ATSC || msys == DVB_SYS_DVBC_ANNEX_B) {
 

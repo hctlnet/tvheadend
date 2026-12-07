@@ -1542,11 +1542,17 @@ dvb_nit_callback
   /* NIT */
   } else {
     tvhdebug(mt->mt_subsys, "%s: network %04X (%d) [%s]", mt->mt_name, nbid, nbid, name);
-    save |= mpegts_network_set_network_name(mn, name);
+    /* The name of the network of the mux: from the NIT actual alone - a NIT
+     * other names another network - and only where a section names one (a
+     * NIT of several sections names it in one of them: the others say
+     * nothing of the name, they do not take it away) */
+    if (tableid == 0x40 && *name) {
+      save |= mpegts_network_set_network_name(mn, name);
+      if (mpegts_mux_set_network_name(mm, name))
+        idnode_changed(&mm->mm_id);
+    }
     if (save)
       idnode_changed(&mn->mn_id);
-    if (mpegts_mux_set_network_name(mm, name))
-      idnode_changed(&mm->mm_id);
   }
 
   /* Transport length */
