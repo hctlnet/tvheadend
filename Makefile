@@ -404,6 +404,7 @@ SRCS-MPEGTS = \
 	src/input/mpegts/fastscan.c \
 	src/input/mpegts/mpegts_mux_sched.c \
         src/input/mpegts/mpegts_network_scan.c \
+        src/input/mpegts/mpegts_pidstats.c \
         src/input/mpegts/mpegts_tsdebug.c \
         src/descrambler/tsdebugcw.c
 SRCS-$(CONFIG_MPEGTS) += $(SRCS-MPEGTS)
@@ -491,6 +492,10 @@ SRCS-IPTV = \
 	src/input/mpegts/iptv/iptv_auto.c
 SRCS-${CONFIG_IPTV} += $(SRCS-IPTV)
 I18N-C += $(SRCS-IPTV)
+
+# Blindscan: the carriers in a spectrum
+SRCS-${CONFIG_LINUXDVB} += src/input/mpegts/dvb_blindscan_detect.c
+SRCS-${CONFIG_LINUXDVB} += src/input/mpegts/linuxdvb/linuxdvb_blindscan.c
 
 # TSfile
 SRCS-TSFILE = \

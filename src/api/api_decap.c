@@ -47,6 +47,12 @@ api_decap_stage_list
     htsmsg_add_bool(e, "in_pids", DECAP_STAGE_HAS(*s, in_pids));
     htsmsg_add_bool(e, "out_pids", DECAP_STAGE_HAS(*s, out_pids));
     htsmsg_add_bool(e, "side", DECAP_STAGE_HAS(*s, side));
+    /* the ids of the TS it gives the stage makes up itself: not of the signal */
+    htsmsg_add_bool(e, "made_tsid", (DECAP_STAGE_VALUE(*s, made) & DECAP_MADE_TSID) != 0);
+    htsmsg_add_bool(e, "made_onid", (DECAP_STAGE_VALUE(*s, made) & DECAP_MADE_ONID) != 0);
+    /* how long it may take to its first packet (a scan waits that long) */
+    if (DECAP_STAGE_VALUE(*s, start_ms))
+      htsmsg_add_u32(e, "start_ms", DECAP_STAGE_VALUE(*s, start_ms));
     htsmsg_add_msg(l, NULL, e);
   }
   *resp = htsmsg_create_map();

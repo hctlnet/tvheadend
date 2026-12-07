@@ -808,6 +808,7 @@ const idclass_t iptv_network_class = {
   .ic_caption    = N_("IPTV Network"),
   .ic_delete     = iptv_network_class_delete,
   .ic_properties = (const property_t[]){
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
 #if ENABLE_LIBAV
     {
       .type     = PT_BOOL,

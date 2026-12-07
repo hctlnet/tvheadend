@@ -21,6 +21,8 @@
 
 #include "lang_codes.h"
 #include "config.h"
+#include "htsmsg.h"
+#include "tvh_locale.h"
 
 /* **************************************************************************
  * Code list
@@ -617,6 +619,26 @@ const char *lang_code_get ( const char *code )
 const char *lang_code_get2 ( const char *code, size_t len )
 {
   return _lang_code_get(code, len)->code2b;
+}
+
+void
+lang_code_list_local ( struct htsmsg *list, const char *lang )
+{
+  const lang_code_t *lc;
+  char buf[128], code[4];
+  int i;
+
+  for (i = 1; i < ('t' - 'a' + 1) * 26; i++) {
+    snprintf(code, sizeof(code), "q%c%c", 'a' + i / 26, 'a' + i % 26);
+    lc = lang_code_get3(code);
+    if (strcmp(lc->code2b, code))
+      continue;
+    snprintf(buf, sizeof(buf), "%s (%s)", lc->desc, lc->code2b);
+    htsmsg_add_msg(list, NULL, htsmsg_create_key_val(lc->code2b, buf));
+  }
+  snprintf(buf, sizeof(buf), "%s (%s)", tvh_gettext_lang(lang, N_("Any code for local use")),
+           LANG_CODE_LOCAL_ANY);
+  htsmsg_add_msg(list, NULL, htsmsg_create_key_val(LANG_CODE_LOCAL_ANY, buf));
 }
 
 const lang_code_t *lang_code_get3 ( const char *code )

@@ -37,6 +37,7 @@ void linuxdvb_init ( int adapter_mask )
 
 void linuxdvb_done ( void )
 {
+  /* (the blindscans ended before the networks: mpegts_done) */
   linuxdvb_adapter_done();
   linuxdvb_en50494_done();
 }

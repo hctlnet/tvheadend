@@ -52,6 +52,12 @@ Note that if you use a similar number for multiple
 networks, the first matched network containing the mux with the 
 requested parameters will win (also applies to unknown muxes).
 
+A client asks for one input stream of a DVB-S2 multistream carrier
+with the `isi` parameter (0 to 255), and for its physical layer
+scrambling with `plsm` (`root`, `gold` or `combo`) and `plsc` (0 to
+262143). A mux with a *SAT\>IP DVB-S frequency* set is matched by that
+frequency first, whatever `isi` the request carries.
+
 ### 4. Configure Your Client
 
 Hopefully (and if everything went to plan) your client should have 

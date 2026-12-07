@@ -393,6 +393,13 @@ mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
 }
 
 void
+mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len )
+{
+  if (len)
+    *buf = '\0';
+}
+
+void
 mpegts_submux_create_instance ( mpegts_mux_t *mm )
 {
 }
@@ -400,15 +407,16 @@ mpegts_submux_create_instance ( mpegts_mux_t *mm )
 
 /* the name of a mux: what its class makes of its tuning; of a sub-mux the
  * name of that (the tuning of its transponder), what the sub-muxes it is in
- * are called, the outermost first, and what it is called itself ("12606V
- * ISI 5 T2MI 4096") */
+ * are called, the outermost first, and what it is called itself - each as
+ * the tree shows it, after the levels it lies below ("10717V ISI 171 Riks",
+ * "11478.9H Oui FM") */
 #define MPEGTS_MUX_NAME_DEPTH 8
 
 static void
 mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
 {
   mpegts_mux_t *path[MPEGTS_MUX_NAME_DEPTH];
-  mpegts_mux_t *m;
+  mpegts_mux_t *m, *parent;
   size_t n;
   int i = 0;
 
@@ -416,14 +424,26 @@ mpegts_mux_full_name ( mpegts_mux_t *mm, char *buf, size_t len )
     mm->mm_display_name(mm, buf, len);
   else
     *buf = '\0';
-  for (m = mm; m && mpegts_mux_is_submux(m) && i < MPEGTS_MUX_NAME_DEPTH;
-       m = m->mm_sub_parent ? mpegts_mux_find(m->mm_sub_parent) : NULL)
+  for (m = mm; m && mpegts_mux_is_submux(m) && i < MPEGTS_MUX_NAME_DEPTH; m = parent) {
+    parent = m->mm_sub_parent ? mpegts_mux_find(m->mm_sub_parent) : NULL;
+    /* (what a radio receives in one of its windows is a carrier at its own
+     * frequency: that is its name - the window is no mux anyone sees) */
+    if (parent && parent->mm_hidden)
+      break;
     path[i++] = m;
+  }
   while (i-- > 0) {
     n = strlen(buf);
     if (n + 2 >= len)
       break;
     buf[n++] = ' ';
+    mpegts_submux_level(path[i], buf + n, len - n);
+    if (buf[n] != '\0') {
+      n += strlen(buf + n);
+      if (n + 2 >= len)
+        break;
+      buf[n++] = ' ';
+    }
     mpegts_submux_label(path[i], buf + n, len - n);
   }
 }
@@ -519,6 +539,31 @@ scan_result_tab[] = {
  { N_("IGNORE"),       MM_SCAN_IGNORE },
 };
 
+/* the parent of a sub-mux: not the mux itself, nor one of its own sub-muxes
+ * - the walks up to the root would never end. (An unknown uuid is taken:
+ * at the start the parent may come later) */
+static int
+mpegts_mux_class_parent_set ( void *o, const void *v )
+{
+  mpegts_mux_t *mm = o, *p;
+  const char *s = v && *(const char *)v ? v : NULL;
+  int depth;
+
+  if (strcmp(s ?: "", mm->mm_sub_parent ?: "") == 0)
+    return 0;
+  for (p = s ? mpegts_mux_find(s) : NULL, depth = 0; p && depth < 64; depth++) {
+    if (p == mm) {
+      tvherror(LS_MPEGTS, "%s - the parent %s is the mux itself or in it, not taken",
+               mm->mm_nicename ?: "mux", s);
+      return 0;
+    }
+    p = p->mm_sub_parent ? mpegts_mux_find(p->mm_sub_parent) : NULL;
+  }
+  free(mm->mm_sub_parent);
+  mm->mm_sub_parent = s ? strdup(s) : NULL;
+  return 1;
+}
+
 int
 mpegts_mux_class_scan_state_set ( void *o, const void *p )
 {
@@ -567,13 +612,30 @@ mpegts_mux_class_scan_result_enum ( void *p, const char *lang )
   return strtab2htsmsg(scan_result_tab, 1, lang);
 }
 
+static struct strtab
+scan_lock_tab[] = {
+  { N_("NONE"), MM_SCAN_LOCK_NONE },
+  { N_("NO"),   MM_SCAN_LOCK_NO   },
+  { N_("YES"),  MM_SCAN_LOCK_YES  },
+};
+
+static htsmsg_t *
+mpegts_mux_class_scan_lock_enum ( void *p, const char *lang )
+{
+  return strtab2htsmsg(scan_lock_tab, 1, lang);
+}
+
 static void
 mpegts_mux_class_enabled_notify ( void *p, const char *lang )
 {
   mpegts_mux_t *mm = p;
   if (!mm->mm_is_enabled(mm)) {
-    mm->mm_stop(mm, 1, SM_CODE_MUX_NOT_ENABLED);
+    /* (the scan and its probe first: after the stop of the mux the scan
+     * is out of its queue and idle, and the probe of an ignored mux has a
+     * subscription that never tells it the end - it made the sub-muxes of
+     * the ignored mux and queued their scans) */
     mpegts_network_scan_mux_cancel(mm, 0);
+    mm->mm_stop(mm, 1, SM_CODE_MUX_NOT_ENABLED);
     if (mm->mm_enabled == MM_IGNORE) {
       mpegts_mux_do_stop(mm, 1);
       mm->mm_scan_result = MM_SCAN_IGNORE;
@@ -677,6 +739,7 @@ const idclass_t mpegts_mux_class =
                      "sub-mux is not tuned itself: it is unpacked from "
                      "the stream of its parent by its chain of stages."),
       .off      = offsetof(mpegts_mux_t, mm_sub_parent),
+      .set      = mpegts_mux_class_parent_set,
       .opts     = PO_EXPERT,
     },
     {
@@ -706,10 +769,11 @@ const idclass_t mpegts_mux_class =
       .type     = PT_STR,
       .id       = "label",
       .name     = N_("Label"),
-      .desc     = N_("What the stage that ends the chain of a sub-mux "
-                     "calls what it found: the name of a DAB ensemble, an "
-                     "input stream. It is part of the name of the sub-mux; "
-                     "a scan sets it."),
+      .desc     = N_("What the stages of the chain of a sub-mux call "
+                     "what was found: a PID, an input stream, the name of "
+                     "a DAB ensemble - one for each stage, with a tab "
+                     "between. It is part of the name of the sub-mux; a "
+                     "scan sets it."),
       .off      = offsetof(mpegts_mux_t, mm_sub_label),
       .opts     = PO_EXPERT,
     },
@@ -718,9 +782,11 @@ const idclass_t mpegts_mux_class =
       .type     = PT_STR,
       .id       = "sub_name",
       .name     = N_("Sub-mux name"),
-      .desc     = N_("What follows the name of the parent in the name of "
-                     "a sub-mux: its label, else the address of the last "
-                     "stage of its chain, else the title of that stage."),
+      .desc     = N_("What a sub-mux is called below its parent: the "
+                     "name of the service it is carried in (and its own "
+                     "name after it), else its label, else the address of "
+                     "the last stage of its chain, else the title of that "
+                     "stage."),
       .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT,
       .get      = mpegts_mux_class_get_sub_name,
     },
@@ -758,8 +824,9 @@ const idclass_t mpegts_mux_class =
       .name     = N_("Streams found"),
       .desc     = N_("What the last scan of the mux found in it that is "
                      "no sub-mux of its own - an input stream or a PID "
-                     "that carries IP, no transport stream: a line each, "
-                     "with the chain, the label and what it carries, "
+                     "that carries IP, no transport stream, or a stream "
+                     "that was told but nothing installed decodes: a line "
+                     "each, with the chain, the label and what it carries, "
                      "separated by tabs."),
       .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT | PO_HIDDEN,
       .get      = mpegts_mux_class_get_found_streams,
@@ -929,6 +996,64 @@ const idclass_t mpegts_mux_class =
       .off      = offsetof(mpegts_mux_t, mm_scan_last_seen),
       .opts     = PO_ADVANCED | PO_RDONLY,
     },
+    {
+      .type     = PT_TIME,
+      .id       = "scan_tried",
+      .name     = N_("Last tried"),
+      .desc     = N_("When a scan of the mux last ran to its end, "
+                     "with whatever result."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_tried),
+      .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_lock",
+      .name     = N_("Lock at scan"),
+      .desc     = N_("Whether what receives the mux - a tuner, or a stage "
+                     "that demodulates - locked on its signal while the "
+                     "last scan ran. None for a mux nothing receives by "
+                     "itself."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_lock),
+      .opts     = PO_ADVANCED | PO_RDONLY | PO_DOC_NLIST,
+      .list     = mpegts_mux_class_scan_lock_enum,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_signal",
+      .name     = N_("Signal strength at scan"),
+      .desc     = N_("The mean signal strength while the last scan ran, "
+                     "in the unit its scale tells."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_signal),
+      .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_signal_scale",
+      .name     = N_("Scale of the signal strength at scan"),
+      .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
+                     "of a dBm."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_signal_scale),
+      .opts     = PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_snr",
+      .name     = N_("SNR at scan"),
+      .desc     = N_("The mean signal to noise ratio while the last scan "
+                     "ran and the signal was locked on, in the unit its "
+                     "scale tells."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_snr),
+      .opts     = PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "scan_snr_scale",
+      .name     = N_("Scale of the SNR at scan"),
+      .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
+                     "of a dB."),
+      .off      = offsetof(mpegts_mux_t, mm_scan_snr_scale),
+      .opts     = PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+    },
     {}
   }
 };
@@ -953,6 +1078,9 @@ mpegts_mux_do_stop ( mpegts_mux_t *mm, int delconf )
 
   /* Cancel scan */
   mpegts_network_scan_queue_del(mm);
+
+  /* Its sub-muxes on the sub-mux input subscribe to it: they stop first */
+  mpegts_submux_stop_children(mm);
 
   /* Remove instances */
   while ((mmi = LIST_FIRST(&mm->mm_instances))) {
@@ -992,6 +1120,11 @@ mpegts_mux_delete ( mpegts_mux_t *mm, int delconf )
 
   tvhinfo(LS_MPEGTS, "%s (%p) - deleting", mm->mm_nicename, mm);
 
+  /* its sub-muxes go with it (not at the end of tvheadend: delconf 0) */
+  mm->mm_deleting = 1;
+  if (delconf)
+    mpegts_submux_delete_children(mm);
+
   /* Tell the listeners while the mux is still complete */
   mpegts_fire_event(mm, ml_mux_delete);
 
@@ -1009,6 +1142,7 @@ mpegts_mux_delete ( mpegts_mux_t *mm, int delconf )
 
   /* Real stop */
   mpegts_mux_do_stop(mm, delconf);
+  mpegts_network_scan_pidstats_end(mm, 0);
 
   /* Free memory */
   idnode_save_check(&mm->mm_id, 1);
@@ -1230,6 +1364,37 @@ mpegts_mux_open_table ( mpegts_mux_t *mm, mpegts_table_t *mt, int subscribe )
   }
 }
 
+/* a scan has become active on a mux that was tuned already (for the EPG,
+ * kept): its tables that are subscribed while a scan runs (the PMTs of the
+ * PAT) were made unsubscribed - they are now */
+void
+mpegts_mux_subscribe_scan_tables ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi;
+  mpegts_table_t *mt;
+
+  if (!mm->mm_active || (mi = mm->mm_active->mmi_input) == NULL)
+    return;
+  tvh_mutex_lock(&mm->mm_tables_lock);
+again:
+  LIST_FOREACH(mt, &mm->mm_tables, mt_link) {
+    if (!mt->mt_scansubs || mt->mt_subscribed || mt->mt_destroyed || mt->mt_pid < 0 ||
+        (mt->mt_flags & MT_DEFER))
+      continue;
+    mpegts_table_grab(mt);
+    mt->mt_subscribed = 1;
+    tvh_mutex_unlock(&mm->mm_tables_lock);
+    tvh_mutex_lock(&mi->mi_output_lock);
+    mpegts_input_open_pid(mi, mm, mt->mt_pid, mpegts_table_type(mt), mt->mt_weight, mt, 0);
+    tvh_mutex_unlock(&mi->mi_output_lock);
+    tvh_mutex_lock(&mm->mm_tables_lock);
+    mpegts_table_release(mt);
+    /* (the list may have changed meanwhile) */
+    goto again;
+  }
+  tvh_mutex_unlock(&mm->mm_tables_lock);
+}
+
 void
 mpegts_mux_unsubscribe_table ( mpegts_mux_t *mm, mpegts_table_t *mt )
 {
@@ -1396,6 +1561,9 @@ mpegts_mux_scan_timeout ( void *aux )
     mpegts_probe_stop(mm);
     mpegts_network_scan_mux_cancel(mm, 1);
     return;
+  case 3:
+    mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm, sec2mono(1));
+    return;
   default:
     break;
   }
@@ -1505,8 +1673,14 @@ mpegts_mux_create0
   mm->mm_created             = gclk();
 
   /* Configuration */
-  if (conf)
+  if (conf) {
+    htsmsg_t *c;
     idnode_load(&mm->mm_id, conf);
+    /* what the stages found in it at the last probe (saved by
+     * mpegts_mux_save for every kind of mux) */
+    if ((c = htsmsg_get_list(conf, "probe_finds")) != NULL)
+      mm->mm_probe_finds = htsmsg_copy(c);
+  }
 
   return mm;
 }
@@ -1767,6 +1941,68 @@ mpegts_mux_find_subscription_by_name
       return s;
   }
   return NULL;
+}
+
+void
+mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
+{
+  mpegts_service_t *s;
+  th_subscription_t *ths;
+  int64_t left;
+
+  lock_assert(&global_lock);
+  if (secs <= 0)
+    return;
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    service_grace_extend((service_t *)s, secs);
+  LIST_FOREACH(ths, &mm->mm_raw_subs, ths_mux_link)
+    if (ths->ths_raw_service)
+      service_grace_extend(ths->ths_raw_service, secs);
+  if (mtimer_armed(&mm->mm_scan_timeout)) {
+    left = mm->mm_scan_timeout.mti_expire - mclk();
+    mtimer_arm_rel(&mm->mm_scan_timeout, mpegts_mux_scan_timeout, mm,
+                   (left > 0 ? left : 0) + sec2mono(secs));
+  }
+}
+
+/* a subscription on the mux that is not of one try (SUBSCRIPTION_ONESHOT) */
+static int
+mpegts_mux_has_lasting_subscription ( mpegts_mux_t *mm )
+{
+  mpegts_input_t *mi = mm->mm_active->mmi_input;
+  service_t *t;
+  th_subscription_t *s;
+  int r = 0;
+
+  tvh_mutex_lock(&mi->mi_output_lock);
+  LIST_FOREACH(t, &mm->mm_transports, s_active_link)
+    LIST_FOREACH(s, &t->s_subscriptions, ths_service_link)
+      if ((s->ths_flags & SUBSCRIPTION_ONESHOT) == 0)
+        r = 1;
+  tvh_mutex_unlock(&mi->mi_output_lock);
+  return r;
+}
+
+void
+mpegts_mux_tune_failed ( mpegts_mux_t *mm )
+{
+  lock_assert(&global_lock);
+  if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE) {
+    tvhinfo(LS_MPEGTS, "%s - tuning failed after the start: its scan ends", mm->mm_nicename);
+    mpegts_mux_scan_done(mm, mm->mm_nicename, 0);
+  }
+  /* (the scan was the last subscription: the mux stopped) */
+  if (mm->mm_active == NULL || mm->mm_active->mmi_input == NULL)
+    return;
+  /* a subscription that takes another tuner (TSS_TUNING) and marks this
+   * instance failed: the mux stops when it left */
+  if (mpegts_mux_has_lasting_subscription(mm))
+    return;
+  /* only work of one try: the mux stops, with the tuning failed (an EPG
+   * grab takes it as a failed start, not as stolen - that grabs again at
+   * once) */
+  tvhinfo(LS_MPEGTS, "%s - tuning failed after the start: the mux stops", mm->mm_nicename);
+  mpegts_mux_stop(mm, 1, SM_CODE_TUNING_FAILED);
 }
 
 void

@@ -52,6 +52,12 @@ static inline int lang_code_local ( const char *code )
 
 /* All of them, where a language is chosen for a rule (no code of a stream) */
 #define LANG_CODE_LOCAL_ANY "q??"
+/* ... and for a list such a language is chosen from (key: the code, value:
+ * "description (code)"), after the entry of "qaa" - the one of them the
+ * table has: the others, qab..qtz, each a language of its own, and the rule
+ * for all of them. One list for every chooser */
+struct htsmsg;
+void lang_code_list_local ( struct htsmsg *list, const char *lang );
 const char *lang_code_get2 ( const char *code, size_t len );
 const lang_code_t *lang_code_get3 ( const char *code );
 

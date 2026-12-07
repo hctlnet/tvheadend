@@ -23,6 +23,7 @@
 #include "spawn.h"
 
 #include <poll.h>
+#include <signal.h>
 
 #include <sys/ioctl.h>
 #include <sys/types.h>
@@ -53,6 +54,11 @@ typedef struct linuxdvb_lnb_conf
   int   lnb_polarizer_enabled;  /* a command sets the polarisation */
   char *lnb_polarizer_cmd;      /* that command */
   int   lnb_static_voltage;     /* 0=13V, 1=18V when polarizer enabled */
+  /* the command started for a tune, whose answer is still read (-1: none) */
+  int     lnb_pol_rd;
+  pid_t   lnb_pol_pid;          /* its process (group), until it answered */
+  char    lnb_pol_pol;          /* for this polarisation */
+  int64_t lnb_pol_started;      /* mclk() it started */
 } linuxdvb_lnb_conf_t;
 
 static void
@@ -275,21 +281,44 @@ linuxdvb_lnb_bandstack_pol
  * L, R) and the frequency of the mux in kHz. A number it prints is the
  * time in seconds to wait before the tune (the polarizer moves); nothing,
  * or no answer in time: none. The tune goes on when the command fails.
+ * Its answer is not waited for with the global lock held: the DiSEqC
+ * sequence asks again a second later (ls_diseqc_again) until it came.
+ * A command whose answer is not waited for any more (no answer in time,
+ * another polarisation, the tune ended) is ended: one that hangs would
+ * stay with each tune. Once it answered it runs on (it may drive the
+ * polarizer for the time it asked for).
  */
 #define LNB_POLARIZER_ANSWER_MS 5000
 #define LNB_POLARIZER_WAIT_MAX  60
 
-static int
-linuxdvb_lnb_polarizer_cmd
-  ( linuxdvb_lnb_conf_t *lnb, dvb_mux_t *lm )
+void
+linuxdvb_lnb_polarizer_cancel ( linuxdvb_lnb_t *l )
 {
-  char pol[2] = "", freq[16], out[32];
+  linuxdvb_lnb_conf_t *lnb = (linuxdvb_lnb_conf_t*)l;
+
+  if (lnb->lnb_pol_rd >= 0) {
+    close(lnb->lnb_pol_rd);
+    lnb->lnb_pol_rd = -1;
+  }
+  if (lnb->lnb_pol_pid > 0) {
+    tvhdebug(LS_DISEQC, "polarizer: external command for %c not waited for, ending it",
+             lnb->lnb_pol_pol);
+    spawn_kill(lnb->lnb_pol_pid, SIGTERM, 5);
+    lnb->lnb_pol_pid = 0;
+  }
+}
+
+/* the command started: 0, or -1 */
+static int
+linuxdvb_lnb_polarizer_start ( linuxdvb_lnb_conf_t *lnb, dvb_mux_t *lm )
+{
+  char pol[2] = "", freq[16];
   char *argv[] = { NULL, pol, freq, NULL };
-  struct pollfd pfd;
-  int rd = -1, n, wait = 0;
+  int rd = -1;
+  pid_t pid = 0;
 
   if (lnb->lnb_polarizer_cmd == NULL || *lnb->lnb_polarizer_cmd == '\0')
-    return 0;
+    return -1;
 
   switch (lm->lm_tuning.u.dmc_fe_qpsk.polarisation) {
   case DVB_POLARISATION_HORIZONTAL:     pol[0] = 'H'; break;
@@ -299,28 +328,66 @@ linuxdvb_lnb_polarizer_cmd
   default:
     tvhwarn(LS_DISEQC, "polarizer: unknown polarisation %d",
             lm->lm_tuning.u.dmc_fe_qpsk.polarisation);
-    return 0;
+    return -1;
   }
   snprintf(freq, sizeof(freq), "%u", lm->lm_tuning.dmc_fe_freq);
 
-  if (spawn_and_give_stdout(lnb->lnb_polarizer_cmd, argv, NULL, &rd, NULL, 1) < 0) {
+  if (spawn_and_give_stdout(lnb->lnb_polarizer_cmd, argv, NULL, &rd, &pid, 1) < 0) {
     tvherror(LS_DISEQC, "polarizer: cannot spawn external command");
-    return 0;
+    return -1;
   }
-  /* its answer, for a while at most: the tune waits here */
-  pfd.fd = rd;
+  lnb->lnb_pol_rd = rd;
+  lnb->lnb_pol_pid = pid;
+  lnb->lnb_pol_pol = pol[0];
+  lnb->lnb_pol_started = mclk();
+  tvhdebug(LS_DISEQC, "polarizer: external command for %s %s started", pol, freq);
+  return 0;
+}
+
+/* the time the command asks for, -1 while it has not answered (nor did
+ * its time run out) */
+static int
+linuxdvb_lnb_polarizer_answer ( linuxdvb_lnb_conf_t *lnb )
+{
+  struct pollfd pfd;
+  char out[32];
+  int n, wait = 0, answered = 0;
+
+  pfd.fd = lnb->lnb_pol_rd;
   pfd.events = POLLIN;
-  if (poll(&pfd, 1, LNB_POLARIZER_ANSWER_MS) <= 0) {
+  if (poll(&pfd, 1, 0) <= 0) {
+    if (mclk() - lnb->lnb_pol_started < ms2mono(LNB_POLARIZER_ANSWER_MS))
+      return -1;
     tvhwarn(LS_DISEQC, "polarizer: no answer from external command");
-  } else if ((n = read(rd, out, sizeof(out) - 1)) > 0) {
-    out[n] = '\0';
-    if (out[0] >= '0' && out[0] <= '9')
-      wait = MIN(atoi(out), LNB_POLARIZER_WAIT_MAX);
+  } else {
+    if ((n = read(lnb->lnb_pol_rd, out, sizeof(out) - 1)) > 0) {
+      out[n] = '\0';
+      if (out[0] >= '0' && out[0] <= '9')
+        wait = MIN(atoi(out), LNB_POLARIZER_WAIT_MAX);
+    }
+    /* it answered (or closed its output): it is not ended */
+    lnb->lnb_pol_pid = 0;
+    answered = 1;
   }
-  close(rd);
-  tvhdebug(LS_DISEQC, "polarizer: external command for %s %s, waiting %d s",
-           pol, freq, wait);
+  linuxdvb_lnb_polarizer_cancel((linuxdvb_lnb_t *)lnb);
+  if (answered)
+    tvhdebug(LS_DISEQC, "polarizer: external command for %c answered, waiting %d s",
+             lnb->lnb_pol_pol, wait);
   return wait;
+}
+
+/* the grace time of a tune: the time the command may take to answer (and
+ * the second its answer is looked for in); the time it asks for is added
+ * when it came (mpegts_mux_grace_extend) */
+static int
+linuxdvb_lnb_polarizer_grace ( linuxdvb_diseqc_t *ld, dvb_mux_t *lm )
+{
+  linuxdvb_lnb_conf_t *lnb = (linuxdvb_lnb_conf_t*)ld;
+
+  if (!lnb->lnb_polarizer_enabled || lnb->lnb_polarizer_cmd == NULL ||
+      *lnb->lnb_polarizer_cmd == '\0')
+    return 0;
+  return LNB_POLARIZER_ANSWER_MS / 1000 + 1;
 }
 
 /* with the external polarizer the LNB gets a fixed voltage: the satconf asks
@@ -340,13 +407,31 @@ linuxdvb_lnb_polarizer_tune
 {
   linuxdvb_lnb_conf_t *lnb = (linuxdvb_lnb_conf_t*)ld;
   int wait = 0, r;
+  char want;
 
   /* the polarizer is set by its command (vol is the static voltage); the
-   * time it asks for is waited before the tune goes on */
-  if (lnb->lnb_polarizer_enabled)
-    wait = linuxdvb_lnb_polarizer_cmd(lnb, lm);
+   * time it asks for is waited before the tune goes on, its answer is
+   * looked for each second until it came (a command started for another
+   * polarisation is not waited for) */
   r = linuxdvb_diseqc_set_volt(ls->lse_parent, vol);
-  return r ? r : wait;
+  if (r || !lnb->lnb_polarizer_enabled)
+    return r;
+  switch (lm->lm_tuning.u.dmc_fe_qpsk.polarisation) {
+  case DVB_POLARISATION_HORIZONTAL:     want = 'H'; break;
+  case DVB_POLARISATION_VERTICAL:       want = 'V'; break;
+  case DVB_POLARISATION_CIRCULAR_LEFT:  want = 'L'; break;
+  case DVB_POLARISATION_CIRCULAR_RIGHT: want = 'R'; break;
+  default:                              want = 0;   break;
+  }
+  if (lnb->lnb_pol_rd >= 0 && lnb->lnb_pol_pol != want)
+    linuxdvb_lnb_polarizer_cancel((linuxdvb_lnb_t *)lnb);
+  if (lnb->lnb_pol_rd < 0 && linuxdvb_lnb_polarizer_start(lnb, lm))
+    return 0;
+  if ((wait = linuxdvb_lnb_polarizer_answer(lnb)) < 0) {
+    lsp->ls_diseqc_again = 1;
+    return 1;
+  }
+  return wait;
 }
 
 /* **************************************************************************
@@ -585,6 +670,9 @@ linuxdvb_lnb_create0
   lsc2 = tvh_malloc(sizeof(linuxdvb_lnb_conf_t));
   *lsc2 = *lsc;
   lsc2->lnb_vol = linuxdvb_lnb_static_vol;
+  lsc2->ld_grace = linuxdvb_lnb_polarizer_grace;
+  lsc2->lnb_pol_rd = -1;
+  lsc2->lnb_pol_pid = 0;
   return (linuxdvb_lnb_t *)
             linuxdvb_diseqc_create0((linuxdvb_diseqc_t *)lsc2,
                                     NULL, &linuxdvb_lnb_class,
@@ -594,6 +682,7 @@ linuxdvb_lnb_create0
 void
 linuxdvb_lnb_destroy ( linuxdvb_lnb_t *lnb )
 {
+  linuxdvb_lnb_polarizer_cancel(lnb);
   linuxdvb_diseqc_destroy((linuxdvb_diseqc_t *)lnb);
   free(((linuxdvb_lnb_conf_t *)lnb)->lnb_polarizer_cmd);
   free(lnb);

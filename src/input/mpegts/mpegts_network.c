@@ -76,7 +76,8 @@ mpegts_network_class_get_num_mux ( void *ptr )
 
   n = 0;
   LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link)
-    n++;
+    if (!mm->mm_hidden)
+      n++;
 
   return &n;
 }
@@ -229,22 +230,6 @@ const idclass_t mpegts_network_class =
       .opts     = PO_ADVANCED | PO_DOC_NLIST,
       .def.i    = MN_DISCOVERY_NEW
     },
-#if ENABLE_DECAP
-    {
-      .type     = PT_BOOL,
-      .id       = "submux_find",
-      .name     = N_("Find sub-muxes"),
-      .desc     = N_("A scan of a mux looks for what is carried in it - "
-                     "the input streams of a multistream transponder, the "
-                     "TS or DAB ensemble in the datagrams of a PID, the "
-                     "stations of a window of a radio - and makes a "
-                     "sub-mux of each. It takes the tuner some seconds "
-                     "longer."),
-      .off      = offsetof(mpegts_network_t, mn_submux_find),
-      .opts     = PO_ADVANCED,
-      .def.i    = 1
-    },
-#endif
     {
       .type     = PT_BOOL,
       .id       = "bouquet",
@@ -603,7 +588,13 @@ mpegts_network_create0
   mn->mn_satpos = INT_MAX;
   mn->mn_skipinitscan = 1;
   mn->mn_autodiscovery = MN_DISCOVERY_NEW;
-  mn->mn_submux_find = 1;
+  /* sub-muxes come from satellite and terrestrial carriers and from SDR
+   * windows; on IPTV, cable and the others the probe of each scan would
+   * only hold the input longer (a saved value stays) */
+#if ENABLE_MPEGTS_DVB
+  mn->mn_submux_find = idc == &dvb_network_dvbs_class || idc == &dvb_network_dvbt_class ||
+                       idc == &dvb_network_sdr_class;
+#endif
   mn->mn_epgauto_default = 1;
 
   /* Load config */

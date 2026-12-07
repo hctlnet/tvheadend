@@ -30,6 +30,14 @@ typedef struct dvb_network
   dvb_fe_type_t ln_type;
 
   /*
+   * A network of software defined radios: the bands a scan of the network
+   * looks through for carriers
+   */
+  int           ln_sdr_fm;
+  int           ln_sdr_dab;
+  int           ln_sdr_am;
+
+  /*
    * A PAT or SDT with transport stream ID 0 is a real one for every mux of
    * the network (as the option of a mux)
    */
@@ -64,12 +72,95 @@ typedef struct dvb_mux
   int            lm_matype;
 
   /*
+   * A scan tuned the transponder for its BBFrames on that MATYPE and its
+   * frames were not looked at yet (lm_frames_trial: 0x100 | that MATYPE):
+   * the tuner reads the MATYPE once, as it locks, and may read what is not
+   * there yet. The frames confirm it - then it is kept and saved - or take
+   * it back.
+   * lm_frames_refuted: they took it back; the scan that follows does not
+   * go by the MATYPE of the tuner
+   */
+  int            lm_frames_trial;
+  int            lm_frames_refuted;
+
+  /*
+   * A mux of an SDR network is a carrier - an FM or AM station at its
+   * frequency, a DAB block - or, this set, a window of the spectrum: what a
+   * radio is tuned to and delivers the samples of. The carriers in a window
+   * are its sub-muxes; the windows are made as they are needed and shown
+   * nowhere (mm_hidden)
+   */
+  int            lm_sdr_window;
+
+  /*
+   * A tune asked for from a blindscan (linuxdvb_blindscan_tune(), not
+   * saved): its next scan tunes blind within lm_blindscan_range (kHz) and
+   * takes frequency and parameters from the demodulator.
+   * DVB_MUX_BLINDSCAN_NEW: the blindscan created it, a failed scan deletes
+   * it again
+   * DVB_MUX_BLINDSCAN_LOCKED: the demodulator locked a carrier for it (a
+   * failed scan then had no data, else no lock)
+   * lm_blindscan_wait: its scan has ended (with this result), the probe of
+   * the stages still looks at it - the blindscan hears the whole when that
+   * has ended too
+   * lm_blindscan_freq0: the frequency it had before the tune moved it to
+   * the carrier asked for (0: not moved) - it gets it back when the search
+   * there fails
+   */
+  int      lm_blindscan_tune;
+  uint32_t lm_blindscan_range;
+  int      lm_blindscan_wait;
+  uint32_t lm_blindscan_freq0;
+
+  /*
+   * DVB-S: the present tuning parameters locked at lm_tuning_ok
+   * (lm_tuning_ok_key: dvb_mux_tuning_key() of them then; lm_tuning_ok_src:
+   * DVB_MUX_TUNING_LOCKED, or DVB_MUX_TUNING_READ when they were read from
+   * the demodulator); scans with them failed from lm_tuning_failed_first
+   * to lm_tuning_failed (not saved). The NIT does not change trusted
+   * parameters (dvb_mux_tuning_trusted)
+   */
+  time_t   lm_tuning_ok;
+  uint32_t lm_tuning_ok_key;
+  int      lm_tuning_ok_src;
+  time_t   lm_tuning_failed_first;
+  time_t   lm_tuning_failed;
+
+  /*
    * Frequencies for Mapping
    */
   uint32_t mm_dvb_satip_dvbt_freq;
   uint32_t mm_dvb_satip_dvbc_freq;
   uint32_t mm_dvb_satip_dvbs_freq;
 } dvb_mux_t;
+
+#define DVB_MUX_BLINDSCAN_TUNE 1
+#define DVB_MUX_BLINDSCAN_NEW  2
+#define DVB_MUX_BLINDSCAN_LOCKED 4
+
+/* a tune a blindscan asked for waits or runs on the mux: it is tuned blind,
+ * with all its PIDs, and its end is told */
+static inline int dvb_mux_blind_tune ( const dvb_mux_t *lm )
+  { return (lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_TUNE) != 0; }
+
+/* a new mux its blind tune let go (nothing found, or the carrier is
+ * another mux): to be deleted, and not tuned blind any more until then */
+static inline int dvb_mux_blind_gone ( const dvb_mux_t *lm )
+  { return (lm->lm_blindscan_tune & (DVB_MUX_BLINDSCAN_TUNE | DVB_MUX_BLINDSCAN_NEW)) ==
+           DVB_MUX_BLINDSCAN_NEW; }
+
+#define DVB_MUX_TUNING_LOCKED 1 ///< a tune with them locked
+#define DVB_MUX_TUNING_READ   2 ///< read from the demodulator at a lock
+
+/* the scan of a blindscan tune ended (mpegts_network_scan.c). content: the
+ * statistics of its PIDs (taken). probing: the probe of the stages still
+ * looks, this is not the last word - unless the mux goes (1: it does) */
+int dvb_mux_blindscan_done ( dvb_mux_t *lm, int result, htsmsg_t *content, int probing );
+
+uint32_t   dvb_mux_tuning_key ( const dvb_mux_conf_t *dmc );
+void       dvb_mux_tuning_confirmed ( dvb_mux_t *lm, int src );
+void       dvb_mux_tuning_failed ( dvb_mux_t *lm );
+int        dvb_mux_tuning_trusted ( const dvb_mux_t *lm );
 
 /*
  * Network
@@ -121,9 +212,13 @@ void dvb_network_scanfile_set ( dvb_network_t *ln, const char *id );
 
 htsmsg_t * dvb_network_class_scanfile_list ( void *o, const char *lang );
 
+/* a mux failed its scan: a notice when the NIT describes it otherwise too */
+void dvb_network_scan_failed ( mpegts_mux_t *mm );
+
 /*
  *
  */
+extern const idclass_t dvb_mux_class;
 extern const idclass_t dvb_mux_dvbt_class;
 extern const idclass_t dvb_mux_dvbc_class;
 extern const idclass_t dvb_mux_dvbs_class;
@@ -147,5 +242,24 @@ dvb_mux_t *dvb_mux_create0
 /* an input stream tuned directly: the tuning of its transponder now, with
  * its own stream id (nothing for other muxes) */
 void dvb_mux_isi_follow ( mpegts_mux_t *mm );
+
+/*
+ * SDR networks: the muxes are the carriers; the windows of the spectrum a
+ * radio is tuned to for them are muxes too, hidden ones
+ */
+/* the middle of the window a carrier at freq (Hz) is received in: a carrier
+ * is of one window, also where the probe of the window next to it sees it
+ * at its edge */
+uint32_t dvb_network_sdr_centre ( uint32_t freq );
+/* ... and that window: found, or made (create) */
+mpegts_mux_t *dvb_network_sdr_window ( dvb_network_t *ln, uint32_t freq, int create );
+/* a carrier whose kind is not known yet - made by hand, a frequency alone,
+ * no chain: nothing tunes it, the probe of its window says what is there.
+ * That window, to be scanned in its place; NULL for any other mux */
+mpegts_mux_t *dvb_mux_sdr_scan_through ( mpegts_mux_t *mm );
+/* the frequency of what a chain receives in a window with its middle at
+ * centre: where its first stage says ("khz=<n>" in its address), else the
+ * middle */
+uint32_t dvb_mux_sdr_chain_freq ( const char *chain, uint32_t centre );
 
 #endif /* __TVH_MPEGTS_DVB_H__ */

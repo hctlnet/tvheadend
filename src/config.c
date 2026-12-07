@@ -1544,6 +1544,266 @@ config_migrate_v26 ( void )
 }
 
 /*
+ * v26 -> v27 : the sub-muxes of the fork before tvheadend-ng. It kept a
+ * sub-mux as a mux with the tuning of its transponder and fields that say
+ * what it is ("tstype", "parent_mux", "pid", "carrier_sid", "t2mi_*",
+ * "dab_*"); tvheadend-ng says it by a chain of stages from its parent. A
+ * mux keeps its uuid and its services (and the channels on them). An input
+ * stream (tstype 7) is taken over with the transponder the fork kept for it,
+ * not by its tuning as dvb_network_isi_load would: a blindscan can leave two
+ * entries of one transponder, each with its input streams.
+ */
+
+/* the stage of an IP stream of the fork (tstype 8, 9): it made a TS of MPEG
+ * audio in RTP itself, always with ONID 0xff00, SID 1 and the PMT on PID
+ * 0x100 (rtp_mpa.c of the fork); every other one was a TS in UDP. NULL:
+ * not known, the mux has no services yet. */
+static const char *
+config_migrate_v27_ip_stage ( htsmsg_t *c )
+{
+  htsmsg_t *svcs = htsmsg_get_map(c, "services"), *e;
+  htsmsg_field_t *f;
+  int n = 0, rtp = htsmsg_get_u32_or_default(c, "onid", 0) == 0xff00;
+
+  if (svcs == NULL)
+    return NULL;
+  HTSMSG_FOREACH(f, svcs) {
+    if ((e = htsmsg_field_get_map(f)) == NULL)
+      continue;
+    n++;
+    if (htsmsg_get_u32_or_default(e, "sid", 0) != 1 ||
+        htsmsg_get_u32_or_default(e, "pmt", 0) != 0x100)
+      rtp = 0;
+  }
+  return n == 0 ? NULL : rtp ? "rtp-mpa" : "udp-ts";
+}
+
+/* 1: chain and label made; 0: nothing to do (a TS, a transponder whose
+ * single input stream is GSE, an input stream without its transponder:
+ * dvb_network_isi_load finds that one); -1: it cannot be taken over;
+ * -2: no such mux in tvheadend-ng (a GSE input stream: its contents are
+ * sub-muxes of the transponder) */
+static int
+config_migrate_v27_chain ( htsmsg_t *c, char *chain, size_t len,
+                           char *label, size_t llen )
+{
+  const char *ens = htsmsg_get_str(c, "dab_ensemble") ?: "";
+  const char *ip = htsmsg_get_str(c, "dab_ip") ?: "";
+  const char *stage;
+  uint32_t pid = htsmsg_get_u32_or_default(c, "pid", 0);
+  uint32_t port = htsmsg_get_u32_or_default(c, "dab_port", 0);
+  int32_t plp = htsmsg_get_s32_or_default(c, "t2mi_plp", -1);
+  int32_t isi = htsmsg_get_s32_or_default(c, "stream_id", -1);
+  char gse[32];
+
+  if (isi >= 0 && isi <= 255)
+    snprintf(gse, sizeof(gse), "gse stream=%d", isi);
+  else
+    snprintf(gse, sizeof(gse), "gse");
+  switch (htsmsg_get_s32_or_default(c, "tstype", 0)) {
+  case 1:   /* TS piping (t2mi_format 2), or T2-MI: also "auto" (0), the
+             * fork made these muxes for a PID its PMT says is T2-MI */
+    if (htsmsg_get_s32_or_default(c, "t2mi_format", 0) == 2) {
+      snprintf(chain, len, "pid-ts pid=%u", pid);
+      snprintf(label, llen, "PID %u", pid);
+    } else {
+      if (plp >= 0 && plp <= 255)
+        snprintf(chain, len, "t2mi pid=%u / bbf-ts stream=%d", pid, plp);
+      else
+        snprintf(chain, len, "t2mi pid=%u / bbf-ts", pid);
+      snprintf(label, llen, "T2MI %u\t", pid);
+    }
+    return pid ? 1 : -1;
+  case 2:   /* DAB: EDI in IP in MPE */
+    snprintf(chain, len, "mpe pid=%u / dab-edi %s:%u", pid, ip, port);
+    snprintf(label, llen, "PID %u\t%s", pid, ens);
+    return pid && *ip && port ? 1 : -1;
+  case 3:   /* DAB: ETI-NA in a PID */
+    snprintf(chain, len, "dab-eti pid=%u;pad=%d;bit=%d;inv=%d", pid,
+             htsmsg_get_s32_or_default(c, "dab_eti_padding", 0),
+             htsmsg_get_s32_or_default(c, "dab_eti_offset", 0),
+             htsmsg_get_bool_or_default(c, "dab_eti_inverted", 0) ? 1 : 0);
+    snprintf(label, llen, "%s", ens);
+    return pid ? 1 : -1;
+  case 4:   /* DAB: EDI in IP in GSE, of an input stream or of the single
+             * one of the transponder */
+    snprintf(chain, len, "%s / dab-edi %s:%u", gse, ip, port);
+    if (isi >= 0 && isi <= 255)
+      snprintf(label, llen, "ISI %d\t%s", isi, ens);
+    else
+      snprintf(label, llen, "\t%s", ens);
+    return *ip && port ? 1 : -1;
+  case 5:   /* GSE: an input stream (a sub-mux), or the transponder */
+    return htsmsg_get_str(c, "parent_mux") ? -2 : 0;
+  case 6:   /* DAB: TS NI */
+    snprintf(chain, len, "dab-tsni pid=%u", pid);
+    snprintf(label, llen, "%s", ens);
+    return pid ? 1 : -1;
+  case 7:   /* the TS of an input stream */
+    if (htsmsg_get_str(c, "parent_mux") == NULL)
+      return 0;
+    snprintf(chain, len, "bbf-ts stream=%d", isi);
+    snprintf(label, llen, "ISI %d", isi);
+    return isi >= 0 && isi <= 255 ? 1 : -1;
+  case 8:   /* the stream of an IP group in MPE */
+  case 9:   /* ... in GSE */
+    if ((stage = config_migrate_v27_ip_stage(c)) == NULL)
+      return -1;
+    if (htsmsg_get_s32_or_default(c, "tstype", 0) == 8)
+      snprintf(chain, len, "mpe pid=%u / %s %s:%u", pid, stage, ip, port);
+    else
+      snprintf(chain, len, "%s / %s %s:%u", gse, stage, ip, port);
+    if (htsmsg_get_s32_or_default(c, "tstype", 0) == 8)
+      snprintf(label, llen, "PID %u\t%s:%u", pid, ip, port);
+    else if (isi >= 0 && isi <= 255)
+      snprintf(label, llen, "ISI %d\t%s:%u", isi, ip, port);
+    else
+      snprintf(label, llen, "\t%s:%u", ip, port);
+    return *ip && port && (pid || htsmsg_get_s32_or_default(c, "tstype", 0) == 9) ? 1 : -1;
+  case 0:
+    return 0;
+  default:
+    return -1;
+  }
+}
+
+/* a transponder whose single input stream was a TS in generic BBFrames
+ * ("generic_ts"): the fork kept its services at the transponder, in
+ * tvheadend-ng they are in its sub-mux "bbf-ts". That one is made, the
+ * services go to it. */
+static void
+config_migrate_v27_generic_ts ( const char *net, const char *uuid, htsmsg_t *m )
+{
+  htsmsg_t *c = htsmsg_get_map(m, "config"), *sub, *sc, *svcs;
+  tvh_uuid_t u;
+  char hex[UUID_HEX_SIZE];
+
+  if (c == NULL || (svcs = htsmsg_get_map(c, "services")) == NULL || htsmsg_is_empty(svcs))
+    return;
+  uuid_random(u.bin, sizeof(u.bin));
+  uuid_get_hex(&u, hex);
+  sub = htsmsg_copy(m);
+  sc = htsmsg_get_map(sub, "config");
+  htsmsg_set_str(sc, "chain", "bbf-ts");
+  htsmsg_set_str(sc, "parent", uuid);
+  hts_settings_save(sub, "input/dvb/networks/%s/muxes/%s", net, hex);
+  htsmsg_destroy(sub);
+  htsmsg_delete_field(c, "services");
+  tvhinfo(LS_CONFIG, "mux %s: a TS in generic BBFrames, its services are in the sub-mux %s now",
+          uuid, hex);
+}
+
+static void
+config_migrate_v27 ( void )
+{
+  static const char *fork_fields[] = {
+    "tstype", "parent_mux", "pid", "carrier_sid", "multistream", "generic_ts",
+    "t2mi_plp", "t2mi_format", "gse_content", "dab_ensemble", "dab_pmt_sid",
+    "dab_ip", "dab_port", "dab_eti_padding", "dab_eti_offset", "dab_eti_inverted",
+  };
+  htsmsg_t *nets, *muxes, *m, *c, *svcs;
+  htsmsg_field_t *f, *g;
+  const char *parent, *net, *uuid;
+  char chain[160], label[160];
+  uint32_t sid;
+  size_t i;
+  int r, generic, n = 0, off = 0, gone = 0;
+
+  if ((nets = hts_settings_load_r(1, "input/dvb/networks")) == NULL)
+    return;
+  HTSMSG_FOREACH(f, nets) {
+    net = htsmsg_field_name(f);
+    muxes = hts_settings_load_r(1, "input/dvb/networks/%s/muxes", net);
+    if (muxes == NULL)
+      continue;
+    HTSMSG_FOREACH(g, muxes) {
+      uuid = htsmsg_field_name(g);
+      if ((m = htsmsg_field_get_map(g)) == NULL || (c = htsmsg_get_map(m, "config")) == NULL)
+        continue;
+      for (i = 0; i < ARRAY_SIZE(fork_fields); i++)
+        if (htsmsg_field_find(c, fork_fields[i]))
+          break;
+      if (i == ARRAY_SIZE(fork_fields))
+        continue;
+      parent = htsmsg_get_str(c, "parent_mux");
+      label[0] = '\0';
+      r = config_migrate_v27_chain(c, chain, sizeof(chain), label, sizeof(label));
+      svcs = htsmsg_get_map(c, "services");
+      /* nothing to keep of it, and with its stream id it would load as the
+       * TS of an input stream */
+      if (r < 0 && (svcs == NULL || htsmsg_is_empty(svcs))) {
+        hts_settings_remove("input/dvb/networks/%s/muxes/%s", net, uuid);
+        gone++;
+        continue;
+      }
+      if (r > 0 && parent && *parent) {
+        htsmsg_set_str(c, "chain", chain);
+        htsmsg_set_str(c, "parent", parent);
+        if ((sid = htsmsg_get_u32_or_default(c, "carrier_sid", 0)) != 0)
+          htsmsg_set_u32(c, "parent_service", sid);
+        if (label[0])
+          htsmsg_set_str(c, "label", label);
+        n++;
+      } else if (r != 0) {
+        /* (it would load as another mux of its transponder: off, the probe
+         * of its parent finds it anew; its services stay for their channels) */
+        tvhwarn(LS_CONFIG, "mux %s (type %d) is not taken over as a sub-mux: switched off",
+                uuid, htsmsg_get_s32_or_default(c, "tstype", 0));
+        htsmsg_set_s32(c, "enabled", 0);
+        off++;
+      }
+      generic = r == 0 && htsmsg_get_bool_or_default(c, "generic_ts", 0);
+      for (i = 0; i < ARRAY_SIZE(fork_fields); i++)
+        htsmsg_delete_field(c, fork_fields[i]);
+      if (generic)
+        config_migrate_v27_generic_ts(net, uuid, m);
+      hts_settings_save(m, "input/dvb/networks/%s/muxes/%s", net, uuid);
+    }
+    htsmsg_destroy(muxes);
+  }
+  htsmsg_destroy(nets);
+  if (n || off || gone)
+    tvhinfo(LS_CONFIG, "sub-muxes of the fork: %d taken over, %d switched off, "
+            "%d without services removed (GSE input streams: their contents are "
+            "sub-muxes of the transponder)", n, off, gone);
+}
+
+/*
+ * v27 -> v28 : as v26 for the stream filters, for the preferred audio
+ *              languages of the codec profiles: "qaa" was every code for
+ *              local use (qaa..qtz), it is "q??" now.
+ */
+static void
+config_migrate_v28 ( void )
+{
+  static const char *const keys[] = { "language1", "language2", "language3" };
+  htsmsg_t *c;
+  htsmsg_t *e;
+  htsmsg_field_t *f;
+  const char *s;
+  int i, save;
+
+  /* The profiles are loaded later, so rewrite them on disk. */
+  c = hts_settings_load("codec");
+  if (c == NULL)
+    return;
+  HTSMSG_FOREACH(f, c) {
+    e = htsmsg_field_get_map(f);
+    if (e == NULL) continue;
+    save = 0;
+    for (i = 0; i < ARRAY_SIZE(keys); i++) {
+      s = htsmsg_get_str(e, keys[i]);
+      if (s == NULL || strcmp(s, "qaa")) continue;
+      htsmsg_set_str(e, keys[i], "q??");
+      save = 1;
+    }
+    if (save)
+      hts_settings_save(e, "codec/%s", htsmsg_field_name(f));
+  }
+  htsmsg_destroy(c);
+}
+
+/*
  * Perform backup
  */
 static void
@@ -1670,7 +1930,9 @@ static const config_migrate_t config_migrate_table[] = {
   config_migrate_v23,
   config_migrate_v24,
   config_migrate_v25,
-  config_migrate_v26
+  config_migrate_v26,
+  config_migrate_v27,
+  config_migrate_v28
 };
 
 /*
@@ -2165,6 +2427,7 @@ config_class_uilevel ( void *o, const char *lang )
   return strtab2htsmsg(tab, 1, lang);
 }
 
+#if ENABLE_LINUXDVB_NEUMO
 static htsmsg_t *
 config_class_blindscan_mode_list ( void *o, const char *lang )
 {
@@ -2175,6 +2438,7 @@ config_class_blindscan_mode_list ( void *o, const char *lang )
   };
   return strtab2htsmsg(tab, 1, lang);
 }
+#endif
 
 static htsmsg_t *
 config_class_chiconscheme_list ( void *o, const char *lang )
@@ -2962,6 +3226,8 @@ const idclass_t config_class = {
       .opts   = PO_EXPERT,
       .group  = 8,
     },
+#if ENABLE_LINUXDVB_NEUMO
+    /* (a blind tune needs the Neumo driver) */
     {
       .type   = PT_INT,
       .id     = "blindscan_mode",
@@ -2979,11 +3245,14 @@ const idclass_t config_class = {
       .id     = "blindscan_update_mux",
       .name   = N_("Update mux from blindscan"),
       .desc   = N_("Update mux parameters (frequency, symbol rate, etc.) "
-                   "from blindscan results when signal is locked."),
+                   "from blindscan results when signal is locked "
+                   "(with 'Blind scan' not 'Never'). The symbol rate "
+                   "the NIT gives is then not taken over."),
       .off    = offsetof(config_t, blindscan_update_mux),
       .opts   = PO_EXPERT,
       .group  = 8,
     },
+#endif
 #if ENABLE_VAAPI
     {
       .type   = PT_BOOL,

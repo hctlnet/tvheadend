@@ -100,14 +100,15 @@ sdr_usb_info
 #endif
 }
 
-#if ENABLE_SDR_USB
-/* the gain of the tuner that is nearest to the one asked for */
+/* the gain of the tuner that is nearest to the one asked for, where its
+ * gains are known (a stick, an rtl_tcp radio by the type of its tuner);
+ * else the one asked for */
 static int
-sdr_usb_nearest_gain ( const sdr_source_t *ss, int gain )
+sdr_source_nearest_gain ( const sdr_source_t *ss, int gain )
 {
   int i, best;
 
-  if (ss->ss_ngains <= 0)
+  if (ss->ss_ngains <= 0 || !ss->ss_gains_known)
     return gain;
   best = ss->ss_gains[0];
   for (i = 1; i < ss->ss_ngains; i++)
@@ -115,6 +116,8 @@ sdr_usb_nearest_gain ( const sdr_source_t *ss, int gain )
       best = ss->ss_gains[i];
   return best;
 }
+
+#if ENABLE_SDR_USB
 
 /* the frequency correction and the gain of the tuner (none when the
  * converter samples its input directly): the gain asked for, or - automatic
@@ -129,7 +132,7 @@ sdr_usb_gain ( sdr_source_t *ss, int gain, int ppm )
     return;
   if (gain > 0 || ss->ss_ngains > 0) {
     rtlsdr_set_tuner_gain_mode(ss->ss_dev, 1);
-    rtlsdr_set_tuner_gain(ss->ss_dev, gain > 0 ? sdr_usb_nearest_gain(ss, gain)
+    rtlsdr_set_tuner_gain(ss->ss_dev, gain > 0 ? sdr_source_nearest_gain(ss, gain)
                                                : ss->ss_gains[ss->ss_ngains - 1]);
   } else {
     rtlsdr_set_tuner_gain_mode(ss->ss_dev, 0);
@@ -419,7 +422,7 @@ sdr_tcp_open
       sdr_tcp_command(ss->ss_fd, 0x05, (uint32_t)ppm) ||
       (!direct &&
        (sdr_tcp_command(ss->ss_fd, 0x03, gain > 0 || ss->ss_ngains > 0 ? 1 : 0) ||
-        (gain > 0 && sdr_tcp_command(ss->ss_fd, 0x04, (uint32_t)gain)) ||
+        (gain > 0 && sdr_tcp_command(ss->ss_fd, 0x04, (uint32_t)sdr_source_nearest_gain(ss, gain))) ||
         (gain <= 0 && ss->ss_ngains > 0 &&
          sdr_tcp_command(ss->ss_fd, 0x0d, (uint32_t)ss->ss_ngains - 1))))) {
     snprintf(err, errsize, "the rtl_tcp server closed the connection");
@@ -516,22 +519,19 @@ sdr_source_gain_value ( const sdr_source_t *ss, int index )
   return ss->ss_gains[index];
 }
 
-int
+void
 sdr_source_gain_set ( sdr_source_t *ss, int index )
 {
   if (index < 0 || index >= ss->ss_ngains)
-    return SDR_GAIN_UNKNOWN;
+    return;
   if (ss->ss_fd >= 0) {
     sdr_tcp_command(ss->ss_fd, 0x0d, (uint32_t)index);
-    return sdr_source_gain_value(ss, index);
+    return;
   }
 #if ENABLE_SDR_USB
-  if (ss->ss_dev) {
+  if (ss->ss_dev)
     rtlsdr_set_tuner_gain(ss->ss_dev, ss->ss_gains[index]);
-    return sdr_source_gain_value(ss, index);
-  }
 #endif
-  return SDR_GAIN_UNKNOWN;
 }
 
 ssize_t

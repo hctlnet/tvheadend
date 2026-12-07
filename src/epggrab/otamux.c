@@ -39,6 +39,7 @@
 #define EPGGRAB_OTA_DONE_TIMEOUT     1
 #define EPGGRAB_OTA_DONE_NO_DATA     2
 #define EPGGRAB_OTA_DONE_STOLEN      3
+#define EPGGRAB_OTA_DONE_TUNING      4  /* the tune failed after the start of the mux */
 
 typedef TAILQ_HEAD(epggrab_ota_head,epggrab_ota_mux) epggrab_ota_head_t;
 
@@ -231,6 +232,48 @@ epggrab_ota_kick ( int delay )
   mtimer_arm_rel(&epggrab_ota_kick_timer, epggrab_ota_kick_cb, NULL, sec2mono(delay));
 }
 
+/*
+ * Networks a tune of one of whose muxes failed after its start: until when
+ * their muxes wait for a grab - as when one of their subscriptions fails at
+ * its start (epggrab_ota_kick_cb: the network fails for the round, its muxes
+ * are tried again in a minute). Here the failure comes after the round: the
+ * time is kept by network (only compared, a network gone does no harm).
+ */
+#define EPGGRAB_OTA_NET_WAIT 64
+static struct {
+  mpegts_network_t *mn;
+  int64_t           until;
+} epggrab_ota_net_wait[EPGGRAB_OTA_NET_WAIT];
+
+static void
+epggrab_ota_network_wait ( mpegts_network_t *mn )
+{
+  int i, k = 0;
+
+  for (i = 0; i < EPGGRAB_OTA_NET_WAIT; i++) {
+    if (epggrab_ota_net_wait[i].mn == mn) {
+      k = i;
+      break;
+    }
+    if (epggrab_ota_net_wait[i].until < epggrab_ota_net_wait[k].until)
+      k = i;
+  }
+  epggrab_ota_net_wait[k].mn = mn;
+  epggrab_ota_net_wait[k].until = mclk() + sec2mono(60);
+}
+
+/* the mclk() a network waits until (epggrab_ota_network_wait), 0: none */
+static int64_t
+epggrab_ota_network_waits ( mpegts_network_t *mn )
+{
+  int i;
+
+  for (i = 0; i < EPGGRAB_OTA_NET_WAIT; i++)
+    if (epggrab_ota_net_wait[i].mn == mn)
+      return epggrab_ota_net_wait[i].until > mclk() ? epggrab_ota_net_wait[i].until : 0;
+  return 0;
+}
+
 static void
 epggrab_ota_done ( epggrab_ota_mux_t *om, int reason )
 {
@@ -238,7 +281,8 @@ epggrab_ota_done ( epggrab_ota_mux_t *om, int reason )
     [EPGGRAB_OTA_DONE_COMPLETE]    = "complete",
     [EPGGRAB_OTA_DONE_TIMEOUT]     = "timeout",
     [EPGGRAB_OTA_DONE_NO_DATA]     = "no data",
-    [EPGGRAB_OTA_DONE_STOLEN]      = "stolen"
+    [EPGGRAB_OTA_DONE_STOLEN]      = "stolen",
+    [EPGGRAB_OTA_DONE_TUNING]      = "tuning failed"
   };
   char ubuf[UUID_HEX_SIZE];
   mpegts_mux_t *mm;
@@ -279,6 +323,18 @@ epggrab_ota_done ( epggrab_ota_mux_t *om, int reason )
       if (!map->om_complete)
         tvhwarn(LS_EPGGRAB, "%s - data completion timeout for %s",
                 map->om_module->name, mm->mm_nicename);
+  } else if (reason == EPGGRAB_OTA_DONE_TUNING) {
+    /* as a subscription that failed at its start: this mux and the others
+     * of its network wait a minute (not grabbed again at once, nor the
+     * next one of a network whose tuner can not get there) */
+    epggrab_ota_network_wait(mm->mm_network);
+    if (!om->om_done && om->om_requeue) {
+      TAILQ_INSERT_TAIL(&epggrab_ota_pending, om, om_q_link);
+      om->om_q_type = EPGGRAB_OTA_MUX_PENDING;
+      om->om_retry_time = mclk() + sec2mono(60);
+    } else {
+      om->om_requeue = 0;
+    }
   } else {
     om->om_requeue = 0;
   }
@@ -398,6 +454,8 @@ epggrab_mux_stop ( mpegts_mux_t *mm, void *p, int reason )
 
   if (reason == SM_CODE_NO_INPUT)
     done = EPGGRAB_OTA_DONE_NO_DATA;
+  else if (reason == SM_CODE_TUNING_FAILED)
+    done = EPGGRAB_OTA_DONE_TUNING;
 
   tvhtrace(LS_EPGGRAB, "mux %s (%p) stop", mm->mm_nicename, mm);
   TAILQ_FOREACH(ota, &epggrab_ota_active, om_q_link)
@@ -631,6 +689,14 @@ next_one:
   TAILQ_REMOVE(&epggrab_ota_pending, om, om_q_link);
   om->om_q_type = EPGGRAB_OTA_MUX_IDLE;
 
+  /* a tune of the network failed after its start a while ago: its muxes
+   * wait as for a network that failed in this round */
+  if ((om->om_retry_time = epggrab_ota_network_waits(mm->mm_network)) != 0) {
+    TAILQ_INSERT_TAIL(&epggrab_ota_pending, om, om_q_link);
+    om->om_q_type = EPGGRAB_OTA_MUX_PENDING;
+    goto done;
+  }
+
   /* Check if this network failed before */
   for (i = 0, net = NULL; i < networks_count; i++) {
     net = &networks[i];
@@ -700,13 +766,16 @@ next_one:
   /* Force the grabber */
   tvh_str_set(&om->om_force_modname, modname);
 
-  /* Subscribe */
+  /* Subscribe: never moving a dish (a mux behind a rotor is grabbed while
+   * the dish is known to stand there - moved for a viewer, a recording, a
+   * scan; else it waits as for a busy tuner) */
   om->om_requeue = 1;
   if ((r = mpegts_mux_subscribe(mm, NULL, "epggrab",
                                 SUBSCRIPTION_PRIO_EPG,
                                 SUBSCRIPTION_EPG |
                                 SUBSCRIPTION_ONESHOT |
-                                SUBSCRIPTION_TABLES))) {
+                                SUBSCRIPTION_TABLES |
+                                SUBSCRIPTION_NOMOVE))) {
     if (r != SM_CODE_NO_ADAPTERS) {
       tvhtrace(LS_EPGGRAB, "subscription failed for %s (result %d)", mm->mm_nicename, r);
       TAILQ_INSERT_TAIL(&epggrab_ota_pending, om, om_q_link);

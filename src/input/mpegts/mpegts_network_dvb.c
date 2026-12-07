@@ -21,6 +21,7 @@
 #include "input.h"
 #include "queue.h"
 #include "settings.h"
+#include "filebundle.h"
 #include "mpegts_dvb.h"
 #include "linuxdvb/linuxdvb_private.h"
 #include "dvb_charset.h"
@@ -45,6 +46,12 @@ dvb_network_class_delete ( idnode_t *in )
 {
   mpegts_network_t *mn = (mpegts_network_t*)in;
   char ubuf[UUID_HEX_SIZE];
+
+#if ENABLE_LINUXDVB_NEUMO
+  /* a blindscan of it ends (it would hold its tuner to the end, then save
+   * its result under the directory removed here) */
+  linuxdvb_blindscan_network_gone(mn);
+#endif
 
   /* remove config */
   hts_settings_remove("input/dvb/networks/%s",
@@ -255,6 +262,7 @@ const idclass_t dvb_network_dvbt_class =
   .ic_class      = "dvb_network_dvbt",
   .ic_caption    = N_("DVB-T Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(1),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -278,6 +286,7 @@ const idclass_t dvb_network_dvbc_class =
   .ic_class      = "dvb_network_dvbc",
   .ic_caption    = N_("DVB-C Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -301,6 +310,7 @@ const idclass_t dvb_network_dvbs_class =
   .ic_class      = "dvb_network_dvbs",
   .ic_caption    = N_("DVB-S Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(1),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -334,6 +344,7 @@ const idclass_t dvb_network_atsc_t_class =
   .ic_class      = "dvb_network_atsc_t",
   .ic_caption    = N_("ATSC-T Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -357,6 +368,7 @@ const idclass_t dvb_network_atsc_c_class =
   .ic_class      = "dvb_network_atsc_c",
   .ic_caption    = N_("ATSC-C Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -380,6 +392,7 @@ const idclass_t dvb_network_cablecard_class =
   .ic_class      = "dvb_network_cablecard",
   .ic_caption    = N_("CableCARD Network"),
   .ic_properties = (const property_t[]){
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {}
   }
 };
@@ -390,6 +403,7 @@ const idclass_t dvb_network_isdb_t_class =
   .ic_class      = "dvb_network_isdb_t",
   .ic_caption    = N_("ISDB-T Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -413,6 +427,7 @@ const idclass_t dvb_network_isdb_c_class =
   .ic_class      = "dvb_network_isdb_c",
   .ic_caption    = N_("ISDB-C Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -436,6 +451,7 @@ const idclass_t dvb_network_isdb_s_class =
   .ic_class      = "dvb_network_isdb_s",
   .ic_caption    = N_("ISDB-S Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -459,6 +475,7 @@ const idclass_t dvb_network_dtmb_class =
   .ic_class      = "dvb_network_dtmb",
   .ic_caption    = N_("DTMB Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -482,6 +499,7 @@ const idclass_t dvb_network_dab_class =
   .ic_class      = "dvb_network_dab",
   .ic_caption    = N_("DAB Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(0),
     {
       .type     = PT_STR,
       .id       = "scanfile",
@@ -508,6 +526,36 @@ const idclass_t dvb_network_sdr_class =
   .ic_class      = "dvb_network_sdr",
   .ic_caption    = N_("SDR Network"),
   .ic_properties = (const property_t[]) {
+    MPEGTS_NETWORK_PROP_SUBMUX_FIND(1),
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_fm",
+      .name     = N_("Search FM"),
+      .desc     = N_("A scan of the network looks for stations in the FM "
+                     "band, 87.5 to 108 MHz."),
+      .off      = offsetof(dvb_network_t, ln_sdr_fm),
+      .def.i    = 1,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_dab",
+      .name     = N_("Search DAB"),
+      .desc     = N_("A scan of the network looks for ensembles in the DAB "
+                     "blocks of band III, 5A to 13F."),
+      .off      = offsetof(dvb_network_t, ln_sdr_dab),
+      .def.i    = 1,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_am",
+      .name     = N_("Search AM"),
+      .desc     = N_("A scan of the network looks for AM stations on long, "
+                     "medium and short wave, up to 26 MHz (a radio that "
+                     "samples its antenna directly, and an antenna for "
+                     "these waves)."),
+      .off      = offsetof(dvb_network_t, ln_sdr_am),
+      .def.i    = 0,
+    },
     {}
   }
 };
@@ -558,13 +606,62 @@ dvb_network_check_orbital_pos ( int satpos1, int satpos2 )
   return 0;
 }
 
+/* The mux of the carrier of a NIT entry when its present tuning a lock
+ * confirmed (DVB-S): the frequency within half its symbol rate, the same
+ * polarisation and input stream; not a sub-mux, nor an ignored or disabled
+ * mux. Whatever symbol rate, system or transport stream an outdated NIT
+ * gives: two carriers do not overlap. */
+static dvb_mux_t *
+dvb_network_find_mux_trusted ( dvb_network_t *ln, const dvb_mux_conf_t *dmc )
+{
+  mpegts_mux_t *mm;
+  dvb_mux_t *lm;
+  uint32_t sr;
+
+  if (dmc->dmc_fe_type != DVB_TYPE_S)
+    return NULL;
+  LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link) {
+    if (mpegts_mux_is_submux(mm) || mm->mm_enabled != MM_ENABLE)
+      continue;
+    lm = (dvb_mux_t *)mm;
+    if (lm->lm_tuning.dmc_fe_type != DVB_TYPE_S ||
+        lm->lm_tuning.u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation ||
+        lm->lm_tuning.dmc_fe_stream_id != dmc->dmc_fe_stream_id ||
+        dvb_network_check_orbital_pos(lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos,
+                                      dmc->u.dmc_fe_qpsk.orbital_pos))
+      continue;
+    /* frequencies in kHz, symbol rates in symbols/s */
+    sr = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
+    if (sr == 0 ||
+        2000 * (uint64_t)deltaU32(lm->lm_tuning.dmc_fe_freq, dmc->dmc_fe_freq) >= sr)
+      continue;
+    if (dvb_mux_tuning_trusted(lm))
+      return lm;
+  }
+  return NULL;
+}
+
+/* The main lobes of two DVB-S carriers overlap: their frequencies closer
+ * than half the sum of both symbol rates (frequencies in kHz, symbol rates
+ * in symbols/s). Two carriers cannot share their frequencies. (The search
+ * for a mux whose tuning a lock confirmed takes half the symbol rate of that
+ * mux alone: the rate of an outdated NIT entry may be wrong; a blindscan
+ * peak is the same carrier within a quarter of the smaller rate.) */
+static inline int
+dvb_network_sat_overlap ( const dvb_mux_conf_t *a, const dvb_mux_conf_t *b )
+{
+  return 2 * (uint64_t)deltaU32(a->dmc_fe_freq, b->dmc_fe_freq) <
+         ((uint64_t)a->u.dmc_fe_qpsk.symbol_rate + b->u.dmc_fe_qpsk.symbol_rate) / 1000;
+}
+
 #if ENABLE_LINUXDVB_NEUMO
 /* Find mux by physical parameters only (freq + pol for DVB-S): a transponder
  * of the same stream - not a sub-mux, which shares its transponder's tuning,
- * and not another input stream (ISI) of it. Only DVB-S muxes get the
- * parameters of a blind tune. The same carrier: about the same symbol rate
- * (+-25%), the two overlapping, and the same transport stream when both are
- * known - a narrow carrier next to it is another mux. */
+ * and not another input stream (ISI) of it, nor one of another satellite.
+ * Only DVB-S muxes get the parameters of a blind tune. The same carrier:
+ * about the same symbol rate (+-25%), the two overlapping, and the same
+ * transport stream when both are known - a narrow carrier next to it is
+ * another mux. */
 static dvb_mux_t *
 dvb_network_find_mux_by_physical(dvb_network_t *ln, dvb_mux_conf_t *dmc,
                                  uint32_t onid, uint32_t tsid)
@@ -591,17 +688,19 @@ dvb_network_find_mux_by_physical(dvb_network_t *ln, dvb_mux_conf_t *dmc,
 
     if (lm->lm_tuning.u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation) continue;
 
+    if (dvb_network_check_orbital_pos(lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos,
+                                      dmc->u.dmc_fe_qpsk.orbital_pos)) continue;
+
     /* another transport stream */
     if ((onid != MPEGTS_ONID_NONE && mm->mm_onid != MPEGTS_ONID_NONE && mm->mm_onid != onid) ||
         (tsid != MPEGTS_TSID_NONE && mm->mm_tsid != MPEGTS_TSID_NONE && mm->mm_tsid != tsid))
       continue;
 
-    /* another carrier (frequencies in kHz, symbol rates in symbols/s) */
+    /* another carrier */
     sr2 = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
     if (sr && sr2 &&
         (sr2 < sr - sr / 4 || sr2 > sr + sr / 4 ||
-         2 * (uint64_t)deltaU32(lm->lm_tuning.dmc_fe_freq, dmc->dmc_fe_freq) >=
-           ((uint64_t)sr + sr2) / 1000))
+         !dvb_network_sat_overlap(&lm->lm_tuning, dmc)))
       continue;
 
     return lm;
@@ -696,47 +795,6 @@ dvb_network_find_mux
     mm = mm_alt;
   }
   return (dvb_mux_t *)mm;
-}
-
-/*
- * The satellite mux of the transport stream onid/tsid whose carrier lies on
- * the one described by dmc: the same polarisation, input stream and PLS
- * (compared as gold code: root 1 and gold 0 are the same sequence), and
- * the frequencies closer than half the sum of both symbol rates, so that
- * the main lobes of the two carriers overlap. Two carriers cannot
- * share their frequencies: an entry like this is the same transponder with
- * other parameters (some satellites carry several NITs that do not agree),
- * not another transponder. Another transport stream there (a feed in a
- * slot that changes hands) is left to the scan.
- */
-static dvb_mux_t *
-dvb_network_find_overlap
-  ( dvb_network_t *ln, const dvb_mux_conf_t *dmc, uint32_t onid, uint32_t tsid )
-{
-  mpegts_mux_t *mm;
-  const dvb_mux_conf_t *c;
-  uint64_t span;
-  uint32_t pls;
-
-  if (dmc->dmc_fe_type != DVB_TYPE_S ||
-      onid == MPEGTS_ONID_NONE || tsid == MPEGTS_TSID_NONE)
-    return NULL;
-  pls = dvb_sat_pls(dmc);
-  LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link) {
-    if (mm->mm_onid != onid || mm->mm_tsid != tsid) continue;
-    c = &((dvb_mux_t *)mm)->lm_tuning;
-    if (c->dmc_fe_type != DVB_TYPE_S ||
-        c->u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation ||
-        c->dmc_fe_stream_id != dmc->dmc_fe_stream_id ||
-        dvb_sat_pls(c) != pls)
-      continue;
-    /* frequencies in kHz, symbol rates in symbols/s */
-    span = ((uint64_t)c->u.dmc_fe_qpsk.symbol_rate +
-            dmc->u.dmc_fe_qpsk.symbol_rate) / 1000;
-    if (2 * (uint64_t)deltaU32(c->dmc_fe_freq, dmc->dmc_fe_freq) < span)
-      return (dvb_mux_t *)mm;
-  }
-  return NULL;
 }
 
 #if ENABLE_DECAP
@@ -892,6 +950,76 @@ dvb_network_isi_load ( dvb_network_t *ln )
 }
 #endif
 
+/*
+ * The satellite mux of the transport stream onid/tsid whose carrier lies on
+ * the one described by dmc: the same polarisation, input stream and PLS
+ * (compared as gold code: root 1 and gold 0 are the same sequence), and
+ * the frequencies closer than half the sum of both symbol rates, so that
+ * the main lobes of the two carriers overlap. Two carriers cannot
+ * share their frequencies: an entry like this is the same transponder with
+ * other parameters (some satellites carry several NITs that do not agree),
+ * not another transponder. Another transport stream there (a feed in a
+ * slot that changes hands) is left to the scan.
+ * Only a mux that works with its parameters: enabled, its last scan OK -
+ * else the first description seen would win, also a wrong one that never
+ * worked. With ignored a mux set to ignore (such another description).
+ */
+static dvb_mux_t *
+dvb_network_find_overlap
+  ( dvb_network_t *ln, const dvb_mux_conf_t *dmc, uint32_t onid, uint32_t tsid,
+    int ignored )
+{
+  mpegts_mux_t *mm;
+  const dvb_mux_conf_t *c;
+  uint32_t pls;
+
+  if (dmc->dmc_fe_type != DVB_TYPE_S ||
+      onid == MPEGTS_ONID_NONE || tsid == MPEGTS_TSID_NONE)
+    return NULL;
+  pls = dvb_sat_pls(dmc);
+  LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link) {
+    if (mm->mm_onid != onid || mm->mm_tsid != tsid) continue;
+    if (ignored ? mm->mm_enabled != MM_IGNORE :
+                  (mm->mm_enabled != MM_ENABLE || !MM_SCAN_CHECK_OK(mm))) continue;
+    c = &((dvb_mux_t *)mm)->lm_tuning;
+    if (c->dmc_fe_type != DVB_TYPE_S ||
+        c->u.dmc_fe_qpsk.polarisation != dmc->u.dmc_fe_qpsk.polarisation ||
+        c->dmc_fe_stream_id != dmc->dmc_fe_stream_id ||
+        dvb_sat_pls(c) != pls)
+      continue;
+    if (dvb_network_sat_overlap(c, dmc))
+      return (dvb_mux_t *)mm;
+  }
+  return NULL;
+}
+
+/*
+ * A mux whose scan failed: the NIT may describe its transport stream with
+ * other parameters too, added as ignored while this one worked
+ * (dvb_network_create_mux) - that description may be the right one now.
+ * It is not enabled by itself (a scan fails in a rain fade too, and the
+ * user may have set a mux to ignore): a notice says so.
+ */
+void
+dvb_network_scan_failed ( mpegts_mux_t *mm )
+{
+  dvb_mux_t *lm, *other;
+  char buf1[128], buf2[128];
+
+  if (!idnode_is_instance(&mm->mm_network->mn_id, &dvb_network_class))
+    return;
+  lm = (dvb_mux_t *)mm;
+  other = dvb_network_find_overlap((dvb_network_t *)mm->mm_network, &lm->lm_tuning,
+                                   mm->mm_onid, mm->mm_tsid, 1);
+  if (other == NULL)
+    return;
+  dvb_mux_conf_str(&lm->lm_tuning, buf1, sizeof(buf1));
+  dvb_mux_conf_str(&other->lm_tuning, buf2, sizeof(buf2));
+  tvhnotice(LS_MPEGTS, "%s (%s) failed its scan; the NIT describes it also as %s, "
+            "set to ignore (%s): enable that mux to try it",
+            mm->mm_nicename, buf1, buf2, other->mm_nicename);
+}
+
 static htsmsg_t *
 dvb_network_config_save ( mpegts_network_t *mn, char *filename, size_t fsize )
 {
@@ -985,6 +1113,20 @@ dvb_network_create_mux
 
   ln = (dvb_network_t*)mn;
   mm = dvb_network_find_mux(ln, dmc, onid, tsid, 0, (ln->mn_autodiscovery == MN_DISCOVERY_CHANGE));
+  /* a carrier whose tuning a lock confirmed: the NIT entry is its mux, not
+   * a new one with the NIT's (maybe outdated) parameters */
+  if (!mm) {
+    mm = dvb_network_find_mux_trusted(ln, dmc);
+    /* the entry tells another transport stream than the mux has: it is
+     * outdated - ignored, its ids and parameters do not go into the mux
+     * (nor a new mux for it) */
+    if (mm && ((onid != MPEGTS_ONID_NONE && mm->mm_onid != MPEGTS_ONID_NONE && onid != mm->mm_onid) ||
+               (tsid != MPEGTS_TSID_NONE && mm->mm_tsid != MPEGTS_TSID_NONE && tsid != mm->mm_tsid))) {
+      tvhdebug(LS_MPEGTS, "%s - its tuning is confirmed, a NIT entry for it with onid %04X tsid %04X "
+               "(it has %04X %04X) is ignored", mm->mm_nicename, onid, tsid, mm->mm_onid, mm->mm_tsid);
+      return NULL;
+    }
+  }
   if (!mm && (ln->mn_autodiscovery != MN_DISCOVERY_DISABLE || force)) {
 #if ENABLE_LINUXDVB_NEUMO
     /* Check if mux with same physical parameters exists */
@@ -1007,7 +1149,7 @@ dvb_network_create_mux
         save = 0;
     }
     if (save) {
-      dvb_mux_t *same = force ? NULL : dvb_network_find_overlap(ln, dmc, onid, tsid);
+      dvb_mux_t *same = force ? NULL : dvb_network_find_overlap(ln, dmc, onid, tsid, 0);
       mm = dvb_mux_create0(ln, onid, tsid, dmc, NULL, NULL);
       if (mm && same) {
         /* another description of a transponder we have: kept, so that this
@@ -1032,6 +1174,8 @@ dvb_network_create_mux
     dvb_mux_conf_t tuning_new, tuning_old;
     dvb_mux_t *lm = (dvb_mux_t*)mm;
     int change = (ln->mn_autodiscovery == MN_DISCOVERY_CHANGE) || force;
+    int trusted, read;
+    uint32_t pls;
     /* the nit tables may be inconsistent (like rolloff ping-pong) */
     /* accept information only from one origin mux */
     if (mm->mm_dmc_origin_expire > mclk() && mm->mm_dmc_origin && mm->mm_dmc_origin != origin)
@@ -1070,12 +1214,17 @@ dvb_network_create_mux
     /* Do not change anything else without autodiscovery flag */
     if (!ln->mn_autodiscovery)
       goto save;
+    /* parameters a lock confirmed: the NIT may be outdated, it does not
+     * change them - nor FEC and modulation the demodulator reported */
+    trusted = dvb_mux_tuning_trusted(lm);
+    read = trusted && lm->lm_tuning_ok_src >= DVB_MUX_TUNING_READ;
     /* Handle big diffs that have been allowed through for DVB-S */
-    if (deltaU32(dmc->dmc_fe_freq, tuning_new.dmc_fe_freq) > 4000) {
+    if (!trusted && deltaU32(dmc->dmc_fe_freq, tuning_new.dmc_fe_freq) > 4000) {
       tuning_new.dmc_fe_freq = dmc->dmc_fe_freq;
       save |= CBIT_FREQ;
     }
-    save |= COMPAREN(dmc_fe_modulation, CBIT_MODULATION);
+    if (!read)
+      save |= COMPAREN(dmc_fe_modulation, CBIT_MODULATION);
     save |= COMPAREN(dmc_fe_inversion, CBIT_INVERSION);
     save |= COMPAREN(dmc_fe_rolloff, CBIT_ROLLOFF);
     save |= COMPAREN(dmc_fe_pilot, CBIT_PILOT);
@@ -1093,8 +1242,32 @@ dvb_network_create_mux
     case DVB_TYPE_S:
       save |= COMPARE(u.dmc_fe_qpsk.polarisation, CBIT_POLARISATION);
       /* with "update mux from blindscan" the symbol rate measured by the
-       * blind tune wins over the nominal one of the NIT (no flapping) */
+       * blind tune wins over the nominal one of the NIT (no flapping) -
+       * where blind tunes measure it (Neumo driver, blind scan on) */
+#if ENABLE_LINUXDVB_NEUMO
+      if (!trusted && !(config.blindscan_update_mux && config.blindscan_mode >= 1))
+#else
+      if (!trusted)
+#endif
         save |= COMPARE(u.dmc_fe_qpsk.symbol_rate, CBIT_RATE);
+      if (!trusted) {
+        save |= COMPARE(dmc_fe_stream_id, CBIT_STREAM_ID);
+        /* the scrambling as one: a root code is a gold code told another
+         * way. A gold code the entry tells (0 is the default, also of an
+         * entry without one) replaces mode and code together */
+        pls = dvb_sat_pls(dmc);
+        if (pls != 0 && pls != dvb_sat_pls(&tuning_new)) {
+          tvhtrace(LS_MPEGTS, "create mux gold code %u != lm->lm_tuning gold code %u",
+                   pls, dvb_sat_pls(&tuning_new));
+          if (tuning_new.dmc_fe_pls_mode != DVB_PLS_GOLD)
+            save |= CBIT_PLS_MODE;
+          tuning_new.dmc_fe_pls_mode = DVB_PLS_GOLD;
+          tuning_new.dmc_fe_pls_code = pls;
+          save |= CBIT_PLS_CODE;
+        }
+      }
+      if (!read)
+        save |= COMPAREN(u.dmc_fe_qpsk.fec_inner, CBIT_FEC_INNER);
       break;
     case DVB_TYPE_C:
     case DVB_TYPE_ATSC_C:
@@ -1160,6 +1333,166 @@ dvb_network_create_service
   return s;
 }
 
+/* **************************************************************************
+ * SDR networks: the windows of the spectrum a radio is tuned to
+ * *************************************************************************/
+
+#if ENABLE_SDR
+/* A radio delivers two megahertz at once. The bands are gone through in
+ * windows 1.6 MHz apart (the edges of a window are left out), and a carrier
+ * is received in the window of that grid it lies in - so the carriers a scan
+ * found in one window are received together. A DAB block is received in the
+ * middle of its window. */
+#define SDR_WINDOW_STEP 1600000
+#define SDR_FM_FIRST    88300000    /* 87.5 to 108 MHz: 13 windows */
+#define SDR_FM_WINDOWS  13
+#define SDR_AM_FIRST    1000000     /* 0.2 to 25.8 MHz: 16 windows */
+#define SDR_AM_WINDOWS  16
+#define SDR_DAB_FROM    170000000
+
+/* the middles of the DAB blocks of band III, 5A to 13F, in kHz */
+static const uint32_t sdr_dab_blocks[] = {
+  174928, 176640, 178352, 180064, 181936, 183648, 185360, 187072, 188928, 190640,
+  192352, 194064, 195936, 197648, 199360, 201072, 202928, 204640, 206352, 208064,
+  209936, 211648, 213360, 215072, 216928, 218640, 220352, 222064, 223936, 225648,
+  227360, 229072, 230784, 232496, 234208, 235776, 237488, 239200,
+};
+
+/* within this of the middle of a DAB block a frequency is that block: a
+ * carrier made by hand a little off it gets no window of its own, which
+ * would cover the block again and find its ensemble twice (the blocks are
+ * 1.568 MHz apart at least) */
+#define SDR_DAB_SNAP    780000
+
+uint32_t
+dvb_network_sdr_centre ( uint32_t freq )
+{
+  int64_t first, k;
+  size_t i;
+
+  if (freq >= SDR_DAB_FROM) {
+    for (i = 0; i < ARRAY_SIZE(sdr_dab_blocks); i++)
+      if (llabs((int64_t)freq - (int64_t)sdr_dab_blocks[i] * 1000) < SDR_DAB_SNAP)
+        return sdr_dab_blocks[i] * 1000;
+    return freq;
+  }
+  first = freq >= 30000000 ? SDR_FM_FIRST : SDR_AM_FIRST;
+  k = ((int64_t)freq - first + (freq >= first ? SDR_WINDOW_STEP / 2 : -SDR_WINDOW_STEP / 2)) /
+      SDR_WINDOW_STEP;
+  if (first + k * SDR_WINDOW_STEP < SDR_AM_FIRST)
+    k = (SDR_AM_FIRST - first) / SDR_WINDOW_STEP;
+  return (uint32_t)(first + k * SDR_WINDOW_STEP);
+}
+
+mpegts_mux_t *
+dvb_network_sdr_window ( dvb_network_t *ln, uint32_t freq, int create )
+{
+  const uint32_t centre = dvb_network_sdr_centre(freq);
+  mpegts_mux_t *mm;
+  dvb_mux_t *lm;
+  htsmsg_t *conf;
+
+  LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link) {
+    lm = (dvb_mux_t *)mm;
+    if (lm->lm_sdr_window && lm->lm_tuning.dmc_fe_freq == centre)
+      return mm;
+  }
+  if (!create)
+    return NULL;
+  conf = htsmsg_create_map();
+  htsmsg_add_u32(conf, "frequency", centre);
+  htsmsg_add_bool(conf, "sdr_window", 1);
+  htsmsg_add_s32(conf, "epg", MM_EPG_DISABLE);
+  lm = dvb_mux_create0(ln, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE, NULL, NULL, conf);
+  htsmsg_destroy(conf);
+  if (lm == NULL)
+    return NULL;
+  /* (new, it is scanned at once: its probe finds the carriers in it) */
+  mm = mpegts_mux_post_create((mpegts_mux_t *)lm);
+  idnode_changed(&mm->mm_id);
+  return mm;
+}
+
+/* a scan of the network: the windows of its bands (made where they are not
+ * there yet) and its carriers - a window finds what is in it, a carrier that
+ * is not found any more is tried itself */
+/* whether a window centre is one of a band that is not searched (a window
+ * of no band - for a carrier made by hand - is not) */
+static int
+dvb_network_sdr_band_off ( dvb_network_t *ln, uint32_t centre )
+{
+  size_t i;
+
+  for (i = 0; !ln->ln_sdr_fm && i < SDR_FM_WINDOWS; i++)
+    if (dvb_network_sdr_centre(SDR_FM_FIRST + i * SDR_WINDOW_STEP) == centre)
+      return 1;
+  for (i = 0; !ln->ln_sdr_dab && i < ARRAY_SIZE(sdr_dab_blocks); i++)
+    if (dvb_network_sdr_centre(sdr_dab_blocks[i] * 1000) == centre)
+      return 1;
+  for (i = 0; !ln->ln_sdr_am && i < SDR_AM_WINDOWS; i++)
+    if (dvb_network_sdr_centre(SDR_AM_FIRST + i * SDR_WINDOW_STEP) == centre)
+      return 1;
+  return 0;
+}
+
+static void
+dvb_network_sdr_scan ( mpegts_network_t *mn )
+{
+  dvb_network_t *ln = (dvb_network_t *)mn;
+  mpegts_mux_t *mm, *root;
+  dvb_mux_t *lm;
+  size_t i;
+
+  for (i = 0; ln->ln_sdr_fm && i < SDR_FM_WINDOWS; i++)
+    dvb_network_sdr_window(ln, SDR_FM_FIRST + i * SDR_WINDOW_STEP, 1);
+  for (i = 0; ln->ln_sdr_dab && i < ARRAY_SIZE(sdr_dab_blocks); i++)
+    dvb_network_sdr_window(ln, sdr_dab_blocks[i] * 1000, 1);
+  for (i = 0; ln->ln_sdr_am && i < SDR_AM_WINDOWS; i++)
+    dvb_network_sdr_window(ln, SDR_AM_FIRST + i * SDR_WINDOW_STEP, 1);
+  /* not the windows of a band switched off since they were made, nor what
+   * is in them (they are hidden: the user cannot stop them otherwise) */
+  LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
+    root = mpegts_submux_root(mm);
+    lm = (dvb_mux_t *)root;
+    if (idnode_is_instance(&root->mm_id, &dvb_mux_sdr_class) && lm->lm_sdr_window &&
+        dvb_network_sdr_band_off(ln, lm->lm_tuning.dmc_fe_freq))
+      continue;
+    mpegts_mux_scan_state_set(mm, MM_SCAN_STATE_PEND);
+  }
+}
+
+/* a mux made in an SDR network by hand is a carrier: a frequency, and
+ * nothing said of what is there. Its window is its parent already (the
+ * carriers of a window are its sub-muxes), its chain comes when the probe of
+ * the window finds something at its frequency */
+static void
+dvb_network_sdr_carrier ( dvb_network_t *ln, dvb_mux_t *lm )
+{
+  mpegts_mux_t *mm = (mpegts_mux_t *)lm;
+  mpegts_mux_t *window;
+  char ubuf[UUID_HEX_SIZE];
+
+  if (lm->lm_sdr_window || mpegts_mux_is_submux(mm) ||
+      (mm->mm_sub_parent && mm->mm_sub_parent[0]) || lm->lm_tuning.dmc_fe_freq == 0)
+    return;
+  /* a DAB carrier is its block: at its middle, as its window and the chain
+   * the probe of the window finds there */
+  if (lm->lm_tuning.dmc_fe_freq >= SDR_DAB_FROM &&
+      dvb_network_sdr_centre(lm->lm_tuning.dmc_fe_freq) != lm->lm_tuning.dmc_fe_freq) {
+    tvhinfo(LS_MPEGTS, "%s - a DAB carrier at %u kHz is taken as its block at %u kHz",
+            mm->mm_nicename, lm->lm_tuning.dmc_fe_freq / 1000,
+            dvb_network_sdr_centre(lm->lm_tuning.dmc_fe_freq) / 1000);
+    lm->lm_tuning.dmc_fe_freq = dvb_network_sdr_centre(lm->lm_tuning.dmc_fe_freq);
+    mpegts_mux_update_nice_name(mm);
+  }
+  window = dvb_network_sdr_window(ln, lm->lm_tuning.dmc_fe_freq, 1);
+  if (window == NULL)
+    return;
+  free(mm->mm_sub_parent);
+  mm->mm_sub_parent = strdup(idnode_uuid_as_str(&window->mm_id, ubuf));
+}
+#endif
+
 static mpegts_mux_t *
 dvb_network_mux_create2
   ( mpegts_network_t *mn, htsmsg_t *conf )
@@ -1168,6 +1501,10 @@ dvb_network_mux_create2
   dvb_mux_t *mm;
   mm = dvb_mux_create0(ln, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE,
                        NULL, NULL, conf);
+#if ENABLE_SDR
+  if (mm && ln->ln_type == DVB_TYPE_SDR)
+    dvb_network_sdr_carrier(ln, mm);
+#endif
   return mpegts_mux_post_create((mpegts_mux_t *)mm);
 }
 
@@ -1191,6 +1528,8 @@ dvb_network_create0
   ln = tvh_calloc(1, sizeof(dvb_network_t));
   ln->ln_type = dvb_fe_type_by_network_class(idc);
   assert(ln->ln_type != DVB_TYPE_NONE);
+  /* (of an SDR network: the bands a scan looks through, unless it says) */
+  ln->ln_sdr_fm = ln->ln_sdr_dab = 1;
 
   /* Create */
   if (!(ln = (dvb_network_t*)mpegts_network_create0((void*)ln,
@@ -1203,6 +1542,10 @@ dvb_network_create0
   ln->mn_config_save    = dvb_network_config_save;
   ln->mn_mux_class      = dvb_network_mux_class;
   ln->mn_mux_create2    = dvb_network_mux_create2;
+#if ENABLE_SDR
+  if (ln->ln_type == DVB_TYPE_SDR)
+    ln->mn_scan         = dvb_network_sdr_scan;
+#endif
 
   /* No config */
   if (!conf)
@@ -1279,10 +1622,11 @@ static const idclass_t * dvb_mux_classes[] = {
 
 void dvb_network_init ( void )
 {
-  htsmsg_t *c, *e;
-  htsmsg_field_t *f;
-  const char *s;
-  int i;
+  htsmsg_t *e;
+  fb_dirent **namelist = NULL;
+  const char *s, *name;
+  char path[PATH_MAX];
+  int i, j, n;
 
   /* Load list of mux charset global overrides */
   dvb_charset_init();
@@ -1296,24 +1640,35 @@ void dvb_network_init ( void )
     mpegts_network_register_builder(dvb_network_classes[i],
                                     dvb_network_builder);
 
-  /* Load settings */
-  if (!(c = hts_settings_load_r(1, "input/dvb/networks")))
+  /* Load settings: the config of each network only - its directory has
+   * more (the result of its last blindscan with all spectra), which
+   * hts_settings_load_r() would read and keep until all networks are
+   * made */
+  if (hts_settings_buildpath(path, sizeof(path), "input/dvb/networks") ||
+      (n = fb_scandir(path, &namelist)) < 0)
     return;
 
-  HTSMSG_FOREACH(f, c) {
-    if (!(e = htsmsg_get_map_by_field(f)))  continue;
-    if (!(e = htsmsg_get_map(e, "config"))) continue;
-    if (!(s = htsmsg_get_str(e, "class")))  continue;
-    for (i = 0; i < ARRAY_SIZE(dvb_network_classes); i++) {
-      if (strcmp(s, "dvb_network_atsc") == 0)
-        s = "dvb_network_atsc_t";
-      if(!strcmp(dvb_network_classes[i]->ic_class, s)) {
-        dvb_network_create0(htsmsg_field_name(f), dvb_network_classes[i], e);
-        break;
+  for (j = 0; j < n; j++) {
+    name = namelist[j]->name;
+    if (name[0] == '.' || name[0] == '\0' || name[strlen(name) - 1] == '~' ||
+        !(e = hts_settings_load("input/dvb/networks/%s/config", name))) {
+      free(namelist[j]);
+      continue;
+    }
+    if ((s = htsmsg_get_str(e, "class")) != NULL) {
+      for (i = 0; i < ARRAY_SIZE(dvb_network_classes); i++) {
+        if (strcmp(s, "dvb_network_atsc") == 0)
+          s = "dvb_network_atsc_t";
+        if(!strcmp(dvb_network_classes[i]->ic_class, s)) {
+          dvb_network_create0(name, dvb_network_classes[i], e);
+          break;
+        }
       }
     }
+    htsmsg_destroy(e);
+    free(namelist[j]);
   }
-  htsmsg_destroy(c);
+  free(namelist);
 }
 
 void dvb_network_done ( void )

@@ -599,6 +599,26 @@ typedef enum dvb_polarisation {
   DVB_POLARISATION_OFF            = 0x04
 } dvb_polarisation_t;
 
+/* the side of the LNB a polarisation is received on (its voltage): H with
+ * L, V with R - a circular network's transponders are H and V to a
+ * blindscan */
+static inline int dvb_polarisation_same_side ( int p1, int p2 )
+{
+  return p1 < DVB_POLARISATION_OFF && p2 < DVB_POLARISATION_OFF && (p1 & 1) == (p2 & 1);
+}
+
+/* how far (kHz) the middles of a carrier and a transponder may be apart
+ * to be one: part (1/1000) of sr, the lower of their symbol rates
+ * (symbols/s, 0 if not known); 1 MHz at least for an error of either
+ * frequency, but below sr in kHz - two carriers side by side are 1.05 sr
+ * apart at least (rolloff 0.05), narrow ones closer than 1 MHz */
+static inline uint32_t dvb_carrier_tolerance ( uint32_t sr, uint32_t part )
+{
+  uint32_t t = (uint32_t)((uint64_t)sr * part / 1000000);
+  uint32_t least = sr && sr < 1000000 ? sr / 1000 : 1000;
+  return t > least ? t : least;
+}
+
 #define DVB_NO_STREAM_ID_FILTER (-1)
 
 typedef struct dvb_qpsk_config {

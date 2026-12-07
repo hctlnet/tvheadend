@@ -133,12 +133,17 @@ struct linuxdvb_frontend
   int                       lfe_status2;
   int                       lfe_ioctls;
   int                       lfe_nodata;
+  int                       lfe_nodata_hold;    /* Neumo: the tuner has no lock (it searches anew): the
+                                                 * input thread expects no data and waits for the first
+                                                 * of them again from its next lock */
   int64_t                   lfe_search_failed;  /* Neumo: mclk() since the search has not locked */
   int                       lfe_search_status;  /* the status seen then */
   int                       lfe_search_fails;   /* Neumo: searches that ended without the carrier */
   int                       lfe_blind_narrow;   /* Neumo: a blind tune of a narrow carrier */
   int                       lfe_blind;          /* Neumo: a blind tune */
   int64_t                   lfe_other_retry;    /* Neumo: mclk() of the next search after another carrier */
+  int                       lfe_other_hold;     /* Neumo: locked again, on another carrier: the input
+                                                 * thread drops its packets */
   int                       lfe_freq;
   int64_t                   lfe_monitor;
   mtimer_t                  lfe_monitor_timer;
@@ -148,6 +153,9 @@ struct linuxdvb_frontend
    * Configuration
    */
   char                     *lfe_master;
+  char                      lfe_master_used[UUID_HEX_SIZE]; /* the master tuner it is counted
+                                                           on while its mux runs ("": none) -
+                                                           the setting above may change meanwhile */
   int                       lfe_powersave;
   int                       lfe_tune_repeats;
   uint32_t                  lfe_skip_bytes;
@@ -158,6 +166,7 @@ struct linuxdvb_frontend
   uint32_t                  lfe_sig_multiplier;
   uint32_t                  lfe_snr_multiplier;
   uint32_t                  lfe_grace_period;
+  uint32_t                  lfe_narrow_grace;   /* Neumo: seconds a scan of a narrow carrier gets on top */
 
   /*
    * Neumo DVB driver support
@@ -171,8 +180,6 @@ struct linuxdvb_frontend
    */
   int                       lfe_neumo_detected;     /* 1 if the DVB core is the Neumo one (it answered) */
   int                       lfe_neumo_supported;    /* 1 if driver supports Neumo extensions */
-  uint8_t                   lfe_num_rf_inputs;      /* Number of RF inputs available */
-  int8_t                    lfe_default_rf_input;   /* Default RF input */
   int                       lfe_supports_bbframes;  /* the driver puts out the BBFrames of a transponder */
   int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
   int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
@@ -184,6 +191,15 @@ struct linuxdvb_frontend
    * 0+ = bound to specific RF input
    */
   int8_t                    lfe_rf_input;
+
+#if ENABLE_LINUXDVB_NEUMO
+  /*
+   * A blindscan has the frontend (linuxdvb_blindscan.c): it is busy for
+   * tuning, and its device stays open
+   */
+  struct linuxdvb_blindscan *lfe_blindscan;
+  int                       lfe_blindscan_rf;       /* ... and the RF input alone (DiSEqC, LNB) */
+#endif
 
   /*
    * Satconf (DVB-S only)
@@ -289,6 +305,14 @@ struct linuxdvb_satconf
    */
   mtimer_t               ls_diseqc_timer;
   int                    ls_diseqc_idx;
+  int                    ls_diseqc_again;  /* a device asks to be called again after its wait */
+  linuxdvb_satconf_ele_t *ls_diseqc_lse;   /* the element ls_diseqc_timer goes on with */
+  mpegts_input_t        *ls_diseqc_fe;     /* the tuner the commands of that wait went
+                                              through (ls_drive then, or ls_frontend):
+                                              linuxdvb_satconf_wait_fe() */
+  int                    ls_diseqc_orphan; /* the mux of that wait is gone, ls_mmi is the
+                                              one of a tuner sharing the LNB: the wait's
+                                              end sets the LNB up, tunes nothing */
   int                    ls_rf_retries;    /* FE_SET_RF_INPUT: RF input busy, tried again */
   mtimer_t               ls_rf_timer;      /* ... the next try, for ls_mmi */
   int                    ls_diseqc_repeats;
@@ -322,12 +346,20 @@ struct linuxdvb_satconf
   int                    ls_last_toneburst;
   int                    ls_last_tone_off;
   int                    ls_last_orbital_pos;
+  int                    ls_last_rotor_slot; /* ... and the stored position there (GOTOX,
+                                              external rotor; -1 USALS) */
+  /* a move that was sent (by a DiSEqC command, or told by the external
+   * command) and is not booked as the position yet: where to, and when the
+   * rotor is there. It outlives the mux whose tune sent it */
   int                    ls_last_queued_pos;
-  /* what the external rotor command answered for a position, while a tuner
-   * works there: it is not run again for each client that joins */
-  int                    ls_ext_valid;
-  uint32_t               ls_ext_position;
-  int64_t                ls_ext_arrival;
+  int                    ls_last_queued_slot;
+  int64_t                ls_rotor_arrival; /* mclk() the rotor reaches ls_last_queued_pos */
+  /* the external rotor command started, whose answer is still read (-1:
+   * none): not waited for with the global lock held */
+  int                    ls_ext_rd;
+  pid_t                  ls_ext_pid;          /* its process (group), until it answered */
+  uint32_t               ls_ext_cmd_position; /* started for this position */
+  int64_t                ls_ext_started;      /* mclk() it started */
 };
 
 /*
@@ -410,6 +442,10 @@ struct linuxdvb_en50494
 
   /* runtime */
   uint32_t  le_tune_freq; /* the real frequency to tune to */
+  /* the LNB IF le_tune_freq is the one of (kHz): the requested one (EN
+   * 50494, le_tune_freq has the rest of its rounding), or the one of the
+   * whole MHz of the command (EN 50607, the middle of the user band) */
+  uint32_t  le_tune_if;
 
   /*
    * Unicable master/slave support
@@ -439,6 +475,15 @@ typedef TAILQ_HEAD(,linuxdvb_unicable_group) linuxdvb_unicable_group_list_t;
 
 extern const idclass_t linuxdvb_adapter_class;
 extern const idclass_t linuxdvb_ca_class;
+
+/* each frontend of each linuxdvb adapter: lfe, with th and la as the
+ * variables of the adapter loop (break and continue act on the frontends
+ * of one adapter, as in two loops written out) */
+#define LINUXDVB_FOREACH_FRONTEND(th, la, lfe) \
+  LIST_FOREACH(th, &tvh_hardware, th_link) \
+    if (!idnode_is_instance(&(th)->th_id, &linuxdvb_adapter_class) || \
+        ((la) = (linuxdvb_adapter_t *)(th)) == NULL) {} else \
+      LIST_FOREACH(lfe, &(la)->la_frontends, lfe_link)
 
 extern const idclass_t linuxdvb_frontend_dvbt_class;
 extern const idclass_t linuxdvb_frontend_class;
@@ -486,11 +531,15 @@ int  linuxdvb_adapter_current_weight ( linuxdvb_adapter_t *la );
 
 const void *linuxdvb_frontend_class_active_get ( void *obj );
 
+/* ext_info: what FE_GET_EXTENDED_INFO told of the device (Neumo driver),
+ * NULL without it */
+struct dvb_frontend_extended_info;
 linuxdvb_frontend_t *
 linuxdvb_frontend_create
   ( htsmsg_t *conf, linuxdvb_adapter_t *la, int number,
     const char *fe_path, const char *dmx_path, const char *dvr_path,
-    dvb_fe_type_t type, const char *name, int8_t rf_input );
+    dvb_fe_type_t type, const char *name, int8_t rf_input,
+    const struct dvb_frontend_extended_info *ext_info );
 
 void linuxdvb_frontend_save ( linuxdvb_frontend_t *lfe, htsmsg_t *m );
 
@@ -576,8 +625,16 @@ linuxdvb_diseqc_t *linuxdvb_en50494_create0
   ( const char *name, htsmsg_t *conf, linuxdvb_satconf_ele_t *ls, int port );
 
 void linuxdvb_lnb_destroy     ( linuxdvb_lnb_t *lnb );
+/* a polarizer command still to answer is not waited for any more */
+void linuxdvb_lnb_polarizer_cancel ( linuxdvb_lnb_t *lnb );
 void linuxdvb_switch_destroy  ( linuxdvb_diseqc_t *ld );
 void linuxdvb_rotor_destroy   ( linuxdvb_diseqc_t *ld );
+int linuxdvb_rotor_positioned ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
+/* the external rotor command of the satconf started for the position of
+ * this rotor has not answered yet */
+int linuxdvb_rotor_extcmd_pending ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
+/* ... it is not waited for any more: where the dish stops is not known */
+void linuxdvb_rotor_extcmd_cancel ( linuxdvb_satconf_t *lsp );
 void linuxdvb_en50494_destroy ( linuxdvb_diseqc_t *ld );
 
 htsmsg_t *linuxdvb_lnb_list     ( void *o, const char *lang );
@@ -597,6 +654,8 @@ static inline int linuxdvb_unicable_is_en50494( const char *str )
 
 void linuxdvb_en50494_init (void);
 void linuxdvb_en50494_done (void);
+/* lfe is the master of a Unicable group a slave in use may live on */
+int linuxdvb_unicable_master_needed ( linuxdvb_frontend_t *lfe );
 
 int linuxdvb_diseqc_raw_send (int fd, int len, ...);
 int
@@ -623,16 +682,26 @@ linuxdvb_satconf_t *linuxdvb_satconf_create
 
 void linuxdvb_satconf_destroy ( linuxdvb_satconf_t *ls, int delconf );
 
+/* the element a mux is tuned through (the first of its network) */
+linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mux );
 int linuxdvb_satconf_get_priority
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
 
 int linuxdvb_satconf_get_grace
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm, int nomove );
+
+int linuxdvb_satconf_dish_elsewhere
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
 
 int linuxdvb_satconf_lnb_freq
   ( linuxdvb_satconf_t *ls, mpegts_mux_instance_t *mmi );
 
 void linuxdvb_satconf_post_stop_mux( linuxdvb_satconf_t *ls );
+
+/* the DiSEqC wait of a mux that stopped is over (the rotor arrived): what
+ * the frontend kept open for it may be closed (Neumo) */
+void linuxdvb_frontend_diseqc_done ( linuxdvb_frontend_t *lfe );
 
 int linuxdvb_satconf_power_save( linuxdvb_satconf_t *ls );
 
@@ -648,6 +717,22 @@ void linuxdvb_satconf_reset ( linuxdvb_satconf_t *ls );
 
 static inline int linuxdvb_satconf_fe_fd ( linuxdvb_satconf_t *ls )
   { return ((linuxdvb_frontend_t *)(ls->ls_drive ?: ls->ls_frontend))->lfe_fe_fd; }
+
+/* the tuner a pending DiSEqC wait of the satconf was sent through, NULL
+ * without a wait. Its device feeds the LNB - and a rotor on its way - until
+ * the wait is over, also when the mux of the wait has stopped: it stays open
+ * that long (linuxdvb_frontend_demod_close). The satconf's own tuner, or a
+ * slave that set a free RF input up */
+static inline linuxdvb_frontend_t *linuxdvb_satconf_wait_fe ( linuxdvb_satconf_t *ls )
+  { return ls->ls_active_diseqc ? (linuxdvb_frontend_t *)(ls->ls_diseqc_fe ?: ls->ls_frontend) : NULL; }
+
+/* a wait a stopped mux left ends because the device it was sent through
+ * goes, or the path is set up through another tuner now */
+void linuxdvb_satconf_wait_feed_lost ( linuxdvb_satconf_t *ls );
+void linuxdvb_rotor_feed_lost ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
+/* ... and the device of that tuner, kept open for the wait, closes when
+ * its demod is idle */
+void linuxdvb_frontend_wait_close ( linuxdvb_frontend_t *lfe );
 
 /*
  * FE_SET_PROPERTY and FE_GET_PROPERTY. The headers of the Neumo driver give
@@ -685,12 +770,25 @@ static inline int linuxdvb_frontend_same_rf_input
  * 0 = ok, -1 = failed */
 int linuxdvb_frontend_rf_input_slave ( linuxdvb_frontend_t *lfe );
 
+/* reserve the RF input of the tuner (FE_SET_RF_INPUT, after DTV_CLEAR) in
+ * a mode of the driver, with Unicable or not: the driver's answer */
+int linuxdvb_frontend_rf_input_set ( linuxdvb_frontend_t *lfe, int mode, int unicable );
+
+/* reserve it to set the input up: the driver's answer; *again when an idle
+ * demod still holds the input - closed now, the own reservation given back,
+ * to be tried again (retry: the caller may) */
+int linuxdvb_frontend_rf_input_reserve
+  ( linuxdvb_frontend_t *lfe, int unicable, int retry, int *again, int *closed );
+
 /* close the idle demods still holding the RF input of the tuner (the driver
  * keeps a reservation until the device is closed); returns how many */
 int linuxdvb_frontend_rf_input_release ( linuxdvb_frontend_t *lfe, int except_own );
 
 /* the tuners of other demods that use the RF input of the tuner now */
 int linuxdvb_frontend_rf_input_others ( linuxdvb_frontend_t *lfe );
+
+/* a blindscan has the demod of the tuner, or its RF input alone */
+int linuxdvb_frontend_blindscan_busy ( linuxdvb_frontend_t *lfe );
 
 /* the tuner gives its own reservation of the RF input back (its devices
  * close, the driver frees it when the frontend thread sleeps) / opens its
@@ -702,5 +800,49 @@ int  linuxdvb_frontend_rf_input_reopen ( linuxdvb_frontend_t *lfe );
  * that would join it) can be joined on its RF input for mm */
 int linuxdvb_satconf_rf_input_fits
   ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm );
+#if ENABLE_LINUXDVB_NEUMO
+int linuxdvb_frontend_blindscan_open ( linuxdvb_frontend_t *lfe );
+void linuxdvb_frontend_blindscan_close ( linuxdvb_frontend_t *lfe, int rf_input );
+
+/* where a blindscan stands in the RF path of its element, between two
+ * calls of the functions below (it waits without global_lock in between);
+ * zero for a new path */
+typedef struct linuxdvb_blindscan_path {
+  int rf_done;                 /* the RF input is reserved */
+  int rf_tries;                /* ... was busy this often */
+  int started;                 /* the first commands went out */
+  int idx;                     /* the DiSEqC device to go on with */
+  int tries;                   /* ... called this often, its command has not answered */
+} linuxdvb_blindscan_path_t;
+
+/* For a blindscan, from its thread with global_lock (the frontend is
+ * reserved for it). The rotor of its element is sent to its position
+ * before the first slice: the ms to wait, *again when the function is to
+ * be called again after them; _rotor_done when the dish is there */
+int linuxdvb_satconf_blindscan_rotor
+  ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe,
+    linuxdvb_blindscan_path_t *st, int *again );
+void linuxdvb_satconf_blindscan_rotor_done ( linuxdvb_satconf_ele_t *lse );
+/* the RF path of a satconf element for a frequency and polarisation (RF
+ * input, DiSEqC switch or Unicable command, voltage, tone) as a tune sets it
+ * up, without tuning: 0 with the frequency to give the demodulator (kHz) in
+ * *ifreq, -1, or the ms after which to call it again */
+int linuxdvb_satconf_blindscan_path
+  ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe,
+    uint32_t freq, int vertical, uint32_t *ifreq, linuxdvb_blindscan_path_t *st );
+/* the blindscan gives the tuner back */
+void linuxdvb_satconf_blindscan_end ( linuxdvb_satconf_t *ls );
+uint32_t linuxdvb_satconf_blindscan_if
+  ( linuxdvb_satconf_ele_t *lse, uint32_t freq, int vertical, int *band );
+int linuxdvb_satconf_blindscan_ele_dir
+  ( linuxdvb_satconf_ele_t *lse, uint32_t f, int vertical );
+int linuxdvb_satconf_blindscan_dir ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
+uint32_t linuxdvb_satconf_blindscan_ele_ref
+  ( linuxdvb_satconf_ele_t *lse, uint32_t f, int vertical );
+uint32_t linuxdvb_satconf_blindscan_ref ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
+
+/* a frontend goes away: its blindscan ends first (global_lock) */
+void linuxdvb_blindscan_frontend_gone ( linuxdvb_frontend_t *lfe );
+#endif
 
 #endif /* __TVH_LINUXDVB_PRIVATE_H__ */

@@ -5,8 +5,10 @@
 <script setup lang="ts">
 /*
  * DvbInputsLayout — L3 navigation scaffold inside Configuration → DVB
- * Inputs. Hosts the L3 tabs (TV Adapters / Networks / Muxes /
- * Services / Mux Schedulers) per ExtJS dvr / mpegts wiring.
+ * Inputs. Hosts the L3 tabs (TV Adapters / Tree / Networks / Muxes /
+ * Services / Mux Schedulers) per ExtJS dvr / mpegts wiring - and Tree,
+ * which ExtJS has not: the networks, their muxes and services in one
+ * view (DvbMuxTreeView), next to the three lists of one kind each.
  *
  * Same shape as DvrLayout — PageTabs row above a router-view.
  *
@@ -46,6 +48,7 @@ interface DvbInputsTab {
 
 const ALL_TABS: DvbInputsTab[] = [
   { to: '/configuration/dvb/adapters', label: t('TV adapters'), requiredCapability: 'tvadapters' },
+  { to: '/configuration/dvb/tree', label: t('Tree') },
   { to: '/configuration/dvb/networks', label: t('Networks') },
   { to: '/configuration/dvb/muxes', label: t('Muxes') },
   { to: '/configuration/dvb/services', label: t('Services') },

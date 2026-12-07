@@ -99,10 +99,36 @@ linuxdvb_unicable_fe_before
 }
 
 /*
- * The master of a unicable group: of the tuners marked as master the one
- * with the lowest number (adapter, then frontend) whose device is open - a
- * disabled tuner, or one idle with power save, cannot send. *masters: how
- * many tuners are marked. NULL: none of them is open.
+ * The cable of the master is that of its element of the group now: what it
+ * tunes goes through an element of the group, or, idle, its DiSEqC switch
+ * was last set for one (or never). Else the command of a slave would go to
+ * another port - another LNB - and change the voltage of the master's mux
+ */
+static int
+linuxdvb_unicable_master_on_group ( linuxdvb_satconf_t *ls, uint16_t group_id )
+{
+  linuxdvb_satconf_ele_t *lse = NULL;
+  const linuxdvb_en50494_t *le;
+
+  if (ls->ls_mmi)
+    lse = linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux);
+  if (lse == NULL)
+    lse = ls->ls_last_switch;
+  if (lse == NULL)
+    return 1;
+  le = (const linuxdvb_en50494_t *)lse->lse_en50494;
+  return le && le->le_group_id == group_id;
+}
+
+/*
+ * The master of a unicable group a slave sends through: of the tuners marked
+ * as master the one with the lowest number (adapter, then frontend) whose
+ * device is open - a disabled tuner, or one idle with power save, cannot
+ * send - and that is not on an RF input of a Neumo card: its demod may
+ * listen on another input (a tuner of it in use there). Not one that runs
+ * a blindscan, nor one whose cable is on another element now
+ * (linuxdvb_unicable_master_on_group). *masters: how many tuners are
+ * marked. NULL: none of them is usable.
  * Must be called WITHOUT groups_lock held
  */
 static linuxdvb_satconf_ele_t *
@@ -116,22 +142,62 @@ linuxdvb_unicable_find_master ( linuxdvb_unicable_group_t *group, int *masters )
   linuxdvb_satconf_ele_t *master = NULL;
 
   *masters = 0;
-  LIST_FOREACH(th, &tvh_hardware, th_link) {
-    if (!idnode_is_instance(&th->th_id, &linuxdvb_adapter_class))
+  LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
+    lse = linuxdvb_unicable_master_ele(lfe, group->lug_group_id);
+    if (lse == NULL)
       continue;
-    la = (linuxdvb_adapter_t *)th;
-    LIST_FOREACH(lfe, &la->la_frontends, lfe_link) {
-      lse = linuxdvb_unicable_master_ele(lfe, group->lug_group_id);
-      if (lse == NULL)
-        continue;
-      (*masters)++;
-      if (lfe->lfe_fe_fd > 0 && (mfe == NULL || linuxdvb_unicable_fe_before(lfe, mfe))) {
-        master = lse;
-        mfe = lfe;
-      }
+    (*masters)++;
+    if (lfe->lfe_fe_fd > 0 && !linuxdvb_frontend_rf_port(lfe) &&
+#if ENABLE_LINUXDVB_NEUMO
+        !lfe->lfe_blindscan &&
+#endif
+        linuxdvb_unicable_master_on_group(lfe->lfe_satconf, group->lug_group_id) &&
+        (mfe == NULL || linuxdvb_unicable_fe_before(lfe, mfe))) {
+      master = lse;
+      mfe = lfe;
     }
   }
   return master;
+}
+
+/*
+ * The master of a Unicable group stays on while a slave of the group is in
+ * use (linuxdvb_frontend_monitor): a slave that cannot feed the cable
+ * itself (behind a splitter) receives with the LNB voltage of the master,
+ * which power save would switch off - closed, the master would also be no
+ * master to send through any more. Only a master a slave may send through
+ * (linuxdvb_unicable_find_master: not on an RF input of a Neumo card).
+ * Must be called WITH global_lock held
+ */
+int
+linuxdvb_unicable_master_needed ( linuxdvb_frontend_t *lfe )
+{
+  tvh_hardware_t *th;
+  linuxdvb_adapter_t *la;
+  linuxdvb_frontend_t *lfe2;
+  linuxdvb_satconf_ele_t *lse, *lse2;
+  const linuxdvb_en50494_t *le, *le2;
+
+  lock_assert(&global_lock);
+  if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_satconf || !lfe->mi_enabled ||
+      linuxdvb_frontend_rf_port(lfe))
+    return 0;
+  TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link) {
+    le = (const linuxdvb_en50494_t *)lse->lse_en50494;
+    if (le == NULL || le->le_group_id == 0 || !le->le_is_master)
+      continue;
+    LINUXDVB_FOREACH_FRONTEND(th, la, lfe2) {
+      if (lfe2 == lfe || lfe2->lfe_refcount <= 0 || lfe2->lfe_type != DVB_TYPE_S ||
+          !lfe2->lfe_satconf)
+        continue;
+      TAILQ_FOREACH(lse2, &lfe2->lfe_satconf->ls_elements, lse_link) {
+        le2 = (const linuxdvb_en50494_t *)lse2->lse_en50494;
+        if (le2 && le2->le_group_id == le->le_group_id && !le2->le_is_master)
+          return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 /*
@@ -185,10 +251,13 @@ linuxdvb_unicable_get_master_fd ( linuxdvb_unicable_group_t *group,
   lock_assert(&global_lock);
   lse = linuxdvb_unicable_find_master(group, &masters);
   if (!lse) {
-    /* none marked, or all closed: disabled, or idle with power save */
+    /* none marked, or none usable: disabled, idle with power save, on an
+     * RF input of a Neumo card, in a blindscan, its cable on another
+     * element */
     if (masters)
-      tvhdebug(LS_EN50494, "none of the %d master tuner(s) of unicable group %d is open",
-               masters, group->lug_group_id);
+      tvhdebug(LS_EN50494, "none of the %d master tuner(s) of unicable group %d is "
+               "usable (open, off the RF inputs of a Neumo card, no blindscan, "
+               "its cable on the group)", masters, group->lug_group_id);
     else
       tvhdebug(LS_EN50494, "no master found for unicable group %d", group->lug_group_id);
     return -1;
@@ -293,6 +362,23 @@ linuxdvb_en50494_group_list ( void *o, const char *lang )
   return m;
 }
 
+/* the descriptions of a Unicable group and its master, for both element
+ * classes; the Unicable satconf classes have the same (linuxdvb_satconf.c:
+ * xgettext takes the strings to translate from the .c files) */
+#define LINUXDVB_UNICABLE_GROUP_DESC \
+  N_("Unicable elements in the same group share one cable: their " \
+     "commands are sent one at a time, those of the slaves through the " \
+     "tuner of a master. None = no group.")
+#define LINUXDVB_UNICABLE_MASTER_DESC \
+  N_("This tuner can send the Unicable commands for the " \
+     "members of its group. Of several masters of a group the one " \
+     "with the lowest number that can send does: its tuner is enabled, " \
+     "its cable is on the group (not switched to another element) and it " \
+     "runs no blindscan. A master stays on while a slave of its group " \
+     "receives, also with power save. Without a master that can send, a " \
+     "slave sends itself. A master on an RF input of a Neumo card is left " \
+     "out: its demod may listen on another input.")
+
 extern const idclass_t linuxdvb_diseqc_class;
 
 const idclass_t linuxdvb_en50494_class =
@@ -353,9 +439,7 @@ const idclass_t linuxdvb_en50494_class =
       .type   = PT_U16,
       .id     = "unicable_group",
       .name   = N_("Unicable group"),
-      .desc   = N_("Unicable elements in the same group share one cable: their "
-                   "commands are sent one at a time, those of the slaves through the "
-                   "tuner of a master. None = no group."),
+      .desc   = LINUXDVB_UNICABLE_GROUP_DESC,
       .off    = offsetof(linuxdvb_en50494_t, le_group_id),
       .list   = linuxdvb_en50494_group_list,
       .opts   = PO_ADVANCED,
@@ -364,10 +448,7 @@ const idclass_t linuxdvb_en50494_class =
       .type   = PT_BOOL,
       .id     = "is_master",
       .name   = N_("Unicable master"),
-      .desc   = N_("This element's tuner can send the Unicable commands for the "
-                   "members of its group. Of several masters of a group the one "
-                   "with the lowest number whose tuner is open sends; without one "
-                   "(disabled, or idle with power save) a slave sends itself."),
+      .desc   = LINUXDVB_UNICABLE_MASTER_DESC,
       .off    = offsetof(linuxdvb_en50494_t, le_is_master),
       .opts   = PO_ADVANCED,
     },
@@ -433,9 +514,7 @@ const idclass_t linuxdvb_en50607_class =
       .type   = PT_U16,
       .id     = "unicable_group",
       .name   = N_("Unicable group"),
-      .desc   = N_("Unicable elements in the same group share one cable: their "
-                   "commands are sent one at a time, those of the slaves through the "
-                   "tuner of a master. None = no group."),
+      .desc   = LINUXDVB_UNICABLE_GROUP_DESC,
       .off    = offsetof(linuxdvb_en50494_t, le_group_id),
       .list   = linuxdvb_en50494_group_list,
       .opts   = PO_ADVANCED,
@@ -444,10 +523,7 @@ const idclass_t linuxdvb_en50607_class =
       .type   = PT_BOOL,
       .id     = "is_master",
       .name   = N_("Unicable master"),
-      .desc   = N_("This element's tuner can send the Unicable commands for the "
-                   "members of its group. Of several masters of a group the one "
-                   "with the lowest number whose tuner is open sends; without one "
-                   "(disabled, or idle with power save) a slave sends itself."),
+      .desc   = LINUXDVB_UNICABLE_MASTER_DESC,
       .off    = offsetof(linuxdvb_en50494_t, le_is_master),
       .opts   = PO_ADVANCED,
     },
@@ -536,6 +612,7 @@ linuxdvb_en50494_tune_internal
     if (linuxdvb_en50494_freq0(le, freq, &rfreq, &t))
       return -1;
     le->le_tune_freq = rfreq;
+    le->le_tune_if = freq;
     /* 2 data fields (16bit) */
     data1  = (le->le_id & 7) << 5;        /* 3bit user-band */
     data1 |= (le->le_position & 1) << 4;  /* 1bit position (satellite A(0)/B(1)) */
@@ -549,6 +626,7 @@ linuxdvb_en50494_tune_internal
     if (linuxdvb_en50607_freq0(le, freq, &rfreq, &t))
       return -1;
     le->le_tune_freq = rfreq;
+    le->le_tune_if = (t + 100) * 1000;
     /* 3 data fields (24bit) */
     data1  = (le->le_id & 0x1f) << 3;     /* 5bit user-band */
     data1 |= (t >> 8) & 7;                /* 3bit transponder value bit 1-3 */
@@ -637,7 +715,11 @@ linuxdvb_en50494_tune_internal
 }
 
 /* wait until no other thread is setting up the switch (lock); after
- * waiting for another one, give the switch 20ms */
+ * waiting for another one, give the switch 20ms. (Every caller of the tune
+ * holds global_lock - the tune of a mux, and the thread of a
+ * blindscan: the commands of a cable already go out one at a time, and
+ * neither this lock nor the one of a group is ever waited for. They stay
+ * for a caller without global_lock) */
 static int
 linuxdvb_en50494_lock_cable ( tvh_mutex_t *lock )
 {
@@ -693,14 +775,7 @@ linuxdvb_en50494_tune
   if (group && !le->le_is_master &&
       !linuxdvb_frontend_rf_port((linuxdvb_frontend_t *)lsp->ls_frontend)) {
     int mfd = linuxdvb_unicable_get_master_fd(group, &master);
-    if (mfd >= 0 &&
-        linuxdvb_frontend_rf_port((linuxdvb_frontend_t *)master->lse_parent->ls_frontend)) {
-      /* nor through a master on an RF input of a Neumo card: its demod may
-       * listen on another input (a tuner of it in use there) */
-      tvhlog(tvhlog_limit(&group->lug_nomaster_log, 3600) ? LOG_WARNING : LOG_DEBUG,
-             LS_EN50494, "group %d: the master is on an RF input of a Neumo card, "
-             "the slave sends itself", le->le_group_id);
-    } else if (mfd >= 0) {
+    if (mfd >= 0) {
       fd = mfd;
       volt_lsp = master->lse_parent;
       tvhtrace(LS_EN50494, "slave routing through master: group=%d fd=%d",
@@ -708,7 +783,7 @@ linuxdvb_en50494_tune
     } else {
       /* each tune while the master is in power save: once an hour */
       tvhlog(tvhlog_limit(&group->lug_nomaster_log, 3600) ? LOG_WARNING : LOG_DEBUG,
-             LS_EN50494, "group %d: master not available, the slave sends itself",
+             LS_EN50494, "group %d: no usable master, the slave sends itself",
              le->le_group_id);
     }
   }

@@ -224,6 +224,11 @@ codec_profile_audio_class_language_list(void *obj, const char *lang)
             }
         }
         htsmsg_add_msg(list, NULL, map);
+        /* after "qaa", the one of them the table has: the others (a single
+         * code is compared as it is, transcoder.c) and all of them - the
+         * list the stream filters offer */
+        if (!strcmp(lc->code2b, "qaa"))
+            lang_code_list_local(list, lang);
         lc++;
     }
     return list;

@@ -29,6 +29,33 @@
 #include "input/mpegts/mpegts_decap.h"
 #endif
 
+#if ENABLE_MPEGTS_DVB
+#include "input/mpegts/mpegts_dvb.h"
+#endif
+
+/*
+ * Stream type 0x80 is of the range a network uses as it likes. Upstream
+ * reads it as MPEG-2 video everywhere: North American cable has its video
+ * there (DigiCipher II) - over a cable tuner, and as well over IPTV, from a
+ * file or a pipe. On a DVB mux it is data - a DAB ensemble, the feed of a
+ * transmitter -, and nothing in a PMT tells the two apart: a service with
+ * such a stream would be television, with a video stream that is none.
+ * So by the mux: no video on a DVB-S, DVB-T or DVB-C mux (and in what is
+ * unpacked from one - there it is a private stream, for the stages), video
+ * as upstream has it on any other.
+ */
+static inline int
+dvb_psi_pmt_0x80_video ( mpegts_mux_t *mm )
+{
+#if ENABLE_MPEGTS_DVB
+  return mm == NULL || !(idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) ||
+                         idnode_is_instance(&mm->mm_id, &dvb_mux_dvbt_class) ||
+                         idnode_is_instance(&mm->mm_id, &dvb_mux_dvbc_class));
+#else
+  return 1;
+#endif
+}
+
 /*
  * PMT processing
  */
@@ -385,8 +412,14 @@ dvb_psi_parse_pmt
   int codec_receiver_mix;
   int receiver_mix;
   mpegts_mux_t *mux = mt->mt_mux;
+  /* the service of the set, when it is one of a mux */
+  mpegts_service_t *ms = set->set_service && set->set_service->s_source_type == S_MPEG_TS
+                         ? (mpegts_service_t *)set->set_service : NULL;
   caid_t *c, *cn;
+  char listed[2048];   /* all the streams of the largest PMT: ~200 of 9 bytes */
+  size_t listed_len = 0;
 
+  listed[0] = '\0';
   version = (ptr[2] >> 1) & 0x1f;
   pcr_pid = extract_pid(ptr + 5);
   dllen   = (ptr[7] & 0xf) << 8 | ptr[8];
@@ -431,9 +464,9 @@ dvb_psi_parse_pmt
 
 #if ENABLE_DECAP
   /* what the streams of this PMT announce */
-  if (set->set_service && set->set_service->s_source_type == S_MPEG_TS) {
-    ((mpegts_service_t *)set->set_service)->s_announced_count = 0;
-    ((mpegts_service_t *)set->set_service)->s_other_pids_count = 0;
+  if (ms) {
+    ms->s_announced_count = 0;
+    ms->s_other_pids_count = 0;
   }
 #endif
 
@@ -444,6 +477,10 @@ dvb_psi_parse_pmt
     dllen   = (ptr[3] & 0xf) << 8 | ptr[4];
     tvhdebug(mt->mt_subsys, "%s:  pid %04X estype %d", mt->mt_name, pid, estype);
     tvhlog_hexdump(mt->mt_subsys, ptr, 5);
+    /* what the PMT lists, as it lists it */
+    if (listed_len + 12 < sizeof(listed))
+      listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, "%s%u:%u",
+                             listed_len ? "," : "", pid, estype);
 
     ptr += 5;
     len -= 5;
@@ -517,8 +554,9 @@ dvb_psi_parse_pmt
       hts_stream_type = SCT_HEVC;
       break;
 
-    case 0x80:	/* DigiCipher II (North American cable) encrypted MPEG-2 */
-      hts_stream_type = SCT_MPEG2VIDEO;
+    case 0x80:
+      if (dvb_psi_pmt_0x80_video(mux))
+        hts_stream_type = SCT_MPEG2VIDEO;
       break;
 
     case 0x81:
@@ -655,9 +693,7 @@ dvb_psi_parse_pmt
 #if ENABLE_DECAP
     /* a stream tvheadend makes nothing of: a stage may tell it as its own
      * by what the PMT says of it, the service announces it then */
-    if (hts_stream_type == SCT_UNKNOWN && es_desc_len >= 0 && set->set_service &&
-        set->set_service->s_source_type == S_MPEG_TS) {
-      mpegts_service_t *ms = (mpegts_service_t *)set->set_service;
+    if (hts_stream_type == SCT_UNKNOWN && ms) {
       mpegts_decap_pmt_stream(ms, pid, estype, es_desc, es_desc_len);
       /* ... and whatever it is, it is a stream of this service */
       if (ms->s_other_pids_count < MPEGTS_SERVICE_OTHER_PIDS)
@@ -667,8 +703,7 @@ dvb_psi_parse_pmt
 
     /* a PID a sub-mux is unpacked from: a stream of the service whatever is
      * in it - carried and descrambled with it, not decoded */
-    if (set->set_service && set->set_service->s_source_type == S_MPEG_TS &&
-        mpegts_service_carries((mpegts_service_t *)set->set_service, pid))
+    if (ms && mpegts_service_carries(ms, pid))
       hts_stream_type = SCT_PRIVATE;
 
     if (hts_stream_type != SCT_UNKNOWN) {
@@ -713,7 +748,7 @@ dvb_psi_parse_pmt
       }
 
       if(st->es_receiver_mix != receiver_mix) {
-        update |= PMT_UPDATE_AUDIO_TYPE;
+        update |= PMT_UPDATE_RECEIVER_MIX;
         st->es_receiver_mix = receiver_mix;
       }
 
@@ -765,6 +800,15 @@ dvb_psi_parse_pmt
     position++;
   }
 
+  /* the list of the streams, for a service: kept when it is another now */
+  if (ms) {
+    if (strcmp(ms->s_pmt_streams ?: "", listed)) {
+      free(ms->s_pmt_streams);
+      ms->s_pmt_streams = strdup(listed);
+      update |= PMT_UPDATE_STREAM_LIST;
+    }
+  }
+
   /* Handle PCR 'elementary stream' */
   if (!pcr_shared) {
     st = elementary_stream_type_modify(set, set->set_pcr_pid, SCT_PCR);
@@ -814,7 +858,7 @@ dvb_psi_parse_pmt
 
   if (update) {
     tvhdebug(mt->mt_subsys, "%s: Service \"%s\" PMT (version %d) updated"
-     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
+     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
      mt->mt_name,
      nicename, version,
      update&PMT_UPDATE_PCR               ? ", PCR PID changed":"",
@@ -823,6 +867,7 @@ dvb_psi_parse_pmt
      update&PMT_UPDATE_STREAM_DELETED    ? ", Stream deleted":"",
      update&PMT_UPDATE_LANGUAGE          ? ", Language changed":"",
      update&PMT_UPDATE_AUDIO_TYPE        ? ", Audio type changed":"",
+     update&PMT_UPDATE_RECEIVER_MIX      ? ", Receiver mix changed":"",
      update&PMT_UPDATE_AUDIO_VERSION     ? ", Audio version changed":"",
      update&PMT_UPDATE_FRAME_DURATION    ? ", Frame duration changed":"",
      update&PMT_UPDATE_COMPOSITION_ID    ? ", Composition ID changed":"",
@@ -836,7 +881,8 @@ dvb_psi_parse_pmt
      update&PMT_UPDATE_COMPONENT_TAG     ? ", Component tag changed":"",
      update&PMT_UPDATE_SUBTITLE_TYPE     ? ", Subtitle type changed":"",
      update&PMT_UPDATE_TELETEXT_PAGE     ? ", Teletext initial page changed":"",
-     update&PMT_REORDERED                ? ", PIDs reordered":"");
+     update&PMT_REORDERED                ? ", PIDs reordered":"",
+     update&PMT_UPDATE_STREAM_LIST       ? ", List of streams changed":"");
   }
 
   return update;
@@ -885,11 +931,13 @@ dvb_pmt_callback
   /* Only restart if something that our clients worry about did change */
   restart = 0;
   if (update) {
+    /* (nor does the list of what the PMT has change what they get) */
     if (update & ~(PMT_UPDATE_NEW_CA_STREAM |
                    PMT_UPDATE_NEW_CAID |
                    PMT_UPDATE_CA_PROVIDER_CHANGE |
                    PMT_UPDATE_CAID_DELETED |
-                   PMT_UPDATE_CAID_PID)) {
+                   PMT_UPDATE_CAID_PID |
+                   PMT_UPDATE_STREAM_LIST)) {
       restart = s->s_status == SERVICE_RUNNING;
     }
   }

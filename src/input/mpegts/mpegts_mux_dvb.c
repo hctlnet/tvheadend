@@ -22,6 +22,7 @@
 #include "mpegts_dvb.h"
 #include "queue.h"
 #include "settings.h"
+#include "notify.h"
 
 #include <sys/types.h>
 #include <sys/ioctl.h>
@@ -441,6 +442,12 @@ dvb_mux_isi_follow ( mpegts_mux_t *mm )
   if (isi < 0 || (parent = mpegts_mux_find(mm->mm_sub_parent)) == NULL ||
       !idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
     return;
+  /* the transponder is found near the stream's own tuning only (other FEC,
+   * delivery system, PLS: a mux of the transponder that never locked, an
+   * upstream configuration made one for the NIT entry): the stream follows
+   * a tuning that locked, and keeps its own when that locked */
+  if (!dvb_mux_tuning_trusted((dvb_mux_t *)parent) || dvb_mux_tuning_trusted(lm))
+    return;
   dmc = ((dvb_mux_t *)parent)->lm_tuning;
   dmc.dmc_fe_stream_id = isi;
   dvb_mux_conf_str(&dmc, now, sizeof(now));
@@ -476,6 +483,31 @@ dvb_mux_dvbs_class_matype_get ( void *o )
              lm->lm_matype & 0x20 ? "single stream" : "multistream",
              dvb_matype_stream_type(lm->lm_matype));
   return &prop_sbuf_ptr;
+}
+
+/* tuned for its BBFrames: what is shown and saved is what holds - not what
+ * a scan tries until the frames confirmed it (lm_frames_trial) */
+static const void *
+dvb_mux_dvbs_class_frames_get ( void *o )
+{
+  static int frames;
+  const dvb_mux_t *lm = o;
+
+  frames = lm->lm_frames && !lm->lm_frames_trial;
+  return &frames;
+}
+
+static int
+dvb_mux_dvbs_class_frames_set ( void *o, const void *v )
+{
+  dvb_mux_t *lm = o;
+  const int frames = !!*(const int *)v;
+
+  if (frames == (lm->lm_frames && !lm->lm_frames_trial))
+    return 0;
+  lm->lm_frames = frames;
+  lm->lm_frames_trial = 0;
+  return 1;
 }
 
 static const void *
@@ -589,7 +621,8 @@ const idclass_t dvb_mux_dvbs_class =
                      "of a multistream transponder, GSE, a transport "
                      "stream in generic frames). Needs a tuner whose "
                      "driver puts them out."),
-      .off      = offsetof(dvb_mux_t, lm_frames),
+      .get      = dvb_mux_dvbs_class_frames_get,
+      .set      = dvb_mux_dvbs_class_frames_set,
       .opts     = PO_EXPERT
     },
     {
@@ -602,6 +635,31 @@ const idclass_t dvb_mux_dvbs_class =
                      "for its BBFrames by it."),
       .get      = dvb_mux_dvbs_class_matype_get,
       .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
+    },
+    {
+      .type     = PT_TIME,
+      .id       = "tuning_ok",
+      .name     = N_("Tuning confirmed"),
+      .desc     = N_("When a tune with the present tuning parameters last "
+                     "locked. The NIT does not change such parameters, nor "
+                     "adds another mux for the carrier, unless scans failed "
+                     "for a day after that."),
+      .off      = offsetof(dvb_mux_t, lm_tuning_ok),
+      .opts     = PO_RDONLY | PO_EXPERT,
+    },
+    {
+      .type     = PT_U32,
+      .id       = "tuning_ok_key",
+      .name     = N_("Tuning confirmed (key)"),
+      .off      = offsetof(dvb_mux_t, lm_tuning_ok_key),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "tuning_ok_src",
+      .name     = N_("Tuning confirmed (source)"),
+      .off      = offsetof(dvb_mux_t, lm_tuning_ok_src),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
     },
     {
       .type     = PT_STR,
@@ -1234,18 +1292,277 @@ const idclass_t dvb_mux_sdr_class =
       .type     = PT_U32,
       .id       = "frequency",
       .name     = N_("Frequency (Hz)"),
-      .desc     = N_("The frequency in the middle of the window (in Hertz): "
-                     "the radio delivers the megahertz to each side of it."),
+      .desc     = N_("The frequency of the carrier (in Hertz): of an FM or "
+                     "AM station, the middle of a DAB block. What is "
+                     "there a scan finds out."),
       .off      = offsetof(dvb_mux_t, lm_tuning.dmc_fe_freq),
       .set      = dvb_mux_dvbt_class_frequency_set,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "sdr_window",
+      .name     = N_("Window"),
+      .desc     = N_("A window of the spectrum the radio is tuned to: made "
+                     "for the carriers in it, not shown."),
+      .off      = offsetof(dvb_mux_t, lm_sdr_window),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT | PO_NOUI,
     },
     {}
   }
 };
 
 /* **************************************************************************
+ * SDR networks: carriers and windows
+ * *************************************************************************/
+
+uint32_t
+dvb_mux_sdr_chain_freq ( const char *chain, uint32_t centre )
+{
+  const char *a, *end;
+  char *e;
+  unsigned long khz;
+
+  /* the address of the first stage: what follows its name, up to the next
+   * stage; "khz=<n>" is at its start */
+  if (chain == NULL)
+    return centre;
+  chain += strspn(chain, " ");
+  a = chain + strcspn(chain, " /");
+  a += strspn(a, " ");
+  end = strchr(chain, '/');
+  if (strncmp(a, "khz=", 4) || (end && a > end))
+    return centre;
+  khz = strtoul(a + 4, &e, 10);
+  if (e == a + 4 || khz == 0 || khz > 4000000)
+    return centre;
+  return (uint32_t)khz * 1000;
+}
+
+mpegts_mux_t *
+dvb_mux_sdr_scan_through ( mpegts_mux_t *mm )
+{
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  mpegts_mux_t *window;
+
+  if (!idnode_is_instance(&mm->mm_id, &dvb_mux_sdr_class) || lm->lm_sdr_window ||
+      mpegts_mux_is_submux(mm) || mm->mm_sub_parent == NULL)
+    return NULL;
+  window = mpegts_mux_find(mm->mm_sub_parent);
+  return window && window != mm && window->mm_hidden ? window : NULL;
+}
+
+/* **************************************************************************
  * Class methods
  * *************************************************************************/
+
+/*
+ * Tuning parameters a lock confirmed (DVB-S). A key of the parameters a
+ * lock depends on - system, symbol rate, polarisation, stream and PLS -
+ * tells whether the present ones are still those (another change, by
+ * hand or by the NIT, makes them unconfirmed until the next lock).
+ */
+uint32_t
+dvb_mux_tuning_key ( const dvb_mux_conf_t *dmc )
+{
+  uint32_t v[] = {
+    dmc->dmc_fe_delsys, dmc->u.dmc_fe_qpsk.symbol_rate, dmc->u.dmc_fe_qpsk.polarisation,
+    (uint32_t)dmc->dmc_fe_stream_id, dmc->dmc_fe_pls_mode, dmc->dmc_fe_pls_code
+  };
+  uint32_t h = 2166136261u;
+  size_t i;
+
+  for (i = 0; i < ARRAY_SIZE(v); i++) {
+    h = (h ^ (v[i] & 0xffff)) * 16777619u;
+    h = (h ^ (v[i] >> 16)) * 16777619u;
+  }
+  return h ?: 1;
+}
+
+/* a tune with the present parameters locked (src: DVB_MUX_TUNING_*);
+ * saved when the parameters or the source changed, or a day after the
+ * last save - not at every tune */
+void
+dvb_mux_tuning_confirmed ( dvb_mux_t *lm, int src )
+{
+  uint32_t key;
+  time_t now = gclk();
+  int save;
+
+  if (lm->lm_tuning.dmc_fe_type != DVB_TYPE_S)
+    return;
+  key = dvb_mux_tuning_key(&lm->lm_tuning);
+  /* a later plain lock does not lower what the demodulator confirmed */
+  if (key == lm->lm_tuning_ok_key && lm->lm_tuning_ok_src > src)
+    src = lm->lm_tuning_ok_src;
+  save = key != lm->lm_tuning_ok_key || src != lm->lm_tuning_ok_src ||
+         now - lm->lm_tuning_ok >= 24 * 3600;
+  lm->lm_tuning_ok = now;
+  lm->lm_tuning_ok_key = key;
+  lm->lm_tuning_ok_src = src;
+  if (save)
+    idnode_changed(&lm->mm_id);
+}
+
+/* a scan with the present parameters failed */
+void
+dvb_mux_tuning_failed ( dvb_mux_t *lm )
+{
+  time_t now = gclk();
+
+  if (lm->lm_tuning_failed_first <= lm->lm_tuning_ok)
+    lm->lm_tuning_failed_first = now;
+  lm->lm_tuning_failed = now;
+}
+
+/* the present parameters locked, and since then scans did not fail for
+ * a day (failures within a day may be the weather) */
+int
+dvb_mux_tuning_trusted ( const dvb_mux_t *lm )
+{
+  if (lm->lm_tuning.dmc_fe_type != DVB_TYPE_S || !lm->lm_tuning_ok ||
+      lm->lm_tuning_ok_key != dvb_mux_tuning_key(&lm->lm_tuning))
+    return 0;
+  return lm->lm_tuning_failed_first <= lm->lm_tuning_ok ||
+         lm->lm_tuning_failed - lm->lm_tuning_failed_first < 24 * 3600;
+}
+
+/* a mux a blindscan created whose scan failed goes again (a tasklet: the
+ * scan is still finishing) */
+static void
+dvb_mux_blindscan_delete_cb ( void *opaque, int disarmed )
+{
+  char *uuid = opaque;
+  mpegts_mux_t *mm;
+
+  if (!disarmed) {
+    tvh_mutex_lock(&global_lock);
+    mm = mpegts_mux_find(uuid);
+    /* nothing found, or the carrier is another mux (dvb_mux_blindscan_done) */
+    /* (one that waits in a scan queue - the idle scan queues each mux
+     * again at once - goes too: the delete takes it out of the queue; a
+     * running scan is left alone) */
+    if (mm && idnode_is_instance(&mm->mm_id, &dvb_mux_class) &&
+        dvb_mux_blind_gone((dvb_mux_t *)mm) &&
+        mm->mm_scan_state != MM_SCAN_STATE_ACTIVE) {
+      tvhinfo(LS_MPEGTS, "%s - blindscan: deleted", mm->mm_nicename);
+      mm->mm_delete(mm, 1);
+    }
+    tvh_mutex_unlock(&global_lock);
+  }
+  free(uuid);
+}
+
+/* another transponder of the network where a new mux locked: the same
+ * polarisation, within a quarter of the lower symbol rate (the new one's
+ * frequency is measured, not estimated from a spectrum as in lb_mux_at;
+ * 1 MHz at least, a narrow carrier less: dvb_carrier_tolerance) */
+static dvb_mux_t *
+dvb_mux_blindscan_same ( dvb_mux_t *lm )
+{
+  mpegts_mux_t *mm;
+  dvb_mux_t *lm2;
+  uint32_t tol;
+
+  LIST_FOREACH(mm, &lm->mm_network->mn_muxes, mm_network_link) {
+    if (mm == (mpegts_mux_t *)lm || !idnode_is_instance(&mm->mm_id, &dvb_mux_class) ||
+        mpegts_mux_is_submux(mm))
+      continue;
+    lm2 = (dvb_mux_t *)mm;
+    if (lm2->lm_tuning.dmc_fe_type != DVB_TYPE_S ||
+        !dvb_polarisation_same_side(lm2->lm_tuning.u.dmc_fe_qpsk.polarisation,
+                                    lm->lm_tuning.u.dmc_fe_qpsk.polarisation))
+      continue;
+    tol = dvb_carrier_tolerance(MIN(lm2->lm_tuning.u.dmc_fe_qpsk.symbol_rate,
+                                    lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate), 250);
+    if (deltaU32(lm2->lm_tuning.dmc_fe_freq, lm->lm_tuning.dmc_fe_freq) <= tol)
+      return lm2;
+  }
+  return NULL;
+}
+
+int
+dvb_mux_blindscan_done ( dvb_mux_t *lm, int result, htsmsg_t *content, int probing )
+{
+  mpegts_mux_t *mm = (mpegts_mux_t *)lm, *same = NULL;
+  htsmsg_t *m = htsmsg_create_map();
+  char ubuf[UUID_HEX_SIZE];
+  int gone;
+
+  /* moved to the carrier asked for: back where it was when the tuner found
+   * none there, else it stays (and is saved: the lock may have found the
+   * carrier just where it was asked for). A lock wrote the carrier into the
+   * mux - symbol rate, modulation, FEC, the frequency measured - and
+   * confirmed that tuning: the frequency stays then, also when the scan
+   * failed after it or was stopped (no tables in its time), as that of a
+   * mux that was not moved does */
+  if (lm->lm_blindscan_freq0) {
+    if ((result == MM_SCAN_FAIL || result == MM_SCAN_NONE) &&
+        !(lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_LOCKED)) {
+      tvhinfo(LS_MPEGTS, "%s - blindscan: nothing found at %u kHz, back at %u kHz",
+              mm->mm_nicename, lm->lm_tuning.dmc_fe_freq, lm->lm_blindscan_freq0);
+      lm->lm_tuning.dmc_fe_freq = lm->lm_blindscan_freq0;
+    }
+    lm->lm_blindscan_freq0 = 0;
+    idnode_changed(&mm->mm_id);
+  }
+
+  htsmsg_add_str(m, "uuid", idnode_uuid_as_str(&mm->mm_network->mn_id, ubuf));
+  htsmsg_add_u32(m, "freq", lm->lm_tuning.dmc_fe_freq);
+  /* (the side of the LNB: R is V to a blindscan, L is H) */
+  htsmsg_add_str(m, "pol", dvb_polarisation_same_side(lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
+                                                      DVB_POLARISATION_VERTICAL) ? "V" : "H");
+  htsmsg_add_u32(m, "sr", lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate);
+  htsmsg_add_str(m, "result", result == MM_SCAN_FAIL ? "fail" : result == MM_SCAN_NONE ? "stopped" : "ok");
+  /* the demodulator locked: what it found (a failed scan had no data) -
+   * with the MATYPE of a DVB-S2 stream (TS or generic, single stream or
+   * multistream) and the sub-muxes the scan made (input streams, ...) */
+  if (lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_LOCKED) {
+    mpegts_mux_t *mm2;
+    int subs = 0;
+    htsmsg_add_bool(m, "locked", 1);
+    htsmsg_add_str(m, "delsys", dvb_delsys2str(lm->lm_tuning.dmc_fe_delsys));
+    htsmsg_add_str(m, "modulation", dvb_qam2str(lm->lm_tuning.dmc_fe_modulation));
+    htsmsg_add_str(m, "fec", dvb_fec2str(lm->lm_tuning.u.dmc_fe_qpsk.fec_inner));
+    if (lm->lm_matype >= 0)
+      htsmsg_add_s32(m, "matype", lm->lm_matype);
+    idnode_uuid_as_str(&mm->mm_id, ubuf);
+    LIST_FOREACH(mm2, &mm->mm_network->mn_muxes, mm_network_link)
+      if (mm2->mm_sub_parent && !strcmp(mm2->mm_sub_parent, ubuf))
+        subs++;
+    htsmsg_add_s32(m, "submuxes", subs);
+  }
+  /* a new mux that locked a transponder the network has: that one */
+  if (result != MM_SCAN_FAIL && (lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_NEW))
+    same = (mpegts_mux_t *)dvb_mux_blindscan_same(lm);
+  if (same) {
+    tvhinfo(LS_MPEGTS, "%s - blindscan: the carrier is %s, deleted", mm->mm_nicename,
+            same->mm_nicename);
+    htsmsg_add_str(m, "same", idnode_uuid_as_str(&same->mm_id, ubuf));
+    htsmsg_add_str(m, "same_name", same->mm_nicename);
+  }
+  htsmsg_add_str(m, "mux", idnode_uuid_as_str(&mm->mm_id, ubuf));
+  /* (a new mux whose scan failed or was stopped: it has nothing) */
+  gone = ((result == MM_SCAN_FAIL || result == MM_SCAN_NONE) &&
+          (lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_NEW)) || same;
+  if (gone) {
+    htsmsg_add_bool(m, "deleted", 1);
+    /* no blind tune any more until it is deleted (an idle scan would tune
+     * it blind again): NEW alone (dvb_mux_blind_gone) tells the tasklet to
+     * delete it, and every reader that it is not tuned blind */
+    lm->lm_blindscan_tune &= DVB_MUX_BLINDSCAN_NEW;
+    tasklet_arm_alloc(dvb_mux_blindscan_delete_cb, strdup(ubuf));
+  } else if (probing) {
+    /* what the stages find in it comes with the next message */
+    htsmsg_add_bool(m, "probing", 1);
+  } else {
+    lm->lm_blindscan_tune = 0;
+  }
+  /* what the scan got: the statistics of the PIDs */
+  if (content)
+    htsmsg_add_msg(m, "content", content);
+  notify_by_msg("blindscan", m, 1, 0);
+  return gone;
+}
 
 static htsmsg_t *
 dvb_mux_config_save ( mpegts_mux_t *mm, char *filename, size_t fsize )
@@ -1274,6 +1591,9 @@ dvb_mux_display_name ( mpegts_mux_t *mm, char *buf, size_t len )
 
   if (lm->lm_tuning.dmc_fe_type == DVB_TYPE_CABLECARD)
     snprintf(buf, len, "%u", lm->lm_tuning.u.dmc_fe_cablecard.vchannel);
+  else if (ln->ln_type == DVB_TYPE_SDR && freq < 30000000 && !lm->lm_sdr_window)
+    /* long, medium and short wave are told in kHz */
+    snprintf(buf, len, "%ukHz", (freq + 500) / 1000);
   else {
     if (ln->ln_type == DVB_TYPE_S) {
       const char *s = dvb_pol2str(lm->lm_tuning.u.dmc_fe_qpsk.polarisation);
@@ -1295,6 +1615,9 @@ dvb_mux_display_name ( mpegts_mux_t *mm, char *buf, size_t len )
       snprintf(buf, len, "%d.%s%s", freq, buf2, extra);
     else
       snprintf(buf, len, "%d%s", freq, extra);
+    /* (the window of a radio, by its middle: no carrier) */
+    if (ln->ln_type == DVB_TYPE_SDR && lm->lm_sdr_window && strlen(buf) + 8 < len)
+      strcat(buf, " window");
   }
 }
 
@@ -1303,6 +1626,15 @@ dvb_mux_delete ( mpegts_mux_t *mm, int delconf )
 {
   char ubuf1[UUID_HEX_SIZE];
   char ubuf2[UUID_HEX_SIZE];
+
+  /* a new mux its blindscan let go (dvb_mux_blindscan_done) whose delete,
+   * a tasklet, did not come before the end of tvheadend (tasklets run
+   * disarmed then): deleted now as that would have, with its configuration
+   * and its sub-muxes */
+  if (!delconf && dvb_mux_blind_gone((dvb_mux_t *)mm)) {
+    tvhinfo(LS_MPEGTS, "%s - blindscan: deleted", mm->mm_nicename);
+    delconf = 1;
+  }
 
   /* Remove config */
   if (delconf)
@@ -1395,6 +1727,9 @@ dvb_mux_create0
     memcpy(&lm->lm_tuning, dmc, sizeof(dvb_mux_conf_t));
   lm->lm_tuning.dmc_fe_type = ln->ln_type;
 
+  /* a window a radio is tuned to is shown nowhere */
+  mm->mm_hidden = ln->ln_type == DVB_TYPE_SDR && lm->lm_sdr_window;
+
   /* Callbacks */
   lm->mm_delete           = dvb_mux_delete;
   lm->mm_display_name     = dvb_mux_display_name;
@@ -1404,11 +1739,6 @@ dvb_mux_create0
 
   /* No config */
   if (!conf) return lm;
-
-  /* What the stages found in it at the last probe */
-  c = htsmsg_get_list(conf, "probe_finds");
-  if (c != NULL)
-    mm->mm_probe_finds = htsmsg_copy(c);
 
   /* Services */
   c2 = NULL;

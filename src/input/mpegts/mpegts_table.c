@@ -262,6 +262,7 @@ mpegts_table_add
   mt->mt_pid        = pid;
   mt->mt_weight     = weight;
   mt->mt_flags      = flags & ~(MT_SKIPSUBS|MT_SCANSUBS);
+  mt->mt_scansubs   = (flags & MT_SCANSUBS) != 0;
   mt->mt_table      = tableid;
   mt->mt_mask       = mask;
   mt->mt_mux        = mm;

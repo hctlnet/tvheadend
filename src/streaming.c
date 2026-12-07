@@ -115,6 +115,46 @@ streaming_queue_remove(streaming_queue_t *sq, streaming_message_t *sm)
   TAILQ_REMOVE(&sq->sq_queue, sm, sm_link);
 }
 
+/*
+ * As streaming_queue_deliver(), but the size bound drops only what comes
+ * again: packets and the status messages that repeat. A start, a stop, a
+ * failure to start always comes through (a reader that misses one waits
+ * for a state that never comes).
+ */
+static void
+streaming_queue_deliver_ctrl(void *opaque, streaming_message_t *sm)
+{
+  streaming_queue_t *sq = opaque;
+  int drop;
+
+  tvh_mutex_lock(&sq->sq_mutex);
+  drop = sq->sq_maxsize && sq->sq_maxsize < sq->sq_size &&
+         (sm->sm_type == SMT_PACKET || sm->sm_type == SMT_MPEGTS ||
+          sm->sm_type == SMT_SIGNAL_STATUS || sm->sm_type == SMT_DESCRAMBLE_INFO ||
+          sm->sm_type == SMT_SERVICE_STATUS || sm->sm_type == SMT_TIMESHIFT_STATUS);
+  if (drop) {
+    sq->sq_dropped++;
+    streaming_msg_free(sm);
+  } else {
+    TAILQ_INSERT_TAIL(&sq->sq_queue, sm, sm_link);
+    sq->sq_size += streaming_message_data_size(sm);
+  }
+  tvh_cond_signal(&sq->sq_cond, 0);
+  tvh_mutex_unlock(&sq->sq_mutex);
+}
+
+void
+streaming_queue_init_ctrl(streaming_queue_t *sq, int reject_filter, size_t maxsize)
+{
+  static streaming_ops_t ops = {
+    .st_cb   = streaming_queue_deliver_ctrl,
+    .st_info = streaming_queue_info
+  };
+
+  streaming_queue_init(sq, reject_filter, maxsize);
+  sq->sq_st.st_ops = ops;
+}
+
 /**
  *
  */
@@ -134,6 +174,7 @@ streaming_queue_init(streaming_queue_t *sq, int reject_filter, size_t maxsize)
 
   sq->sq_maxsize = maxsize;
   sq->sq_size = 0;
+  sq->sq_dropped = 0;
 }
 
 /**

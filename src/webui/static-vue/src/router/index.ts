@@ -516,6 +516,10 @@ const routes: RouteRecordRaw[] = [
         children: [
           { path: '', name: 'config-dvb', redirect: { name: 'config-dvb-adapters' } },
           leaf('adapters', 'config-dvb-adapters', () => import('@/views/configuration/TvAdaptersView.vue'), N_('TV adapters'), 'admin', dvbAdaptersGuard),
+          /* Tree: the networks, their muxes and services in one view. The
+           * three tabs after it are the lists of one kind each, where they
+           * always were */
+          leaf('tree', 'config-dvb-tree', () => import('@/views/configuration/DvbMuxTreeView.vue'), N_('Tree'), 'admin'),
           leaf('networks', 'config-dvb-networks', () => import('@/views/configuration/DvbNetworksView.vue'), N_('Networks'), 'admin'),
           leaf('muxes', 'config-dvb-muxes', () => import('@/views/configuration/DvbMuxesView.vue'), N_('Muxes'), 'admin'),
           leaf('services', 'config-dvb-services', () => import('@/views/configuration/DvbServicesView.vue'), N_('Services'), 'admin'),

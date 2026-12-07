@@ -100,11 +100,24 @@ struct mpegts_submux {
   int                    sm_parent_delivers;
   int                    sm_parent_code;
   int                    sm_scan_looks;    /* (global lock) */
+  /* ... and for how long a scan waits for the first packet of its own: what
+   * its stages say they may take (start_ms), from when the parent delivers;
+   * when the first one came (0: none yet) */
+  int                    sm_start_ms;
+  int64_t                sm_delivers_since; /* atomic */
+  int64_t                sm_out_since;      /* atomic */
+  decap_host_t           sm_host;          /* what its stages are given: the host, and what it knows of this sub-mux */
   int                    sm_signal_link;   /* the stage, -1: none tells */
   int64_t                sm_signal_next;   /* the thread: when to ask again */
   tvh_mutex_t            sm_signal_lock;
   decap_signal_t         sm_signal;
   int                    sm_signal_valid;
+  /* what its stages count (decap_stats_t): the units they lost and dropped
+   * as broken, shown as the transport errors of the sub-mux; asked by the
+   * thread with the signal, kept under sm_signal_lock */
+  int                    sm_stats_any;     /* a stage counts */
+  uint64_t               sm_stats_bad;
+  uint64_t               sm_stats_told;    /* ... of it in the transport errors (the monitor) */
   mtimer_t               sm_monitor;
   uint64_t               sm_in_packets;
   uint64_t               sm_out_packets;
@@ -181,28 +194,217 @@ mpegts_submux_isi ( const mpegts_mux_t *mm )
   return submux_chain_isi(mm->mm_sub_chain);
 }
 
+static mpegts_mux_t *submux_parent ( const mpegts_mux_t *mm );
+
+/*
+ * What a sub-mux is called.
+ *
+ * The probe that finds it has a label for each stage of its chain - what
+ * the find of that stage was called: "PID 301", "ISI 171", the name of a DAB
+ * ensemble, an address, nothing. They are stored one after the other, a tab
+ * between (mm_sub_label). A label stored before that was so, or one a user
+ * gave, names the whole: what it starts with of the stages before the last,
+ * as they call their finds ("ISI <n>", "PID <n>", "T2MI <n>"), is theirs,
+ * the rest that of the last.
+ *
+ * A stream of its chain that gives no TS of its own - an input stream with
+ * GSE, "gse stream=171" - is a level above the sub-mux: the sub-mux is
+ * called by what comes after it. A PID or a multicast group is no level:
+ * it is where the sub-mux is, its address.
+ */
+#define SUBMUX_LABEL_LEN 64
+
+/* the labels of the n stages, in `text` (a copy of mm_sub_label, cut in
+ * place) and `canon` */
+static void
+submux_stage_labels ( char *text, const char *const *name, const char *const *address, int n,
+                      const char **label, char canon[][SUBMUX_LABEL_LEN] )
+{
+  char *s = text;
+  char *t;
+  size_t l;
+  int parts = 1;
+  int i;
+
+  for (t = text; *t; t++)
+    if (*t == '\t')
+      parts++;
+  for (i = 0; i < n; i++)
+    label[i] = "";
+  if (n <= 0)
+    return;
+  if (parts == n) {
+    for (i = 0; i < n; i++) {
+      label[i] = s;
+      if ((t = strchr(s, '\t')) != NULL) {
+        *t = '\0';
+        s = t + 1;
+      }
+    }
+    return;
+  }
+  /* one label for the whole */
+  for (t = text; *t; t++)
+    if (*t == '\t')
+      *t = ' ';
+  for (i = 0; i < n - 1; i++) {
+    canon[i][0] = '\0';
+    if (!strncmp(address[i], "stream=", 7))
+      snprintf(canon[i], SUBMUX_LABEL_LEN, "ISI %s", address[i] + 7);
+    else if (!strncmp(address[i], "pid=", 4))
+      snprintf(canon[i], SUBMUX_LABEL_LEN, "%s %s", !strcmp(name[i], "t2mi") ? "T2MI" : "PID",
+               address[i] + 4);
+    l = strlen(canon[i]);
+    if (l == 0 || strncmp(s, canon[i], l) || (s[l] != ' ' && s[l] != '\0'))
+      break;
+    label[i] = canon[i];
+    s += l;
+    s += strspn(s, " ");
+  }
+  label[n - 1] = s;
+}
+
+/* how many stages at the start of a chain are levels above what it ends
+ * in: up to the last stream that is not its last stage */
+static int
+submux_chain_levels ( const char *const *address, int n )
+{
+  int levels = 0;
+  int i;
+
+  for (i = 0; i < n - 1; i++)
+    if (!strncmp(address[i], "stream=", 7))
+      levels = i + 1;
+  return levels;
+}
+
+/* the name of the service of its parent a sub-mux is carried in, NULL: it
+ * is in none, or that one has no name */
+static const char *
+submux_carrier_name ( const mpegts_mux_t *mm )
+{
+  mpegts_mux_t *parent;
+  mpegts_service_t *svc;
+
+  if (mm->mm_sub_service == 0 || (parent = submux_parent(mm)) == NULL)
+    return NULL;
+  svc = mpegts_service_find(parent, mm->mm_sub_service, 0, 0, NULL);
+  return svc && svc->s_dvb_svcname && svc->s_dvb_svcname[0] ? svc->s_dvb_svcname : NULL;
+}
+
+/* whether what a stage calls its find is a name of its own, not where the
+ * find is in other words: the multicast group ("239.1.2.3:1234" at
+ * "239.1.2.3:1234;cmd=x"), the PID ("PID 301", "T2MI 4096" at "pid=...") */
+static int
+submux_label_names ( const char *label, const char *address )
+{
+  const char *num;
+  size_t l;
+
+  if (label == NULL || label[0] == '\0')
+    return 0;
+  if (address == NULL)
+    return 1;
+  l = strlen(label);
+  if (!strncmp(address, label, l))
+    return 0;
+  if (!strncmp(address, "pid=", 4)) {
+    num = address + 4;
+    if (l > strlen(num) + 1 && !strcmp(label + l - strlen(num), num) &&
+        label[l - strlen(num) - 1] == ' ' && strchr(label, ' ') == label + l - strlen(num) - 1)
+      return 0;
+  }
+  return 1;
+}
+
+/* What a stream found in a service is called: as that service - it stands
+ * in its place - and, where the find has a name of its own, that after it.
+ * 0: the service has no name */
+int
+mpegts_submux_carried_label ( const char *carrier, const char *label, const char *address,
+                              char *buf, size_t len )
+{
+  const int own = submux_label_names(label, address);
+
+  if (carrier == NULL || carrier[0] == '\0')
+    return 0;
+  snprintf(buf, len, "%s%s%s", carrier, own ? " \xc2\xb7 " : "", own ? label : "");
+  return 1;
+}
+
+/* the levels a sub-mux lies below in its parent, as they are called ("ISI
+ * 171"); "" none */
+void
+mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len )
+{
+  const char *name[SUBMUX_CHAIN_MAX];
+  const char *address[SUBMUX_CHAIN_MAX];
+  const char *label[SUBMUX_CHAIN_MAX];
+  char canon[SUBMUX_CHAIN_MAX][SUBMUX_LABEL_LEN];
+  char *chain = strdup(mm->mm_sub_chain ?: "");
+  char *text = strdup(mm->mm_sub_label ?: "");
+  const int n = submux_chain_cut(chain, name, address, SUBMUX_CHAIN_MAX);
+  size_t o = 0;
+  int levels;
+  int i;
+
+  *buf = '\0';
+  if (n > 0) {
+    submux_stage_labels(text, name, address, n, label, canon);
+    levels = submux_chain_levels(address, n);
+    for (i = 0; i < levels && o + 1 < len; i++) {
+      /* (a stream is called by its number where its find had no label) */
+      /* (a stream of the BBFrames of a T2-MI PID is a PLP, of a
+       * transponder an input stream) */
+      if (label[i][0])
+        o += snprintf(buf + o, len - o, "%s%s", o ? " " : "", label[i]);
+      else if (!strncmp(address[i], "stream=", 7))
+        o += snprintf(buf + o, len - o, "%s%s %s", o ? " " : "",
+                      i > 0 && !strcmp(name[i - 1], "t2mi") ? "PLP" : "ISI", address[i] + 7);
+    }
+  }
+  free(text);
+  free(chain);
+}
+
+/* the name of a sub-mux below its parent and the levels it lies below: that
+ * of the service it is carried in (and its own after it); else its labels
+ * from the last level on; else the address it is at; else what the stage
+ * that makes it calls itself */
 void
 mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
 {
   const char *name[SUBMUX_CHAIN_MAX];
   const char *address[SUBMUX_CHAIN_MAX];
+  const char *label[SUBMUX_CHAIN_MAX];
+  char canon[SUBMUX_CHAIN_MAX][SUBMUX_LABEL_LEN];
   char *chain = strdup(mm->mm_sub_chain ?: "");
+  char *text = strdup(mm->mm_sub_label ?: "");
   const int n = submux_chain_cut(chain, name, address, SUBMUX_CHAIN_MAX);
-
   const decap_stage_t *st;
+  size_t o = 0;
+  int i;
 
-  /* what the probe that found it calls it, else the address it is at,
-   * else what the stage that makes it calls itself */
-  if (mm->mm_sub_label && mm->mm_sub_label[0])
-    snprintf(buf, len, "%s", mm->mm_sub_label);
-  else if (n <= 0)
+  *buf = '\0';
+  if (n <= 0) {
     snprintf(buf, len, "%s", mm->mm_sub_chain ?: "");
-  else if (address[n - 1][0])
-    snprintf(buf, len, "%s", address[n - 1]);
-  else if ((st = decap_stage_find(name[n - 1])) != NULL && st->title)
-    snprintf(buf, len, "%s", st->title);
-  else
-    snprintf(buf, len, "%s", name[n - 1]);
+  } else {
+    submux_stage_labels(text, name, address, n, label, canon);
+    if (!mpegts_submux_carried_label(submux_carrier_name(mm), label[n - 1], address[n - 1], buf, len)) {
+      for (i = submux_chain_levels(address, n); i < n && o + 1 < len; i++)
+        if (label[i][0])
+          o += snprintf(buf + o, len - o, "%s%s", o ? " " : "", label[i]);
+      if (o == 0) {
+        if (address[n - 1][0])
+          snprintf(buf, len, "%s", address[n - 1]);
+        else if ((st = decap_stage_find(name[n - 1])) != NULL && st->title)
+          snprintf(buf, len, "%s", st->title);
+        else
+          snprintf(buf, len, "%s", name[n - 1]);
+      }
+    }
+  }
+  free(text);
   free(chain);
 }
 
@@ -226,7 +428,8 @@ mpegts_submux_type ( const mpegts_mux_t *mm, char *buf, size_t len )
 static mpegts_mux_t *
 submux_parent ( const mpegts_mux_t *mm )
 {
-  return mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
+  mpegts_mux_t *p = mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
+  return p == mm ? NULL : p;
 }
 
 /* the parent of a sub-mux, NULL for another mux */
@@ -234,6 +437,19 @@ mpegts_mux_t *
 mpegts_submux_parent ( const mpegts_mux_t *mm )
 {
   return submux_parent(mm);
+}
+
+/* the transponder at the root of a sub-mux (in a sub-mux ...), mm itself
+ * for a mux at the top; a cycle in the configuration ends the walk */
+mpegts_mux_t *
+mpegts_submux_root ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *p;
+  int depth = 0;
+
+  while (mpegts_mux_is_submux(mm) && depth++ < 64 && (p = submux_parent(mm)) != NULL)
+    mm = p;
+  return mm;
 }
 
 /* what the parent gives its sub-muxes: its transport stream, or - a
@@ -250,6 +466,79 @@ submux_parent_kind ( mpegts_mux_t *parent )
   if (idnode_is_instance(&parent->mm_id, &dvb_mux_sdr_class))
     return DECAP_IQ;
   return DECAP_TS;
+}
+
+/* a sub-mux on the sub-mux input holds a raw subscription to its parent:
+ * when the parent goes (deleted, set to ignore), that subscription would be
+ * unsubscribed without UNSUBSCRIBE_FINAL and stay as a zombie, which a later
+ * reweight links into the list of subscriptions again. Its children stop
+ * first, and free their subscriptions themselves. A sub-mux that a tuner
+ * takes directly (an input stream) does not hang on the parent and runs on;
+ * the grandchildren hang on the children, which only stop */
+void
+mpegts_submux_stop_children ( mpegts_mux_t *parent )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  lock_assert(&global_lock);
+  if (parent->mm_network == NULL)
+    return;
+  idnode_uuid_as_str(&parent->mm_id, ubuf);
+  LIST_FOREACH(sub, &parent->mm_network->mn_muxes, mm_network_link)
+    if (sub != parent && sub->mm_sub_parent && !strcmp(sub->mm_sub_parent, ubuf) &&
+        sub->mm_active && sub->mm_active->mmi_submux)
+      sub->mm_stop(sub, 1, SM_CODE_SOURCE_DELETED);
+}
+
+/* the sub-muxes of a mux that is deleted go with it, theirs too: they
+ * would stay with a parent that is not there, never to start again. The
+ * list changes with each delete: the walk starts over each time */
+void
+mpegts_submux_delete_children ( mpegts_mux_t *parent )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  lock_assert(&global_lock);
+  if (parent->mm_network == NULL)
+    return;
+  idnode_uuid_as_str(&parent->mm_id, ubuf);
+again:
+  LIST_FOREACH(sub, &parent->mm_network->mn_muxes, mm_network_link)
+    if (sub != parent && !sub->mm_deleting && sub->mm_sub_parent &&
+        !strcmp(sub->mm_sub_parent, ubuf)) {
+      tvhinfo(LS_DECAP, "%s - deleted with its parent", sub->mm_nicename);
+      sub->mm_delete(sub, 1);
+      goto again;
+    }
+}
+
+/* (a level deeper than any chain makes is a loop of parent links) */
+static int
+submux_tree_has_services ( mpegts_mux_t *mm, int depth )
+{
+  char ubuf[UUID_HEX_SIZE];
+  mpegts_mux_t *sub;
+
+  if (!LIST_EMPTY(&mm->mm_services))
+    return 1;
+  if (mm->mm_network == NULL || depth >= 16)
+    return 0;
+  idnode_uuid_as_str(&mm->mm_id, ubuf);
+  LIST_FOREACH(sub, &mm->mm_network->mn_muxes, mm_network_link)
+    if (sub != mm && !sub->mm_deleting && sub->mm_sub_parent &&
+        !strcmp(sub->mm_sub_parent, ubuf) &&
+        submux_tree_has_services(sub, depth + 1))
+      return 1;
+  return 0;
+}
+
+int
+mpegts_submux_tree_has_services ( mpegts_mux_t *mm )
+{
+  lock_assert(&global_lock);
+  return submux_tree_has_services(mm, 0);
 }
 
 mpegts_mux_t *
@@ -289,14 +578,34 @@ mpegts_submux_info ( mpegts_mux_t *mm, char *buf, size_t len )
   }
 }
 
+
+/* a field of a line of found_streams: names come from the broadcast, a tab
+ * or a line break in them would make fields and lines of their own */
+static const char *
+submux_found_field ( const char *in, char *out, size_t len )
+{
+  size_t i;
+
+  if (in == NULL)
+    return "";
+  for (i = 0; in[i] && i + 1 < len; i++)
+    out[i] = (in[i] == '\t' || in[i] == '\n' || in[i] == '\r') ? ' ' : in[i];
+  out[i] = '\0';
+  return out;
+}
+
 void
 mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
 {
   htsmsg_field_t *f;
   htsmsg_t *e;
   const char *chain, *out, *label, *info;
+  mpegts_service_t *ms;
+  char name[256];
+  char lbuf[256], ibuf[512];
   char svc[16];
-  size_t n = 0;
+  uint32_t sid;
+  size_t n = 0, w;
 
   *buf = '\0';
   if (mm->mm_probe_finds == NULL)
@@ -306,20 +615,33 @@ mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
       continue;
     chain = htsmsg_get_str(e, "chain");
     out = htsmsg_get_str(e, "out");
-    if (chain == NULL || out == NULL || !strcmp(out, "TS"))
+    /* (a TS is a sub-mux - but one that was only told, or only wraps what is
+     * found in it: none is made of it) */
+    if (chain == NULL || out == NULL ||
+        (!strcmp(out, "TS") && !htsmsg_get_bool_or_default(e, "told", 0) &&
+         !htsmsg_get_bool_or_default(e, "wrap", 0)))
       continue;
     label = htsmsg_get_str(e, "label");
     info = htsmsg_get_str(e, "info");
-    /* (the service of the mux the stream is in, where one has it) */
+    /* (the service of the mux the stream is in, where one has it: it is
+     * called as that service, like a sub-mux in one) */
     svc[0] = '\0';
-    if (htsmsg_get_u32_or_default(e, "service", 0))
-      snprintf(svc, sizeof(svc), "\t%u", htsmsg_get_u32_or_default(e, "service", 0));
-    n += snprintf(buf + n, n < len ? len - n : 0, "%s%s\t%s\t%s%s", n ? "\n" : "", chain,
-                  label ?: "", info ?: "", svc);
-    if (n >= len) {
-      buf[len - 1] = '\0';
+    if ((sid = htsmsg_get_u32_or_default(e, "service", 0)) != 0) {
+      snprintf(svc, sizeof(svc), "\t%u", sid);
+      ms = mpegts_service_find(mm, sid, 0, 0, NULL);
+      if (ms && mpegts_submux_carried_label(ms->s_dvb_svcname, label, htsmsg_get_str(e, "address"),
+                                            name, sizeof(name)))
+        label = name;
+    }
+    w = snprintf(buf + n, len - n, "%s%s\t%s\t%s%s", n ? "\n" : "", chain,
+                 submux_found_field(label, lbuf, sizeof(lbuf)),
+                 submux_found_field(info, ibuf, sizeof(ibuf)), svc);
+    /* whole lines only: one that does not fit goes, with the rest */
+    if (w >= len - n) {
+      buf[n] = '\0';
       return;
     }
+    n += w;
   }
 }
 
@@ -332,8 +654,31 @@ mpegts_submux_found_streams ( mpegts_mux_t *mm, char *buf, size_t len )
  *   1: its parent is being tuned, nothing is told yet: the scan looks again
  *   2: its parent got no tuner, or lost it to another client: the scan goes
  *      back into the queue
+ *   3: its parent delivers, but its stages may still take their time to
+ *      their first packet (or it just came, or tables of it came that are
+ *      not whole yet): the scan looks again in a second
  */
 #define SUBMUX_SCAN_LOOKS 12
+
+/* a table the scan waits for came and is not whole yet. tvheadend takes a
+ * table for whole when it came a second time; a stage may send its tables
+ * seldom - one that hands on segments of a TS has the PAT and the PMT once
+ * in each (seen: every four seconds) */
+static int
+mpegts_submux_tables_came ( mpegts_mux_t *mm )
+{
+  mpegts_table_t *mt;
+  int r = 0;
+
+  tvh_mutex_lock(&mm->mm_tables_lock);
+  LIST_FOREACH(mt, &mm->mm_tables, mt_link)
+    if ((mt->mt_flags & MT_QUICKREQ) && mt->mt_count && !mt->mt_complete) {
+      r = 1;
+      break;
+    }
+  tvh_mutex_unlock(&mm->mm_tables_lock);
+  return r;
+}
 
 int
 mpegts_submux_scan_wait ( mpegts_mux_t *mm )
@@ -341,6 +686,7 @@ mpegts_submux_scan_wait ( mpegts_mux_t *mm )
   mpegts_mux_instance_t *mmi = mm->mm_active;
   mpegts_submux_t *sm;
   mpegts_mux_t *parent;
+  int64_t since;
   int code;
 
   lock_assert(&global_lock);
@@ -350,7 +696,24 @@ mpegts_submux_scan_wait ( mpegts_mux_t *mm )
   if (atomic_get(&sm->sm_parent_delivers)) {
     /* a sub-mux in a sub-mux: that one may wait for its own parent */
     parent = submux_parent(mm);
-    return parent && parent != mm ? mpegts_submux_scan_wait(parent) : 0;
+    if (parent && parent != mm && (code = mpegts_submux_scan_wait(parent)) != 0)
+      return code;
+    /* stages that do not deliver at once (a receiver that waits for the name
+     * of a station, a program that is started) are given the time they say
+     * they may take; and the first packets are not the tables yet */
+    since = atomic_get_s64(&sm->sm_out_since);
+    if (since == 0 && sm->sm_start_ms > 0 &&
+        mclk() - atomic_get_s64(&sm->sm_delivers_since) < ms2mono(sm->sm_start_ms))
+      return 3;
+    if (since != 0 && sm->sm_start_ms > 0 && mclk() - since < sec2mono(2))
+      return 3;
+    /* (the scan ends by itself when its tables are whole: this only keeps it
+     * from giving up between the first and the second coming of a table,
+     * for as long as the stage may take to its first packet) */
+    if (since != 0 && sm->sm_start_ms > 0 && mclk() - since < ms2mono(sm->sm_start_ms) &&
+        mpegts_submux_tables_came(mm))
+      return 3;
+    return 0;
   }
   code = atomic_get(&sm->sm_parent_code);
   if (code == SM_CODE_NO_FREE_ADAPTER || code == SM_CODE_SUBSCRIPTION_OVERRIDDEN)
@@ -415,9 +778,26 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
 {
   static const char *const drop[] = {
     "parent", "parent_service", "chain", "label", "frames", "scan_result",
-    "scan_first", "scan_last", "uuid", "name", "created", "network", "network_uuid",
+    "scan_first", "scan_last", "scan_tried", "scan_lock", "scan_signal",
+    "scan_signal_scale", "scan_snr", "scan_snr_scale", "uuid", "name", "created",
+    "network", "network_uuid",
     "pnetwork_name", "num_svc", "num_chn", "onid", "tsid", "cridauth",
-    "epg_module_id", "charset", "sid_filter",
+    "epg_module_id", "charset", "sid_filter", "sdr_window",
+    /* a sub-mux comes out of its parent's stream: what the parent is
+     * fetched by, its entry in a playlist and its SAT>IP frequencies are
+     * not the sub-mux's (an automatic IPTV network matches its muxes by the
+     * URL, the SAT>IP server by these frequencies) */
+    "iptv_url", "iptv_ret_url", "iptv_url_cmpid", "iptv_substitute", "use_libav",
+    "iptv_interface", "iptv_muxname", "channel_number", "iptv_sname", "iptv_epgid",
+    "iptv_icon", "iptv_respawn", "iptv_kill", "iptv_kill_timeout", "iptv_env",
+    "iptv_hdr", "iptv_tags", "iptv_satip_dvbt_freq", "iptv_satip_dvbc_freq",
+    "iptv_satip_dvbs_freq", "iptv_buffer_limit", "iptv_send_reports", "iptv_atsc",
+    "dvb_satip_dvbc_freq", "dvb_satip_dvbt_freq", "dvb_satip_dvbs_freq",
+    /* nor whether the parent is on (a new sub-mux is), the settings of the
+     * TS of the parent, its fast zap settings and the tuning a lock of the
+     * parent confirmed */
+    "enabled", "tsid_zero", "pmt_06_ac3", "eit_tsid_nocheck", "prebuffer",
+    "ecm_prefetch", "tuning_ok", "tuning_ok_key", "tuning_ok_src",
   };
   mpegts_network_t *mn = parent->mm_network;
   mpegts_mux_t *sub;
@@ -440,6 +820,11 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
   if (isi >= 0 && !mpegts_mux_is_submux(parent) &&
       idnode_is_instance(&parent->mm_id, &dvb_mux_dvbs_class))
     htsmsg_set_s32(conf, "stream_id", isi);
+  /* what is found in a window of a radio is a carrier: a mux at its own
+   * frequency, where its chain receives it */
+  if (idnode_is_instance(&parent->mm_id, &dvb_mux_sdr_class))
+    htsmsg_set_u32(conf, "frequency",
+                   dvb_mux_sdr_chain_freq(chain, ((dvb_mux_t *)parent)->lm_tuning.dmc_fe_freq));
   sub = mn->mn_mux_create2(mn, conf);
   htsmsg_destroy(conf);
   if (sub)
@@ -529,8 +914,13 @@ submux_link_out ( void *opaque, const decap_unit_t *u )
 
   if (l->sl_index + 1 < sm->sm_nlinks) {
     next = &sm->sm_links[l->sl_index + 1];
-    next->sl_stage->feed(next->sl_inst, u);
+    /* (a stage closed already, or not opened: nothing goes to it - out()
+     * comes from feed() only, by the contract, but a stage may not keep it) */
+    if (next->sl_inst)
+      next->sl_stage->feed(next->sl_inst, u);
   } else {
+    if (sm->sm_out_packets == 0 && u->len >= 188)
+      atomic_set_s64(&sm->sm_out_since, mclk());
     sm->sm_out_packets += u->len / 188;
     sbuf_append(&sm->sm_out, u->data, u->len);
   }
@@ -543,6 +933,33 @@ submux_source_out ( void *opaque, const decap_unit_t *u )
   const mpegts_submux_t *sm = opaque;
 
   sm->sm_links[0].sl_stage->feed(sm->sm_links[0].sl_inst, u);
+}
+
+/* what a stage is told of the stream the sub-mux is unpacked from (decap_host_t
+ * info(), from open(): the global lock is held): "service", the name of the
+ * service of the parent mux that carries it, and "provider", its provider -
+ * what a stage gives what it makes of the stream, or hands to its command */
+static int
+submux_host_info ( void *ctx, const char *key, char *buf, size_t len )
+{
+  const mpegts_submux_t *sm = ctx;
+  mpegts_mux_t *mm = sm->sm_mmi->mmi_mux;
+  mpegts_mux_t *parent;
+  mpegts_service_t *svc;
+  const char *text;
+  int provider = !strcmp(key, "provider");
+
+  if ((!provider && strcmp(key, "service")) || mm->mm_sub_service == 0 ||
+      (parent = submux_parent(mm)) == NULL)
+    return 0;
+  svc = mpegts_service_find(parent, mm->mm_sub_service, 0, 0, NULL);
+  if (svc == NULL)
+    return 0;
+  text = provider ? svc->s_dvb_provider : svc->s_dvb_svcname;
+  if (text == NULL || text[0] == '\0')
+    return 0;
+  strlcpy(buf, text, len);
+  return 1;
 }
 
 /* the stages of the chain of mm, opened, from an input of this kind;
@@ -590,9 +1007,16 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
     return -1;
   }
   sm->sm_nlinks = n;
+  /* what its stages may take to their first packet, one after the other */
+  sm->sm_start_ms = 0;
+  for (i = 0; i < n; i++)
+    sm->sm_start_ms += DECAP_STAGE_VALUE(sm->sm_links[i].sl_stage, start_ms);
+  sm->sm_host = mpegts_decap_host;
+  sm->sm_host.ctx = sm;
+  sm->sm_host.info = submux_host_info;
   for (i = 0; i < n; i++) {
     l = &sm->sm_links[i];
-    l->sl_inst = l->sl_stage->open(&mpegts_decap_host, l->sl_address, submux_link_out, l);
+    l->sl_inst = l->sl_stage->open(&sm->sm_host, l->sl_address, submux_link_out, l);
     if (l->sl_inst == NULL) {
       tvherror(LS_DECAP, "%s - the stage %s does not take the address '%s'",
                sm->sm_name, l->sl_stage->name, l->sl_address);
@@ -600,6 +1024,8 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
     }
     if (sm->sm_signal_link < 0 && DECAP_STAGE_HAS(l->sl_stage, signal))
       sm->sm_signal_link = i;
+    if (DECAP_STAGE_HAS(l->sl_stage, stats))
+      sm->sm_stats_any = 1;
   }
   return 0;
 }
@@ -612,15 +1038,27 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
 static void
 submux_signal_ask ( mpegts_submux_t *sm )
 {
-  const submux_link_t *l = &sm->sm_links[sm->sm_signal_link];
+  const submux_link_t *l;
   decap_signal_t st;
-  int valid;
+  decap_stats_t ss;
+  uint64_t bad = 0;
+  int valid = 0, i;
 
   memset(&st, 0, sizeof(st));
-  valid = l->sl_stage->signal(l->sl_inst, &st) == 0;
+  if (sm->sm_signal_link >= 0) {
+    l = &sm->sm_links[sm->sm_signal_link];
+    valid = l->sl_stage->signal(l->sl_inst, &st) == 0;
+  }
+  for (i = 0; sm->sm_stats_any && i < sm->sm_nlinks; i++) {
+    l = &sm->sm_links[i];
+    memset(&ss, 0, sizeof(ss));
+    if (l->sl_inst && DECAP_STAGE_HAS(l->sl_stage, stats) && l->sl_stage->stats(l->sl_inst, &ss) == 0)
+      bad += ss.lost + ss.errors;
+  }
   tvh_mutex_lock(&sm->sm_signal_lock);
   sm->sm_signal = st;
   sm->sm_signal_valid = valid;
+  sm->sm_stats_bad = bad;
   tvh_mutex_unlock(&sm->sm_signal_lock);
   sm->sm_signal_next = mclk() + ms2mono(500);
 }
@@ -656,6 +1094,7 @@ submux_monitor_cb ( void *aux )
   signal_status_scale_t level_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
   int level = 0;
   int valid;
+  uint64_t bad;
 
   lock_assert(&global_lock);
 
@@ -663,7 +1102,18 @@ submux_monitor_cb ( void *aux )
   tvh_mutex_lock(&sm->sm_signal_lock);
   st = sm->sm_signal;
   valid = sm->sm_signal_valid;
+  bad = sm->sm_stats_bad;
   tvh_mutex_unlock(&sm->sm_signal_lock);
+  /* what the stages lost or dropped: transport errors of the sub-mux
+   * (Status - Stream), added to those its own packets tell - the field is
+   * a counter that the input path counts up and "Clear statistics" sets
+   * to 0; written over with the sum since the chain opened, both were
+   * gone a second later */
+  if (sm->sm_stats_any) {
+    if (bad > sm->sm_stats_told)
+      atomic_add(&mmi->tii_stats.te, (int)MIN(bad - sm->sm_stats_told, (uint64_t)INT32_MAX));
+    sm->sm_stats_told = bad;
+  }
   if (!valid)
     return;
 
@@ -685,6 +1135,9 @@ submux_monitor_cb ( void *aux )
   submux_signal_pair(st.tc_bit, st.ec_bit, &mmi->tii_stats.tc_bit, &mmi->tii_stats.ec_bit);
   submux_signal_pair(st.tc_block, st.ec_block, &mmi->tii_stats.tc_block, &mmi->tii_stats.ec_block);
   atomic_set(&mmi->tii_stats.unc, mmi->tii_stats.ec_block);
+  /* (a scan of the sub-mux runs: how its stage receives it goes into the means of the scan) */
+  mpegts_mux_scan_signal(mmi->mmi_mux, st.lock, mmi->tii_stats.signal, mmi->tii_stats.signal_scale,
+                         mmi->tii_stats.snr, mmi->tii_stats.snr_scale);
   sigstat.status_text  = signal2str(st.lock ? SIGNAL_GOOD : SIGNAL_NONE);
   sigstat.snr          = mmi->tii_stats.snr;
   sigstat.snr_scale    = mmi->tii_stats.snr_scale;
@@ -883,7 +1336,7 @@ submux_packets ( mpegts_submux_t *sm, const uint8_t *data, size_t len )
   const submux_link_t *l = &sm->sm_links[0];
 
   submux_pids_apply(sm);
-  if (sm->sm_signal_link >= 0 && mclk() >= sm->sm_signal_next)
+  if ((sm->sm_signal_link >= 0 || sm->sm_stats_any) && mclk() >= sm->sm_signal_next)
     submux_signal_ask(sm);
   if (sm->sm_source) {
     for ( ; len >= 188; data += 188, len -= 188)
@@ -918,6 +1371,7 @@ submux_process ( mpegts_submux_t *sm, streaming_message_t *msg )
   case SMT_START:
     tvhdebug(LS_DECAP, "%s - its parent delivers", sm->sm_name);
     atomic_set(&sm->sm_parent_code, 0);
+    atomic_set_s64(&sm->sm_delivers_since, mclk());
     atomic_set(&sm->sm_parent_delivers, 1);
     break;
   case SMT_STOP:
@@ -995,10 +1449,25 @@ submux_free ( mpegts_submux_t *sm )
     tvh_mutex_unlock(&sm->sm_sq.sq_mutex);
     pthread_join(sm->sm_thread, NULL);
   }
+  if (sm->sm_sq.sq_dropped)
+    tvhwarn(LS_DECAP, "%s - %zu message(s) of its parent dropped: its queue was full",
+            sm->sm_name, sm->sm_sq.sq_dropped);
   streaming_queue_deinit(&sm->sm_sq);
-  for (i = sm->sm_nlinks - 1; i >= 0; i--)
-    if (sm->sm_links[i].sl_inst)
+  /* from the front: what a closing stage might still put out finds the
+   * next one open; a closed one is forgotten at once */
+  for (i = 0; i < sm->sm_nlinks; i++)
+    if (sm->sm_links[i].sl_inst) {
+      decap_stats_t ss;
+      /* (the thread that fed it is gone: it may be asked here) */
+      memset(&ss, 0, sizeof(ss));
+      if (DECAP_STAGE_HAS(sm->sm_links[i].sl_stage, stats) &&
+          sm->sm_links[i].sl_stage->stats(sm->sm_links[i].sl_inst, &ss) == 0 && (ss.in || ss.out))
+        tvhdebug(LS_DECAP, "%s - stage %s: %"PRIu64" in, %"PRIu64" out, %"PRIu64" lost, "
+                 "%"PRIu64" broken, %"PRIu64" resyncs", sm->sm_name, sm->sm_links[i].sl_stage->name,
+                 ss.in, ss.out, ss.lost, ss.errors, ss.resyncs);
       sm->sm_links[i].sl_stage->close(sm->sm_links[i].sl_inst);
+      sm->sm_links[i].sl_inst = NULL;
+    }
   if (sm->sm_source) {
     if (decap_gs_source_counter(sm->sm_source))
       tvhinfo(LS_DECAP, "%s - the stream number of the frames of its parent counts them: "
@@ -1161,13 +1630,27 @@ submux_input_display_name ( mpegts_input_t *mi, char *buf, size_t len )
   snprintf(buf, len, "Sub-mux");
 }
 
+static th_subscription_t *
+submux_subscribe0 ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *svc,
+                    int weight, int flags, int *error );
+
 /* the subscription on the parent, for the PIDs the chain needs. It starts
  * now (ONESHOT: as a new one it would wait for the next run of the
  * scheduler), then it is one like the others: it moves to another tuner
  * when it loses its own */
 static th_subscription_t *
 submux_subscribe ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *svc,
-                   int weight, int *error )
+                   int weight, int flags, int *error )
+{
+  th_subscription_t *ths;
+
+  ths = submux_subscribe0(sm, parent, svc, weight, flags, error);
+  return ths;
+}
+
+static th_subscription_t *
+submux_subscribe0 ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *svc,
+                    int weight, int flags, int *error )
 {
   th_subscription_t *ths;
   mpegts_service_t *ms;
@@ -1182,11 +1665,13 @@ submux_subscribe ( mpegts_submux_t *sm, mpegts_mux_t *parent, mpegts_service_t *
   if (svc)
     ths = subscription_create_from_service(&sm->sm_prch, NULL, weight, "sub-mux",
                                            SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT |
-                                           SUBSCRIPTION_CONTACCESS,
+                                           SUBSCRIPTION_CONTACCESS |
+                                           (flags & SUBMUX_CLIENT_FLAGS),
                                            NULL, NULL, sm->sm_name, error);
   else
     ths = subscription_create_from_mux(&sm->sm_prch, NULL, weight, "sub-mux",
-                                       SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT,
+                                       SUBSCRIPTION_MPEGTS | SUBSCRIPTION_ONESHOT |
+                                       (flags & SUBMUX_CLIENT_FLAGS),
                                        NULL, NULL, sm->sm_name, error);
   if (ths == NULL)
     return NULL;
@@ -1262,7 +1747,8 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
   tvh_mutex_init(&sm->sm_signal_lock, NULL);
   tvh_mutex_init(&sm->sm_pids_lock, NULL);
   sbuf_init(&sm->sm_out);
-  streaming_queue_init(&sm->sm_sq, 0, kind == DECAP_TS ? SUBMUX_QUEUE_SIZE : SUBMUX_QUEUE_SIZE_RAW);
+  /* (a full queue drops packets, never a start or a stop of the parent) */
+  streaming_queue_init_ctrl(&sm->sm_sq, 0, kind == DECAP_TS ? SUBMUX_QUEUE_SIZE : SUBMUX_QUEUE_SIZE_RAW);
   if (kind == DECAP_GS)
     sm->sm_source = decap_gs_source_create(submux_source_out, sm);
   if (kind == DECAP_IQ)
@@ -1283,7 +1769,10 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
   submux_pids_update(mmi);
   tvh_mutex_unlock(&mi->mi_output_lock);
   svc = submux_parent_service(sm, mm, parent);
-  sm->sm_sub = submux_subscribe(sm, parent, svc, weight > 0 ? weight : 10, &error);
+  /* (with the flags of the client it starts for: the inputs keep tuners
+   * from the EPG and the scans by them, and give streaming its priority) */
+  sm->sm_sub = submux_subscribe(sm, parent, svc, weight > 0 ? weight : 10,
+                                mmi->mmi_start_flags, &error);
   if (sm->sm_sub == NULL) {
     tvhdebug(LS_DECAP, "%s - cannot subscribe to its parent %s (%s)", mm->mm_nicename,
              parent->mm_nicename, streaming_code2txt(error ?: SM_CODE_TUNING_FAILED));
@@ -1298,7 +1787,7 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
            parent->mm_nicename,
            svc ? ", through its service" : "", mm->mm_sub_chain);
 
-  if (sm->sm_signal_link >= 0)
+  if (sm->sm_signal_link >= 0 || sm->sm_stats_any)
     mtimer_arm_rel(&sm->sm_monitor, submux_monitor_cb, sm, sec2mono(1));
 
   /* the tables of the sub-mux open their PIDs before the stream comes */

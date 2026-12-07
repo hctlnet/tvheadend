@@ -87,7 +87,9 @@ sdr_device_class_address_get ( void *obj )
   sdr_device_t *sd = obj;
 
   if (sd->sd_tcp)
-    snprintf(prop_sbuf, PROP_SBUF_LEN, "%s:%d", sd->sd_host, sd->sd_port);
+    /* (an IPv6 address in brackets, as in the name of the device) */
+    snprintf(prop_sbuf, PROP_SBUF_LEN, "%s%s%s:%d", strchr(sd->sd_host, ':') ? "[" : "",
+             sd->sd_host, strchr(sd->sd_host, ':') ? "]" : "", sd->sd_port);
   else
     snprintf(prop_sbuf, PROP_SBUF_LEN, "USB, serial number %s", sd->sd_serial);
   return &prop_sbuf_ptr;

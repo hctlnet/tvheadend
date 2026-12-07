@@ -440,6 +440,7 @@ int service_is_uhdtv(const service_t *t);
 int service_is_fhdtv(const service_t *t);
 int service_is_hdtv(const service_t *t);
 int service_is_radio(const service_t *t);
+int service_is_svf(const service_t *t, int svf);
 static inline int service_is_tv( const service_t *s)
   { return service_is_hdtv(s) || service_is_sdtv(s) || service_is_uhdtv(s) || service_is_fhdtv(s); }
 static inline int service_is_other(const service_t *t)
@@ -480,6 +481,10 @@ service_reset_streaming_status_flags(service_t *t, int flag)
 streaming_start_t *service_build_streaming_start(service_t *t);
 
 void service_restart(service_t *t);
+
+/* its input starts secs later than its grace time had it (a polarizer told
+ * it once asked): the wait for its first packets is longer by that */
+void service_grace_extend(service_t *t, int secs);
 
 void service_restart_streams(service_t *t);
 
