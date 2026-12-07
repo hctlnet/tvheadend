@@ -1124,8 +1124,9 @@ mpegts_service_raw_update_pids(mpegts_service_t *t, mpegts_apids_t *pids)
     if (pids && !pids->all && x && x->all) {
       mpegts_input_close_pid(mi, mm, MPEGTS_FULLMUX_PID, MPS_RAW | MPS_ALL, t);
       mpegts_input_close_pids(mi, mm, t, 1);
-      for (i = 0; i < x->count; i++) {
-        pi = &x->pids[i];
+      /* (the PIDs of the new list: the old one was "all", it has none) */
+      for (i = 0; i < p->count; i++) {
+        pi = &p->pids[i];
         mpegts_input_open_pid(mi, mm, pi->pid, MPS_RAW, pi->weight, t, 0);
       }
     } else {

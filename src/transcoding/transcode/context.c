@@ -147,6 +147,8 @@ _context_filters_apply_sink_options(TVHContext *self, va_list ap)
                     break;
             }
             tvh_context_log(self, LOG_ERR, "filters: failed to set option: '%s' with error: '%s'", opt_name, err_desciption);
+            /* (as below: the next option must not hide the failure) */
+            break;
         }
 #else
         opt_val = va_arg(ap, const uint8_t *);

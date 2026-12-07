@@ -1179,11 +1179,12 @@ linuxdvb_satconf_match_mux
   tvhtrace(LS_DISEQC, "match mux 2 - %s", buf2);
 #endif
 
-  if (lse1 != lse2) {
+  if (lse1 == NULL || lse1 != lse2) {
     tvhtrace(LS_DISEQC, "match position failed");
     return 0;
   }
-  if (!lse1->lse_lnb->lnb_match(lse1->lse_lnb, lm1, lm2)) {
+  if (lse1->lse_lnb == NULL || lse1->lse_lnb->lnb_match == NULL ||
+      !lse1->lse_lnb->lnb_match(lse1->lse_lnb, lm1, lm2)) {
     tvhtrace(LS_DISEQC, "match LNB failed");
     return 0;
   }
