@@ -3609,9 +3609,93 @@ htsp_bouquet_orbital ( const char *src, char *buf, size_t len )
   return NULL;
 }
 
+/* the source of a bouquet of a BAT without the transponder it came on (its
+ * second-to-last field): "dvb-bouquet://dvbs,19.2E,03FB,1040" ->
+ * "dvb-bouquet://dvbs,19.2E,1040"; 0: not one of those */
+static int
+htsp_bouquet_key ( const char *src, char *buf, size_t len )
+{
+  const char *last, *prev;
+  size_t head, tail;
+
+  if (src == NULL || strncmp(src, "dvb-bouquet://", 14) ||
+      (last = strrchr(src, ',')) == NULL)
+    return 0;
+  for (prev = last - 1; prev > src + 14 && *prev != ','; prev--);
+  if (*prev != ',')
+    return 0;
+  head = prev - src;
+  tail = strlen(last);
+  if (head + tail >= len)
+    return 0;
+  memcpy(buf, src, head);
+  memcpy(buf + head, last, tail + 1);
+  return 1;
+}
+
+/* a bouquet as its services with their numbers, sorted */
+typedef struct htsp_bq_entry {
+  service_t *t;
+  uint64_t lcn;
+} htsp_bq_entry_t;
+
+static int
+htsp_bq_entry_cmp ( const void *a, const void *b )
+{
+  const htsp_bq_entry_t *x = a, *y = b;
+
+  if (x->t != y->t) return (uintptr_t)x->t < (uintptr_t)y->t ? -1 : 1;
+  if (x->lcn != y->lcn) return x->lcn < y->lcn ? -1 : 1;
+  return 0;
+}
+
+static htsp_bq_entry_t *
+htsp_bouquet_entries ( bouquet_t *bq, size_t *n )
+{
+  htsp_bq_entry_t *v = malloc(sizeof(*v) * (bq->bq_services->is_count + 1));
+  service_t *t;
+  size_t z;
+
+  for (z = 0; z < bq->bq_services->is_count; z++) {
+    t = (service_t *)bq->bq_services->is_array[z];
+    v[z].t = t;
+    v[z].lcn = bouquet_get_channel_number(bq, t);
+  }
+  qsort(v, z, sizeof(*v), htsp_bq_entry_cmp);
+  *n = z;
+  return v;
+}
+
+/* the bouquets listed so far (unique) */
+typedef struct htsp_bq_seen {
+  char key[64];
+  htsp_bq_entry_t *e;
+  size_t n;
+} htsp_bq_seen_t;
+
+/* the same as one listed already: a BAT sent on several transponders */
+static int
+htsp_bouquet_seen ( htsp_bq_seen_t *seen, size_t nseen, const char *key,
+                    htsp_bq_entry_t *v, size_t n )
+{
+  size_t k, z;
+
+  for (k = 0; k < nseen; k++) {
+    if (strcmp(seen[k].key, key) || seen[k].n != n)
+      continue;
+    for (z = 0; z < n && !htsp_bq_entry_cmp(&seen[k].e[z], &v[z]); z++);
+    if (z == n)
+      return 1;
+  }
+  return 0;
+}
+
 /**
  * The bouquets that collected services (whether enabled for channels or
  * not); with bouquetId: the services of that bouquet with their numbers.
+ * The list with unique (1): a bouquet sent on
+ * several transponders once (a BAT that has the same services with the same
+ * numbers on each - tvh keeps a bouquet for each transponder).
  */
 static htsmsg_t *
 htsp_method_getBouquets(htsp_connection_t *htsp, htsmsg_t *in)
@@ -3644,10 +3728,28 @@ htsp_method_getBouquets(htsp_connection_t *htsp, htsmsg_t *in)
     htsmsg_add_msg(out, "services", l);
     return out;
   }
+  int unique = htsmsg_get_u32_or_default(in, "unique", 0);
+  htsp_bq_seen_t *seen = NULL;
+  size_t nseen = 0, n;
+  htsp_bq_entry_t *v;
+  char key[64];
+
   l = htsmsg_create_list();
   RB_FOREACH(bq, &bouquets, bq_link) {
     if (bq->bq_services->is_count == 0)
       continue;
+    if (unique && htsp_bouquet_key(bq->bq_src, key, sizeof(key))) {
+      v = htsp_bouquet_entries(bq, &n);
+      if (htsp_bouquet_seen(seen, nseen, key, v, n)) {
+        free(v);
+        continue;
+      }
+      seen = realloc(seen, (nseen + 1) * sizeof(*seen));
+      memcpy(seen[nseen].key, key, strlen(key) + 1);
+      seen[nseen].e = v;
+      seen[nseen].n = n;
+      nseen++;
+    }
     e = htsmsg_create_map();
     htsmsg_add_str(e, "bouquetId", idnode_uuid_as_str(&bq->bq_id, ubuf));
     htsmsg_add_str(e, "name", bq->bq_name ?: "");
@@ -3662,6 +3764,11 @@ htsp_method_getBouquets(htsp_connection_t *htsp, htsmsg_t *in)
     if (bq->bq_enabled)
       htsmsg_add_u32(e, "enabled", 1);
     htsmsg_add_msg(l, NULL, e);
+  }
+  if (unique) {
+    while (nseen)
+      free(seen[--nseen].e);
+    free(seen);
   }
   out = htsmsg_create_map();
   htsmsg_add_msg(out, "bouquets", l);
