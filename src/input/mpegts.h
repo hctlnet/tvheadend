@@ -1434,6 +1434,7 @@ char *mpegts_submux_chain_no_key ( const char *text );
 /* whether the PMT of the service had the PID when it was read last (with
  * s_stream_mutex) */
 int  mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid );
+int  mpegts_service_hbbtv ( const mpegts_service_t *ms );
 int  mpegts_service_hbbtv_only ( const mpegts_service_t *ms );
 /* the service of the parent whose PMT lists the PIDs of the first stage of
  * the chain, 0: none (or more than one) */
