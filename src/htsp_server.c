@@ -3408,7 +3408,8 @@ htsp_list_has_str ( htsmsg_t *l, const char *s )
 
 /* the languages of the sound and of the subtitles of a service, each once,
  * as ISO 639-2/B ("deu" is "ger"; a stream without one is "und"; none known
- * where its PMT was never read), its CA systems, whether it is encrypted */
+ * where its PMT was never read), its CA systems, whether it is encrypted,
+ * whether it signals HbbTV applications (as its last PMT read did) */
 static void
 htsp_service_streams ( service_t *t, htsmsg_t *m )
 {
@@ -3416,10 +3417,14 @@ htsp_service_streams ( service_t *t, htsmsg_t *m )
   caid_t *c;
   htsmsg_t *audio = NULL, *subs = NULL, *cas = NULL, *e, **l;
   uint16_t seen[32];
-  int nseen = 0, i, enc;
+  int nseen = 0, i, enc, hbbtv = 0;
   const char *lang;
 
   tvh_mutex_lock(&t->s_stream_mutex);
+#if ENABLE_MPEGTS
+  if (t->s_source_type == S_MPEG_TS)
+    hbbtv = mpegts_service_hbbtv((mpegts_service_t *)t);
+#endif
   TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {
     if (SCT_ISAUDIO(st->es_type) || SCT_ISSUBTITLE(st->es_type)) {
       l = SCT_ISAUDIO(st->es_type) ? &audio : &subs;
@@ -3453,6 +3458,8 @@ htsp_service_streams ( service_t *t, htsmsg_t *m )
     htsmsg_add_msg(m, "ca", cas);
   if (enc)
     htsmsg_add_u32(m, "encrypted", 1);
+  if (hbbtv)
+    htsmsg_add_u32(m, "hbbtv", 1);
 }
 
 static htsmsg_t *
