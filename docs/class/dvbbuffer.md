@@ -26,6 +26,13 @@ data, and plays within a fraction of a second.
   tuned directly (a stream of a multistream transponder) is a mux of its
   own and can be marked.
 
+* **Only while a client streams**: muxes are kept warm - prebuffer and
+  recently used ones - only while a client streams (HTSP, HTTP, SAT>IP; a
+  recording, a scan or an EPG grab alone does not count), and for 30 s
+  after the last one stopped, so that a zap keeps them. Without a client no
+  tuner is held for instant zapping; the muxes last watched stay known and
+  are kept warm again as soon as a client streams.
+
 * **Backlog**: a service, table or CA client that starts on a warm mux gets
   the last *Buffer (seconds)* of its PIDs first, then the live data. A
   scrambled service starts at the first ECM in the backlog, so that every

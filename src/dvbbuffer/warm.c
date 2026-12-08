@@ -18,6 +18,12 @@
  *  behind a rotor is kept warm only while the dish stands at its position.
  *  The inputs answer for it as for busy tuners, so it is tried again later.
  *
+ *  Muxes are kept warm only while a client streams (HTSP, HTTP, SAT>IP - a
+ *  subscription with SUBSCRIPTION_STREAMING and a client's weight; not a
+ *  recording, a scan or an EPG grab), and DVBBUFFER_WARM_IDLE seconds after
+ *  the last one stopped. Without one no tuner is held; the recently used
+ *  muxes stay known and are kept warm again when a client streams.
+ *
  *  Copyright (C) 2026 L-S-D
  *
  *  This program is free software: you can redistribute it and/or modify
@@ -61,6 +67,9 @@ typedef struct dvbbuffer_warm {
  * failed tuning without a word (no SMT_NOSTART); checked this often (s) */
 #define DVBBUFFER_WARM_STUCK     60
 #define DVBBUFFER_WARM_CHECK     30
+/* the last client stopped streaming: the muxes stay warm this long (s) - a
+ * zap stops one stream before it starts the next */
+#define DVBBUFFER_WARM_IDLE      30
 
 /* mux use by viewers, for the LRU (global_lock) */
 typedef struct dvbbuffer_used {
@@ -77,6 +86,8 @@ static LIST_HEAD(, dvbbuffer_used) dvbbuffer_used_all;
 static mtimer_t dvbbuffer_warm_timer;
 static mtimer_t dvbbuffer_warm_freed_timer;
 static uint32_t dvbbuffer_warm_freed_n;   /* tuners freed for the timer */
+/* mclk() when a client stopped streaming last, 0 = none since the start */
+static int64_t dvbbuffer_warm_client_end;
 
 static void dvbbuffer_warm_lru_dead(mpegts_mux_t *mm);
 static void dvbbuffer_warm_reconcile_cb(void *aux);
@@ -664,9 +675,67 @@ dvbbuffer_warm_check(int64_t now)
   return again;
 }
 
+/* a subscription of a client that streams (HTSP, HTTP, SAT>IP; a sub-mux
+ * passes its client's on to its transponder): not that of a recording, a
+ * scan, an EPG grab or a mux kept warm */
+static inline int
+dvbbuffer_client_streams(th_subscription_t *s)
+{
+  return (s->ths_flags & SUBSCRIPTION_STREAMING) && s->ths_weight >= SUBSCRIPTION_PRIO_MIN;
+}
+
+/* 1: a client streams, or the last one stopped less than
+ * DVBBUFFER_WARM_IDLE s ago - *until: mclk() when that time is over, else 0 */
+static int
+dvbbuffer_warm_streaming(int64_t now, int64_t *until)
+{
+  th_subscription_t *s;
+
+  *until = 0;
+  LIST_FOREACH(s, &subscriptions, ths_global_link)
+    if (dvbbuffer_client_streams(s))
+      return 1;
+  if (dvbbuffer_warm_client_end &&
+      now - dvbbuffer_warm_client_end < sec2mono(DVBBUFFER_WARM_IDLE)) {
+    *until = dvbbuffer_warm_client_end + sec2mono(DVBBUFFER_WARM_IDLE);
+    return 1;
+  }
+  return 0;
+}
+
+/* no client streams: every warm mux is released (the recently used ones
+ * stay known for the next client) */
+static void
+dvbbuffer_warm_release_all(void)
+{
+  dvbbuffer_warm_t *dw;
+
+  if (LIST_FIRST(&dvbbuffer_warm_all) == NULL)
+    return;
+  tvhinfo(LS_DVBBUFFER, "no client streams: no mux is kept warm");
+  while ((dw = LIST_FIRST(&dvbbuffer_warm_all)) != NULL)
+    dvbbuffer_warm_destroy(dw);
+}
+
 /*
- * Bring the warm subscriptions in line with the mux flags and the
- * configuration (global_lock)
+ * A subscription starts or ends (global_lock): one of a client that streams
+ * brings the warm muxes (back); when the last one ends they go after
+ * DVBBUFFER_WARM_IDLE s
+ */
+void
+dvbbuffer_subscription(th_subscription_t *s, int start)
+{
+  lock_assert(&global_lock);
+  if (!dvbbuffer_running || !dvbbuffer_client_streams(s))
+    return;
+  if (!start)
+    dvbbuffer_warm_client_end = mclk();
+  dvbbuffer_warm_reconcile();
+}
+
+/*
+ * Bring the warm subscriptions in line with the mux flags, the
+ * configuration and the clients that stream (global_lock)
  */
 static void
 dvbbuffer_warm_reconcile_cb(void *aux)
@@ -676,6 +745,7 @@ dvbbuffer_warm_reconcile_cb(void *aux)
   mpegts_mux_t *set[16], *over;  /* (warm_max is at most 16, conf.c) */
   uint32_t nset;
   int64_t next;
+  int64_t until;
   int check;
   int scanning;
   int later = 0;
@@ -685,6 +755,13 @@ dvbbuffer_warm_reconcile_cb(void *aux)
 
   nset = dvbbuffer_warm_prebuffer_set(set, ARRAY_SIZE(set), &over);
   dvbbuffer_used_select(set, nset);
+  /* nobody streams: no mux is kept warm, the selected recently used ones
+   * are remembered; a client that streams brings them back */
+  if (!dvbbuffer_warm_streaming(mclk(), &until)) {
+    dvbbuffer_warm_release_all();
+    dvbbuffer_used_forget();
+    return;
+  }
   dvbbuffer_warm_mark(set, nset);
   for (dw = LIST_FIRST(&dvbbuffer_warm_all); dw; dw = dw_next) {
     dw_next = LIST_NEXT(dw, dw_link);
@@ -717,6 +794,9 @@ dvbbuffer_warm_reconcile_cb(void *aux)
   if ((check || later || subscribed) &&
       (next == 0 || next > mclk() + sec2mono(DVBBUFFER_WARM_CHECK)))
     next = mclk() + sec2mono(DVBBUFFER_WARM_CHECK);
+  /* (the last client stopped streaming: the muxes go when its time is up) */
+  if (until && (next == 0 || until < next))
+    next = until;
   if (next)
     mtimer_arm_abs(&dvbbuffer_warm_timer, dvbbuffer_warm_reconcile_cb, NULL, next);
 }
