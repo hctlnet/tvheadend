@@ -1510,7 +1510,12 @@ dvb_nit_mux
       if (priv == 0) goto lcn;
       break;
     case 0x83:
+      /* in BATs: 0xa4 CANAL+ International (CANAL+ CZ/SK, 23.5E), 0xc0
+       * NDS France (TNTSAT, 19.2E), 0x1b0, 0x1b1, 0x1b3 ORS (SimpliTV,
+       * Österreichliste, ProSiebenSat.1 PULS 4, 19.2E) */
       if (priv == 0 || priv == 0x28 || priv == 0x29 || priv == 0xa5 ||
+          priv == 0xa4 || priv == 0xc0 ||
+          priv == 0x1b0 || priv == 0x1b1 || priv == 0x1b3 ||
           priv == 0x212c || priv == 0x233A ||
           priv == 0x3200 || priv == 0x3201) goto lcn;
       break;
