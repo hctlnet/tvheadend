@@ -487,6 +487,12 @@ bouquet_add_service(bouquet_t *bq, service_t *s, uint64_t lcn, const char *tag)
 
   lock_assert(&global_lock);
 
+  /* (a service deleted while a table still holds it - the list of a BAT:
+   * it is out of every bouquet already and must not come back, it is
+   * freed with the last reference) */
+  if (s->s_status == SERVICE_ZOMBIE)
+    return;
+
   if (!bq->bq_enabled)
     return;
 
