@@ -493,9 +493,8 @@ bouquet_add_service(bouquet_t *bq, service_t *s, uint64_t lcn, const char *tag)
   if (s->s_status == SERVICE_ZOMBIE)
     return;
 
-  if (!bq->bq_enabled)
-    return;
-
+  /* collected whether the bouquet is enabled or not: enabled tells only
+   * whether its services become channels (and the global bouquet's) */
   if (!idnode_set_exists(bq->bq_services, &s->s_id)) {
     tvhtrace(LS_BOUQUET, "add service %s [%p] to %s lcn %"PRIu64"(.%"PRIu64")",
              s->s_nicename, s, bq->bq_name ?: "<unknown>",
@@ -532,7 +531,7 @@ bouquet_add_service(bouquet_t *bq, service_t *s, uint64_t lcn, const char *tag)
     idnode_set_add(bq->bq_active_services, &s->s_id, NULL, NULL);
 
   global_bq = bouquet_get_global_bouquet();
-  if (global_bq && bq != global_bq && global_bq->bq_enabled) {
+  if (bq->bq_enabled && global_bq && bq != global_bq && global_bq->bq_enabled) {
     bouquet_global_rescan();
   }
 }
@@ -613,10 +612,10 @@ bouquet_remove_service(bouquet_t *bq, service_t *s, int delconf)
   if (delconf)
     bouquet_unmap_channel(bq, s);
   /* Also schedule global bouquet to check which services should be
-   * available.
+   * available (it takes the services of enabled bouquets only).
    */
   global_bq = bouquet_get_global_bouquet();
-  if (global_bq && bq != global_bq && global_bq->bq_enabled) {
+  if (bq->bq_enabled && global_bq && bq != global_bq && global_bq->bq_enabled) {
     bouquet_global_rescan();
   }
 }
@@ -644,10 +643,7 @@ bouquet_completed(bouquet_t *bq, uint32_t seen)
             bq->bq_name ?: "", bq->bq_enabled, bq->bq_active_services->is_count,
             bq->bq_services->is_count, seen);
 
-  if (!bq->bq_enabled)
-    goto save;
-
-  /* Add/Remove services */
+  /* Add/Remove services (a disabled bouquet keeps its list up to date too) */
   remove = idnode_set_create(0);
   for (z = 0; z < bq->bq_services->is_count; z++)
     if (!idnode_set_exists(bq->bq_active_services, bq->bq_services->is_array[z]))
@@ -675,7 +671,6 @@ bouquet_completed(bouquet_t *bq, uint32_t seen)
   idnode_set_free(bq->bq_active_services);
   bq->bq_active_services = idnode_set_create(1);
 
-save:
   if (bq->bq_saveflag) {
     bq->bq_saveflag = 0;
     idnode_changed(&bq->bq_id);
@@ -699,18 +694,7 @@ bouquet_map_to_channels(bouquet_t *bq)
       bouquet_unmap_channel(bq, t);
     }
   }
-
-  if (!bq->bq_enabled) {
-    if (bq->bq_services->is_count) {
-      idnode_set_free(bq->bq_services);
-      bq->bq_services = idnode_set_create(1);
-      bq->bq_saveflag = 1;
-    }
-    if (bq->bq_active_services->is_count) {
-      idnode_set_free(bq->bq_active_services);
-      bq->bq_active_services = idnode_set_create(1);
-    }
-  }
+  /* disabled: the channels are gone, the services stay collected */
 }
 
 /*
@@ -1216,7 +1200,10 @@ const idclass_t bouquet_class = {
       .type     = PT_BOOL,
       .id       = "enabled",
       .name     = N_("Enabled"),
-      .desc     = N_("Enable/disable the bouquet."),
+      .desc     = N_("Use the bouquet for channels: map its services "
+                     "(see Auto-Map to channels) and feed the global "
+                     "bouquet. Its services and channel numbers are "
+                     "collected whether it is enabled or not."),
       .def.i    = 1,
       .off      = offsetof(bouquet_t, bq_enabled),
       .notify   = bouquet_class_enabled_notify,
@@ -1509,15 +1496,13 @@ bouquet_service_resolve(void)
     if (!bq->bq_services_waiting)
       continue;
     saveflag = bq->bq_saveflag;
-    if (bq->bq_enabled) {
-      HTSMSG_FOREACH(f, bq->bq_services_waiting) {
-        if ((e = htsmsg_field_get_map(f)) == NULL) continue;
-        lcn = htsmsg_get_s64_or_default(e, "lcn", 0);
-        tag = htsmsg_get_str(e, "tag");
-        s = service_find_by_uuid(htsmsg_field_name(f));
-        if (s)
-          bouquet_add_service(bq, s, lcn, tag);
-      }
+    HTSMSG_FOREACH(f, bq->bq_services_waiting) {
+      if ((e = htsmsg_field_get_map(f)) == NULL) continue;
+      lcn = htsmsg_get_s64_or_default(e, "lcn", 0);
+      tag = htsmsg_get_str(e, "tag");
+      s = service_find_by_uuid(htsmsg_field_name(f));
+      if (s)
+        bouquet_add_service(bq, s, lcn, tag);
     }
     htsmsg_destroy(bq->bq_services_waiting);
     bq->bq_services_waiting = NULL;
