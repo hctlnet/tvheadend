@@ -29,6 +29,7 @@
 #include "input.h"
 #include "intlconv.h"
 #include "dbus.h"
+#include "dvbbuffer/tvh_dvbbuffer.h"
 
 struct th_subscription_list subscriptions;
 struct th_subscription_list subscriptions_remove;
@@ -736,6 +737,8 @@ subscription_unsubscribe(th_subscription_t *s, int flags)
 
   LIST_REMOVE(s, ths_global_link);
   LIST_SAFE_REMOVE(s, ths_remove_link);
+  /* (the last client that streamed: the warm muxes go after a while) */
+  dvbbuffer_subscription(s, 0);
 
 #if ENABLE_MPEGTS
   if (raw && t == raw) {
@@ -844,6 +847,8 @@ subscription_create
   s->ths_id = ++tally;
 
   LIST_INSERT_SORTED(&subscriptions, s, ths_global_link, subscription_sort);
+  /* (a client that streams: muxes are kept warm) */
+  dvbbuffer_subscription(s, 1);
 
   subscription_delayed_reschedule(0);
   notify_reload("subscriptions");

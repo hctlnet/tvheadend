@@ -766,7 +766,10 @@ const idclass_t dvbbuffer_conf_class = {
       .id     = "enabled",
       .name   = N_("Enabled"),
       .desc   = N_("Keep the muxes marked \"Prebuffer\" tuned, each with a "
-                   "ring buffer of its whole transport stream."),
+                   "ring buffer of its whole transport stream - while a "
+                   "client streams (HTSP, HTTP, SAT>IP; a recording alone "
+                   "does not count) and 30 s after the last one stopped. "
+                   "Without a client no tuner is held."),
       .off    = offsetof(dvbbuffer_conf_t, enabled),
       .group  = 1,
     },
@@ -845,9 +848,12 @@ const idclass_t dvbbuffer_conf_class = {
                    "buffer. A scan asked for by a user and the first scan "
                    "of a mux count like watching it: the transponder stays "
                    "tuned for what follows (of a scan of many muxes, the "
-                   "last one). A mux behind a rotor stays warm only while "
-                   "the dish stands at its position: keeping a mux warm "
-                   "never moves a dish. 0 disables it, at most 16."),
+                   "last one). Like the prebuffer muxes they are kept warm "
+                   "only while a client streams; the muxes last watched "
+                   "stay known for the next one. A mux behind a rotor "
+                   "stays warm only while the dish stands at its position: "
+                   "keeping a mux warm never moves a dish. 0 disables it, "
+                   "at most 16."),
       .off    = offsetof(dvbbuffer_conf_t, lru_max),
       .group  = 2,
     },

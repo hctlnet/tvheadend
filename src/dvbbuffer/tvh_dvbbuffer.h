@@ -18,6 +18,7 @@
 struct mpegts_mux;
 struct mpegts_service;
 struct streaming_target;
+struct th_subscription;
 
 #if ENABLE_DVBBUFFER
 
@@ -73,6 +74,9 @@ void dvbbuffer_service_used(struct mpegts_service *s, int delta);
 /* the scan of a mux starts (flags: SUBSCRIPTION_*SCAN): its transponder
    counts as a recently used mux too, global_lock held */
 void dvbbuffer_mux_scanned(struct mpegts_mux *mm, int flags);
+/* a subscription starts (start = 1) or ends (0): muxes are kept warm only
+   while a client streams, global_lock held */
+void dvbbuffer_subscription(struct th_subscription *s, int start);
 
 /* The size of a start from the ring, in one place. A live start that finds
  * no start point passes on the newest DVBBUFFER_START_BURST bytes at most:
@@ -108,6 +112,7 @@ void dvbbuffer_ts_start_destroy(struct streaming_target *st);
 
 static inline void dvbbuffer_init(void) { }
 static inline void dvbbuffer_done(void) { }
+static inline void dvbbuffer_subscription(struct th_subscription *s, int start) { }
 static inline struct streaming_target *
 dvbbuffer_start_create(struct streaming_target *output, int live) { return output; }
 static inline void dvbbuffer_start_destroy(struct streaming_target *st) { }
