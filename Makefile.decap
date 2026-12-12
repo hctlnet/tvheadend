@@ -64,11 +64,11 @@ LIBDVBDAB_TB   = $(LIBDVBDAB).tar.gz
 LIBDVBDAB_URL  = https://github.com/hctlnet/libdvbdab/archive/refs/tags/v$(LIBDVBDAB_VER).tar.gz
 LIBDVBDAB_SHA1 = 94d8a9993d9d4310a4785164a8b42abdb49065e3
 
-TVHDECAP_VER   = 0.5.0
+TVHDECAP_VER   = 0.6.0
 TVHDECAP       = tvh-decap-$(TVHDECAP_VER)
 TVHDECAP_TB    = $(TVHDECAP).tar.gz
 TVHDECAP_URL   = https://github.com/hctlnet/tvh-decap/archive/refs/tags/v$(TVHDECAP_VER).tar.gz
-TVHDECAP_SHA1  = 29b8f8de05f7b70af49e7bd8c8b2690d6538d884
+TVHDECAP_SHA1  = 2b826f4791483844f3c5ef57c4f633fde8d82fde
 
 DECAPAIR_VER   = 0.1.0
 DECAPAIR       = tvh-decap-air-$(DECAPAIR_VER)
