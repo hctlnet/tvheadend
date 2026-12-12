@@ -39,6 +39,7 @@
 #define PROBE_FINDS_MAX    256
 #define PROBE_PMTS_MAX     512   /* the program maps of a TS that are kept, each with its PID */
 #define PROBE_STAGES_MAX   32
+#define PROBE_CARRIERS_MAX 64
 /* how long a probe looks, from the first data on: at least this long, this
  * long after the last new find (what is found is opened, and the stages
  * after it need time too: a DAB ensemble in a multicast group of an MPE
@@ -182,12 +183,32 @@ struct mpegts_probe {
   int                  pr_nnames;
   char                *pr_name_at[PROBE_FINDS_MAX];
   char                *pr_name_is[PROBE_FINDS_MAX];
+  /* (pr_lock) the carriers of the broadcast network a stage read
+   * (DECAP_FOUND_CARRIER: the NIF of DVB-NIP, as a NIT describes them) */
+  int                  pr_ncarriers;
+  struct probe_carrier *pr_carriers[PROBE_CARRIERS_MAX];
 };
+
+/* a carrier a stage told, kept until the probe applies what it found (a
+ * tvh-decap before 0.6 has no carriers: DECAP_FOUND_CARRIER says it) */
+#ifdef DECAP_FOUND_CARRIER
+typedef struct probe_carrier {
+  decap_carrier_t      c;
+  char                 key[64];
+  char                 provider[64];
+  char                 system[16];
+  char                 modulation[16];
+  char                 fec[16];
+} probe_carrier_t;
+#endif
 
 static void probe_node_feed ( probe_node_t *n, const decap_unit_t *u );
 static void probe_found ( void *opaque, const decap_found_t *f );
 static void probe_timer_cb ( void *aux );
 static void probe_end ( mpegts_probe_t *pr, const char *why );
+#ifdef DECAP_FOUND_CARRIER
+static void probe_apply_network ( mpegts_probe_t *pr );
+#endif
 static int probe_frames_verdict ( mpegts_probe_t *pr );
 
 /* **************************************************************************
@@ -372,6 +393,45 @@ probe_find_given ( const mpegts_probe_t *pr, const probe_find_t *pf )
   return NULL;
 }
 
+#ifdef DECAP_FOUND_CARRIER
+/* a carrier a stage told (DECAP_FOUND_CARRIER), by its key: kept - again
+ * as it is told now - for probe_apply_network() */
+static void
+probe_carrier ( mpegts_probe_t *pr, const decap_stage_t *st, const char *key, const decap_found_t *f )
+{
+  const decap_carrier_t *c = f->carrier;
+  probe_carrier_t *pc;
+  int i;
+
+  if (c == NULL || key[0] == '\0' || strlen(key) >= sizeof(pc->key) || c->system == NULL ||
+      !c->frequency)
+    return;
+  tvh_mutex_lock(&pr->pr_lock);
+  for (i = 0; i < pr->pr_ncarriers && strcmp(pr->pr_carriers[i]->key, key); i++)
+    ;
+  if (i == pr->pr_ncarriers) {
+    if (i == PROBE_CARRIERS_MAX) {
+      tvh_mutex_unlock(&pr->pr_lock);
+      return;
+    }
+    pr->pr_carriers[pr->pr_ncarriers++] = calloc(1, sizeof(probe_carrier_t));
+  }
+  pc = pr->pr_carriers[i];
+  pc->c = *c;
+  strlcpy(pc->key, key, sizeof(pc->key));
+  strlcpy(pc->provider, f->label ? f->label : "", sizeof(pc->provider));
+  strlcpy(pc->system, c->system, sizeof(pc->system));
+  strlcpy(pc->modulation, c->modulation ? c->modulation : "", sizeof(pc->modulation));
+  strlcpy(pc->fec, c->fec ? c->fec : "", sizeof(pc->fec));
+  pc->c.system = pc->system;
+  pc->c.modulation = pc->modulation[0] ? pc->modulation : NULL;
+  pc->c.fec = pc->fec[0] ? pc->fec : NULL;
+  tvh_mutex_unlock(&pr->pr_lock);
+  tvhdebug(LS_DECAP, "%s - %s tells a carrier of the network: %s%s%s", pr->pr_name, st->name, key,
+           f->info ? ": " : "", f->info ? f->info : "");
+}
+#endif
+
 /* found() of a probe: a new find is opened (but a TS, which ends a chain);
  * one found again gets its label and info line */
 static void
@@ -397,6 +457,12 @@ probe_found ( void *opaque, const decap_found_t *f )
     probe_named(pr, st, address, f->label);
     return;
   }
+#ifdef DECAP_FOUND_CARRIER
+  if (f->flags & DECAP_FOUND_CARRIER) {
+    probe_carrier(pr, st, address, f);
+    return;
+  }
+#endif
   tvh_mutex_lock(&pr->pr_lock);
   if (probe_find_again(pr, n, st, address, f) != NULL) {
     tvh_mutex_unlock(&pr->pr_lock);
@@ -1004,9 +1070,120 @@ probe_apply ( mpegts_probe_t *pr )
 #if ENABLE_SDR
   probe_apply_carriers(pr, 1);
 #endif
+#ifdef DECAP_FOUND_CARRIER
+  probe_apply_network(pr);
+#endif
   tvhdebug(LS_DECAP, "%s - probed: %d finds, %d sub-muxes, %d of them new", pr->pr_name,
            pr->pr_nfinds, found, made);
 }
+
+#ifdef DECAP_FOUND_CARRIER
+/* the delivery system of a carrier told by its name, DVB_SYS_NONE for one
+ * not taken here */
+static int
+probe_carrier_delsys ( const char *system )
+{
+  if (!strcmp(system, "DVB-S"))
+    return DVB_SYS_DVBS;
+  if (!strcmp(system, "DVB-S2") || !strcmp(system, "DVB-S2X"))
+    return DVB_SYS_DVBS2;
+  return DVB_SYS_NONE;
+}
+
+static int
+probe_carrier_pol ( char pol )
+{
+  switch (pol) {
+  case 'H': return DVB_POLARISATION_HORIZONTAL;
+  case 'V': return DVB_POLARISATION_VERTICAL;
+  case 'L': return DVB_POLARISATION_CIRCULAR_LEFT;
+  default:  return DVB_POLARISATION_CIRCULAR_RIGHT;
+  }
+}
+
+/* a carrier is of the satellite of the network (satpos; INT_MAX: the network
+ * has none): its position is the network's - or, said by neither, it is of
+ * the network the stream is part of */
+static int
+probe_carrier_here ( const decap_carrier_t *c, int satpos )
+{
+  if (c->orbital != DECAP_ORBITAL_NONE)
+    return satpos == INT_MAX || abs(satpos - c->orbital) <= 2;
+  return satpos == INT_MAX && c->actual;
+}
+
+/* the carriers of the broadcast network that a stage told (the NIF of
+ * DVB-NIP describes the NIP streams of a network as a NIT describes its
+ * transport streams): each goes to the network of the mux as a carrier of
+ * a NIT does - a new mux when the network discovers muxes and has none
+ * there, by the position of the satellite only when that is the one of the
+ * network (or, for one of a network without a position, the network the
+ * stream is part of). An input stream of a transponder becomes the
+ * transponder and that stream as its sub-mux; input stream 0 is the single
+ * stream of a carrier (the NIF names one for every stream) */
+static void
+probe_apply_network ( mpegts_probe_t *pr )
+{
+  mpegts_network_t *mn = pr->pr_mm->mm_network;
+  const probe_carrier_t *pc;
+  const decap_carrier_t *c;
+  mpegts_mux_t *mm;
+  dvb_mux_conf_t dmc;
+  char buf[128];
+  int satpos;
+  int delsys;
+  int i;
+
+  if (pr->pr_ncarriers == 0 || !idnode_is_instance(&mn->mn_id, &dvb_network_dvbs_class))
+    return;
+  satpos = dvb_network_get_orbital_pos(mn);
+  for (i = 0; i < pr->pr_ncarriers; i++) {
+    pc = pr->pr_carriers[i];
+    c = &pc->c;
+    delsys = probe_carrier_delsys(c->system);
+    if (delsys == DVB_SYS_NONE || !c->symbol_rate || !c->polarisation)
+      continue;
+    if (!probe_carrier_here(c, satpos)) {
+      tvhdebug(LS_DECAP, "%s - carrier %s (%s): of another satellite, not of network %s", pr->pr_name,
+               pc->key, pc->provider, mn->mn_network_name);
+      continue;
+    }
+    dvb_mux_conf_init(mn, &dmc, delsys);
+    dmc.dmc_fe_freq = c->frequency;
+    dmc.u.dmc_fe_qpsk.orbital_pos = c->orbital != DECAP_ORBITAL_NONE ? c->orbital : INT_MAX;
+    dmc.u.dmc_fe_qpsk.polarisation = probe_carrier_pol(c->polarisation);
+    dmc.u.dmc_fe_qpsk.symbol_rate = c->symbol_rate;
+    dmc.u.dmc_fe_qpsk.fec_inner = c->fec ? dvb_str2fec(c->fec) : DVB_FEC_AUTO;
+    if (dmc.u.dmc_fe_qpsk.fec_inner < 0)
+      dmc.u.dmc_fe_qpsk.fec_inner = DVB_FEC_AUTO;
+    dmc.dmc_fe_modulation = c->modulation ? dvb_str2qam(c->modulation) : DVB_MOD_AUTO;
+    if (dmc.dmc_fe_modulation < 0)
+      dmc.dmc_fe_modulation = DVB_MOD_AUTO;
+    if (c->rolloff) {
+      snprintf(buf, sizeof(buf), "%d", c->rolloff);
+      dmc.dmc_fe_rolloff = dvb_str2rolloff(buf);
+      if (dmc.dmc_fe_rolloff < 0)
+        dmc.dmc_fe_rolloff = DVB_ROLLOFF_AUTO;
+    }
+    if (delsys == DVB_SYS_DVBS2 && c->pls_code > 0) {
+      dmc.dmc_fe_pls_mode = DVB_PLS_GOLD;
+      dmc.dmc_fe_pls_code = (uint32_t)c->pls_code;
+    }
+    dvb_mux_conf_str(&dmc, buf, sizeof(buf));
+#if ENABLE_DECAP
+    if (delsys == DVB_SYS_DVBS2 && c->stream > 0) {
+      dmc.dmc_fe_stream_id = c->stream;
+      mm = dvb_network_create_isi_mux(mn, pr->pr_mm, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE, &dmc, 0, 0);
+    } else
+#endif
+      mm = mn->mn_create_mux(mn, pr->pr_mm, c->ts_ids ? c->onid : MPEGTS_ONID_NONE,
+                             c->ts_ids ? c->tsid : MPEGTS_TSID_NONE, &dmc, 0);
+    tvhinfo(LS_DECAP, "%s - the network information of DVB-NIP (%s) describes %s, input stream %d: %s",
+            pr->pr_name, pc->provider[0] ? pc->provider : "no provider", buf, c->stream,
+            mm ? mm->mm_nicename : "no mux of it (the network discovers none)");
+  }
+}
+#endif
 
 /* a mux that gives no TS as it is tuned (BBFrames, the samples of a radio)
  * has no services: what a scan left there while it was tuned as a TS - the
@@ -1197,6 +1374,8 @@ probe_free ( mpegts_probe_t *pr )
     free(pr->pr_name_at[i]);
     free(pr->pr_name_is[i]);
   }
+  for (i = 0; i < pr->pr_ncarriers; i++)
+    free(pr->pr_carriers[i]);
   for (i = 0; i < pr->pr_nfinds; i++) {
     free(pr->pr_finds[i]->pf_address);
     free(pr->pr_finds[i]->pf_label);
