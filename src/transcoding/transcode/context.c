@@ -448,6 +448,8 @@ tvh_context_pull_frame(TVHContext *self, AVFrame *avframe)
     int ret = -1;
 
     av_frame_unref(avframe);
+    if (!self->oavfltctx) // the filters could not be set up
+        return AVERROR(EINVAL);
     ret = av_buffersink_get_frame_flags(self->oavfltctx, avframe, TVH_BUFFERSINK_FLAGS);
     return (ret > 0) ? 0 : ret;
 }
@@ -458,6 +460,8 @@ tvh_context_push_frame(TVHContext *self, AVFrame *avframe)
 {
     int ret = -1;
 
+    if (!self->iavfltctx) // the filters could not be set up
+        return AVERROR(EINVAL);
     ret = av_buffersrc_add_frame_flags(self->iavfltctx, avframe, TVH_BUFFERSRC_FLAGS);
     return (ret > 0) ? 0 : ret;
 }
