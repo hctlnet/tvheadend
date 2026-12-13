@@ -41,6 +41,7 @@
 #include "string_list.h"
 #include "lang_codes.h"
 #include "input/mpegts/dvb.h"
+#include "input.h"
 #if ENABLE_TIMESHIFT
 #include "timeshift.h"
 #endif
@@ -971,6 +972,12 @@ htsp_build_channel(channel_t *ch, const char *method, htsp_connection_t *htsp)
 
     /* Provider */
     htsmsg_add_str2(svcmsg, "providername", t->s_provider_name(t));
+
+    /* MPEG-TS: the service id (program_number); of a DAB service it is the
+     * SId, which RDS calls PI - a client finds the channel of a station
+     * that RDS names (EON: a traffic announcement there) */
+    if (idnode_is_instance(&t->s_id, &mpegts_service_class))
+      htsmsg_add_u32(svcmsg, "sid", service_id16(t));
 
     htsmsg_add_msg(services, NULL, svcmsg);
   }
