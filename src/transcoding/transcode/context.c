@@ -619,15 +619,13 @@ tvh_context_open_filters(TVHContext *self,
         ret = AVERROR_FILTER_NOT_FOUND;
         goto finish;
     }
-    ret = avfilter_graph_create_filter(&self->iavfltctx, iavflt, "in",
-                                       source_args, NULL, self->avfltgraph);
-    if (ret < 0) {
-        tvh_context_log(self, LOG_ERR, "filters: failed to create 'in' filter");
-        goto finish;
-    }
-
-    // additional buffersrc params
-    if (!strcmp("buffer", source_name) && self->iavctx->hw_frames_ctx) { // hmm...
+    // the frames context of decoded hardware frames is set before the source
+    // is initialised: from FFmpeg 7.1 on its init refuses a hardware pixel
+    // format without one
+    self->iavfltctx = avfilter_graph_alloc_filter(self->avfltgraph, iavflt, "in");
+    if (!self->iavfltctx) {
+        ret = AVERROR(ENOMEM);
+    } else if (!strcmp("buffer", source_name) && self->iavctx->hw_frames_ctx) {
         memset(par, 0, sizeof(AVBufferSrcParameters));
         par->format = AV_PIX_FMT_NONE;
         par->hw_frames_ctx = self->iavctx->hw_frames_ctx;
@@ -635,8 +633,18 @@ tvh_context_open_filters(TVHContext *self,
         if (ret < 0) {
             tvh_context_log(self, LOG_ERR,
                             "filters: failed to set additional parameters");
-            goto finish;
         }
+    } else {
+        ret = 0;
+    }
+    if (ret >= 0) {
+        ret = avfilter_init_str(self->iavfltctx, source_args);
+    }
+    if (ret < 0) {
+        tvh_context_log(self, LOG_ERR, "filters: failed to create 'in' filter");
+        avfilter_free(self->iavfltctx); // (as avfilter_graph_create_filter() does)
+        self->iavfltctx = NULL;
+        goto finish;
     }
 
     // sink
