@@ -57,6 +57,7 @@ typedef struct config {
   char *picon_path;
   int picon_scheme;
   int stream_logo;
+  int dab_audio;
   int tvhtime_update_enabled;
   int tvhtime_ntp_enabled;
   uint32_t tvhtime_tolerance;

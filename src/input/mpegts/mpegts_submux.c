@@ -35,6 +35,7 @@
  */
 
 #include "tvheadend.h"
+#include "config.h"
 #include "input.h"
 #include "subscriptions.h"
 #include "streaming.h"
@@ -70,7 +71,8 @@ typedef struct mpegts_submux mpegts_submux_t;
 /* a stage of a running chain */
 typedef struct submux_link {
   const decap_stage_t *sl_stage;
-  const char          *sl_address;  /* in sm_chain */
+  const char          *sl_address;  /* in sm_chain, or sl_own */
+  char                *sl_own;      /* the address with the field of config.dab_audio */
   void                *sl_inst;
   mpegts_submux_t     *sl_sm;
   int                  sl_index;
@@ -1195,6 +1197,69 @@ submux_side ( void *opaque, const decap_side_t *side )
   mpegts_logo_side(&sm->sm_mux_uuid, side);
 }
 
+/* the field config.dab_audio gives the DAB stages ("aac=..."), NULL none */
+static const char *
+submux_dab_audio_field ( void )
+{
+  switch (config.dab_audio) {
+  case DAB_AUDIO_LC_LATM: return "aac=lc+latm";
+  case DAB_AUDIO_ADTS:    return "aac=adts";
+  case DAB_AUDIO_LATM:    return "aac=latm";
+  default:                return NULL;
+  }
+}
+
+/* key is an option of the stage (decap_stage_t.options: keys with ","
+ * between them) */
+static int
+submux_stage_option ( const decap_stage_t *st, const char *key )
+{
+  size_t n = strlen(key), k;
+  const char *o;
+
+  if (!DECAP_STAGE_HAS(st, options))
+    return 0;
+  for (o = st->options; *o; o += k + (o[k] == ',')) {
+    k = strcspn(o, ",");
+    if (k == n && !strncmp(o, key, n))
+      return 1;
+  }
+  return 0;
+}
+
+/* the address has the field "<key>=..." (fields with ";" between them) */
+static int
+submux_address_field ( const char *address, const char *key )
+{
+  size_t n = strlen(key);
+  const char *f = address;
+
+  while (f) {
+    if (!strncmp(f, key, n) && f[n] == '=')
+      return 1;
+    if ((f = strchr(f, ';')) != NULL)
+      f++;
+  }
+  return 0;
+}
+
+/* the address of a stage with the field of config.dab_audio added, when
+ * the stage has that option and the chain did not set it; NULL else */
+static char *
+submux_address_own ( const decap_stage_t *st, const char *address )
+{
+  const char *field = submux_dab_audio_field();
+  size_t len;
+  char *s;
+
+  if (field == NULL || !submux_stage_option(st, "aac") || submux_address_field(address, "aac"))
+    return NULL;
+  len = strlen(address) + strlen(field) + 2;
+  if ((s = malloc(len)) != NULL)
+    snprintf(s, len, "%s%s%s", address, address[0] ? ";" : "", field);
+  return s;
+}
+
 /* the stages of the chain of mm, opened, from an input of this kind;
  * 0, else the log says what is wrong with the chain */
 static int
@@ -1217,7 +1282,8 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
   for (i = 0; i < n; i++) {
     l = &sm->sm_links[i];
     l->sl_stage = stage[i];
-    l->sl_address = c.sc_address[i];
+    l->sl_own = submux_address_own(stage[i], c.sc_address[i]);
+    l->sl_address = l->sl_own ?: c.sc_address[i];
     l->sl_sm = sm;
     l->sl_index = i;
   }
@@ -1232,6 +1298,16 @@ submux_chain_open ( mpegts_submux_t *sm, const mpegts_mux_t *mm, decap_kind_t ki
   for (i = 0; i < n; i++) {
     l = &sm->sm_links[i];
     l->sl_inst = l->sl_stage->open(&sm->sm_host, l->sl_address, submux_link_out, l);
+    if (l->sl_inst == NULL && l->sl_own) {
+      /* (a stage of a library that cannot give it: as the chain says) */
+      tvhwarn(LS_DECAP, "%s - the stage %s does not take '%s' (DAB+ audio of the "
+              "configuration): it runs as its chain says", sm->sm_name,
+              l->sl_stage->name, l->sl_address);
+      l->sl_address = c.sc_address[i];
+      free(l->sl_own);
+      l->sl_own = NULL;
+      l->sl_inst = l->sl_stage->open(&sm->sm_host, l->sl_address, submux_link_out, l);
+    }
     if (l->sl_inst == NULL) {
       tvherror(LS_DECAP, "%s - the stage %s does not take the address '%s'",
                sm->sm_name, l->sl_stage->name, l->sl_address);
@@ -1695,6 +1771,8 @@ submux_free ( mpegts_submux_t *sm )
   tvh_mutex_destroy(&sm->sm_pids_lock);
   tvh_mutex_destroy(&sm->sm_signal_lock);
   free(sm->sm_pids);
+  for (i = 0; i < SUBMUX_CHAIN_MAX; i++)
+    free(sm->sm_links[i].sl_own);
   free(sm->sm_chain);
   free(sm);
 }

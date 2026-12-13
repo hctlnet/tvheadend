@@ -116,6 +116,14 @@ extern int tvheadend_htsp_port;
 #define STREAM_LOGO_UNSET   1   /* for channels that have no icon */
 #define STREAM_LOGO_ALWAYS  2
 
+/* how the DAB stages give the audio of DAB+ (config.dab_audio): as a stage
+ * does it without the field "aac" of its address, or that field for every
+ * chain that names none */
+#define DAB_AUDIO_STAGE     0
+#define DAB_AUDIO_LC_LATM   1   /* AAC-LC, and as sent in LATM beside it */
+#define DAB_AUDIO_ADTS      2
+#define DAB_AUDIO_LATM      3
+
 /*
  * timer support functions
  */

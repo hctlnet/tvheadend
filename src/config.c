@@ -2118,6 +2118,7 @@ config_boot
   config.local_port = 0;
   config.page_size_ui = 50;
   config.stream_logo = STREAM_LOGO_UNSET;
+  config.dab_audio = DAB_AUDIO_STAGE;
 
   /* Generate default */
   if (!path)
@@ -2470,6 +2471,18 @@ config_class_stream_logo_list ( void *o, const char *lang )
     { N_("Don't update"),        STREAM_LOGO_OFF },
     { N_("Update when not set"), STREAM_LOGO_UNSET },
     { N_("Always update"),       STREAM_LOGO_ALWAYS },
+  };
+  return strtab2htsmsg(tab, 1, lang);
+}
+
+static htsmsg_t *
+config_class_dab_audio_list ( void *o, const char *lang )
+{
+  static const struct strtab tab[] = {
+    { N_("AAC-LC"),                             DAB_AUDIO_STAGE },
+    { N_("AAC-LC, and as sent in LATM beside it"), DAB_AUDIO_LC_LATM },
+    { N_("As sent, in ADTS"),                   DAB_AUDIO_ADTS },
+    { N_("As sent, in LATM"),                   DAB_AUDIO_LATM },
   };
   return strtab2htsmsg(tab, 1, lang);
 }
@@ -2900,6 +2913,25 @@ const idclass_t config_class = {
                    "always (a logo replaces the icon a channel has)."),
       .list   = config_class_stream_logo_list,
       .off    = offsetof(config_t, stream_logo),
+      .opts   = PO_ADVANCED,
+      .group  = 4,
+    },
+    {
+      .type   = PT_INT,
+      .id     = "dab_audio",
+      .name   = N_("DAB+ audio"),
+      .desc   = N_("How the DAB stages give the audio of DAB+ services, "
+                   "for every chain that does not say it itself (field "
+                   "'aac' of the address of its DAB stage). DAB+ has "
+                   "frames of 960 samples, which ADTS cannot tell. "
+                   "AAC-LC: made into AAC-LC, which every player plays. "
+                   "AAC-LC, and as sent in LATM beside it: a second audio "
+                   "stream, for a profile that makes something without "
+                   "loss of it (source codec 'AAC with frames of 960 "
+                   "samples'). As sent, in ADTS or in LATM. A sub-mux "
+                   "takes it when it starts."),
+      .list   = config_class_dab_audio_list,
+      .off    = offsetof(config_t, dab_audio),
       .opts   = PO_ADVANCED,
       .group  = 4,
     },
