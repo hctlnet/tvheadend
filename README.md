@@ -150,7 +150,10 @@ Other changes
   silence. [TVF](https://github.com/hctlnet/tvfrontend), a client for LG webOS
   TVs, uses them.
 - **Codecs:** builds with FFmpeg 8 and 9; DAB+ audio (AAC with 960 samples a
-  frame) can be transcoded for clients that do not play it, also to FLAC.
+  frame) can be transcoded for clients that do not play it, also to FLAC:
+  with "DAB+ audio" (Configuration → General → Base) set to AAC-LC and LATM,
+  a transcode profile with the source codec "AAC with frames of 960 samples"
+  makes FLAC of the second stream.
 - **SAT>IP:** the server reads the input stream and PLS of a request (`isi`,
   `plsm`, `plsc`) and keeps the muxes a network has; the client asks for an
   input stream with `isi`.
