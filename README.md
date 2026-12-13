@@ -164,10 +164,10 @@ What it needs besides is downloaded and built in the course of its own build,
 as Tvheadend does with FFmpeg and its codecs, at fixed versions checked by
 SHA-1 (`Makefile.decap`): [tvh-decap](https://github.com/hctlnet/tvh-decap)
 with its plugins, [tvh-decap-air](https://github.com/hctlnet/tvh-decap-air),
-[libdvbdab](https://github.com/hctlnet/libdvbdab) with faad2 (and an FFmpeg
-of their own with the AAC and MP2 encoders, for the plugins), librtlsdr and
-libdvbcsa. None of them has to be installed first; one that is installed is
-taken instead (configure says which).
+[libdvbdab](https://github.com/hctlnet/libdvbdab) (and an FFmpeg of their
+own with the AAC decoder and the AAC and MP2 encoders, for the plugins),
+librtlsdr and libdvbcsa. None of them has to be installed first; one that
+is installed is taken instead (configure says which).
 
 ### Packages
 

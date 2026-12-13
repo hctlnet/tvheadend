@@ -619,8 +619,8 @@ fi
 # of a frame counter (DECAP_GS_ORDER_*), decap_iq_packer_skip() and
 # decap_gs_frame_plain_ts() are used
 #
-# decap_static: tvh-decap, tvh-decap-air and libdvbdab (with faad2 and an
-# FFmpeg of their own) downloaded and built with tvheadend (Makefile.decap),
+# decap_static: tvh-decap, tvh-decap-air and libdvbdab (with an FFmpeg of
+# their own) downloaded and built with tvheadend (Makefile.decap),
 # their plugins installed with it. auto: an installed tvh-decap first
 # (pkg-config), otherwise built here when the tools for it are there.
 #
