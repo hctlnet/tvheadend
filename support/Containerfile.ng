@@ -3,7 +3,7 @@
 # tvheadend-ng in an image, built from source with everything it builds
 # itself: FFmpeg with its codecs, and the libraries of the stages of
 # sub-muxes (Makefile.decap: tvh-decap with its plugins, tvh-decap-air,
-# libdvbdab with faad2), librtlsdr and libdvbcsa. It shows whether a tree
+# libdvbdab), librtlsdr and libdvbcsa. It shows whether a tree
 # builds with everything it needs, on Alpine, from nothing;
 # Containerfile.alpine is the image of tvheadend alone.
 #
