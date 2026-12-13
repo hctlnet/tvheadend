@@ -205,6 +205,13 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
     if (subtitle_index >= 0) {
         indexes[count++] = subtitle_index;
     }
+    /* the RadioText of a radio service (RDS, its label and slides): data, passed
+     * on as it is beside the audio it belongs to */
+    for (i = 0; i < ss_src->ss_num_components; i++) {
+        ssc = &ss_src->ss_components[i];
+        if (ssc->es_type == SCT_RDS && !ssc->ssc_disabled)
+            indexes[count++] = i;
+    }
 
     ss = calloc(1, (sizeof(tvh_ss_t) + (sizeof(tvh_ssc_t) * count)));
     if (ss) {
@@ -218,10 +225,15 @@ tvh_transcoder_start(TVHTranscoder *self, tvh_ss_t *ss_src)
             ssc_src = &ss_src->ss_components[i];
             ssc = &ss->ss_components[k];
             assert(ssc);
-            media_type = ssc_get_media_type(ssc_src);
-            assert(media_type != AVMEDIA_TYPE_UNKNOWN);
-            profile = self->profiles[media_type];
-            codecs = self->src_codecs[media_type];
+            if (ssc_src->es_type == SCT_RDS) {
+                profile = tvh_codec_profile_copy;
+                codecs = NULL;
+            } else {
+                media_type = ssc_get_media_type(ssc_src);
+                assert(media_type != AVMEDIA_TYPE_UNKNOWN);
+                profile = self->profiles[media_type];
+                codecs = self->src_codecs[media_type];
+            }
             if (profile == NULL) {
                 indexes[j] = -1;
                 continue;
