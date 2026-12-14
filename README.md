@@ -50,8 +50,8 @@ The stages of tvh-decap find:
 | GSE streams (GSE-HEM too), and IP in the MPE sections of a PID | the IP streams in them, as below |
 | a TS in UDP multicast: plain, in RTP, or behind a header of the sender | a sub-mux |
 | MPEG audio or AAC in RTP, with RDS from UECP | a sub-mux with a radio service, named by the SAP announcements of the sender where it has them |
-| DAB ensembles as EDI, ETI-NA or TS NI | a sub-mux per ensemble, with its radio services, logos, radio text and slideshow |
-| DVB-NIP (HLS over FLUTE) | a sub-mux per service, with its name, logo and EIT schedule |
+| DAB ensembles as EDI, ETI-NA or TS NI | a sub-mux per ensemble, with its radio services and their logos; the RDS stream of a service has its dynamic label, its slideshow and its traffic announcements |
+| DVB-NIP (HLS or MPEG-DASH over FLUTE) | a sub-mux per service, with its name, logo and EIT schedule; the carriers its network information file describes become muxes, as those of a NIT do |
 | T2-MI | a sub-mux per PLP |
 | a TS piped in a PID (data piping), also descrambled with a given BISS-1 key | a sub-mux |
 | a format only its maker's software decodes, such as MicroMPX | a sub-mux made by an external command |
@@ -120,10 +120,12 @@ runs on other drivers.
 Instant zapping
 ---------------
 
-Muxes marked for it, and optionally the most recently used ones, stay tuned,
-with a ring buffer of their whole transport stream. A channel on such a mux
-starts from the buffer, close to live, without waiting for the next tables,
-keys and keyframe. An ECM prefetch over camd35 can keep the keys of chosen
+While a client streams, and for 30 s after the last one stopped, the muxes
+marked for it, and optionally the most recently used ones, stay tuned, with a
+ring buffer of their whole transport stream; a recording, a scan or an EPG
+grab alone keeps none of them. A channel on such a mux starts from the
+buffer, close to live, without waiting for the next tables, keys and
+keyframe. An ECM prefetch over camd35 can keep the keys of chosen
 services ready. Keeping a mux warm never moves a dish.
 
 Settings: *Configuration → Stream → Instant Zapping*.
@@ -145,15 +147,19 @@ Other changes
   them (for example Sky Germany, up to 13 days). An EPG grab never moves a
   dish.
 - **For HTSP clients:** internal channel tags on request, the DVB ids of a
-  service, the CA system of its CA streams, HbbTV stream events (DSM-CC), and
-  a scrambled channel without a key starts with "No access" instead of
-  silence. [TVF](https://github.com/hctlnet/tvfrontend), a client for LG webOS
+  service, the CA system of its CA streams, HbbTV stream events (DSM-CC), the
+  service ids of a channel in the channel list (a DAB traffic announcement
+  names the station that carries it by one), and a scrambled channel without
+  a key starts with "No access" instead of silence. [TVF](https://github.com/hctlnet/tvfrontend), a client for LG webOS
   TVs, uses them.
-- **Codecs:** builds with FFmpeg 8 and 9; DAB+ audio (AAC with 960 samples a
-  frame) can be transcoded for clients that do not play it, also to FLAC:
-  with "DAB+ audio" (Configuration → General → Base) set to AAC-LC and LATM,
-  a transcode profile with the source codec "AAC with frames of 960 samples"
-  makes FLAC of the second stream.
+- **Codecs:** builds with FFmpeg 8 and 9; the FFmpeg it builds itself
+  (`ffmpeg_static`, the default) is 9.1, which decodes DAB+ audio (AAC with
+  960 samples a frame) with SBR and parametric stereo. DAB+ audio can be
+  transcoded for clients that do not play it, also to FLAC: with "DAB+ audio"
+  (Configuration → General → Base) set to AAC-LC and LATM, a transcode profile
+  with the source codec "AAC with frames of 960 samples" makes FLAC of the
+  second stream. A transcode profile passes the RDS stream of a radio service
+  on as it is.
 - **SAT>IP:** the server reads the input stream and PLS of a request (`isi`,
   `plsm`, `plsc`) and keeps the muxes a network has; the client asks for an
   input stream with `isi`.
