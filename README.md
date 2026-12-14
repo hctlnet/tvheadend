@@ -61,6 +61,12 @@ Neumo driver does (see below). Two network options let a scan look further:
 *Find PMTs missing in PAT* and *Find TS in scrambled streams*. Logos that a
 stream sends (DAB, DVB-NIP) become channel icons.
 
+Which streams were tested, with their transponders and chains: the DAB
+ensembles in
+[libdvbdab docs/tested-muxes.md](https://github.com/hctlnet/libdvbdab/blob/main/docs/tested-muxes.md)
+(by satellite and from the air), the other kinds in
+[tvh-decap docs/tested-streams.md](https://github.com/hctlnet/tvh-decap/blob/main/docs/tested-streams.md).
+
 Upstream Tvheadend does not know sub-muxes; see
 [Going back to upstream Tvheadend](#going-back-to-upstream-tvheadend).
 
