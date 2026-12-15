@@ -40,6 +40,20 @@ int linuxdvb_blindscan_start
   ( struct mpegts_network *mn, const char *pols, uint32_t start, uint32_t end,
     int lock_snr, const char **err );
 void linuxdvb_blindscan_stop ( struct mpegts_network *mn );
+/* the live view of a DVB-S network (global_lock), to point a dish by hand:
+ * the spectrum of one window (freq, span: kHz; pol "H" or "V") again and
+ * again on a free Neumo tuner, each sweep a message "blindscan_live"; the
+ * dish stays where it stands, where it is is not known afterwards. Asked
+ * again while it runs: the window may change, and it goes on - it ends when
+ * not asked for 15 s (linuxdvb_blindscan_stop ends it at once). _lock: a
+ * second tuner of the RF input locks to the carrier at freq (symbol rate
+ * sr) and tells C/N and level with each sweep; freq 0 no more. 0, or an
+ * error (*err says why) */
+int linuxdvb_blindscan_live
+  ( struct mpegts_network *mn, uint32_t freq, uint32_t span, const char *pol,
+    const char **err );
+int linuxdvb_blindscan_live_lock
+  ( struct mpegts_network *mn, uint32_t freq, uint32_t sr, const char **err );
 /* the network is deleted: its blindscan ends, its result goes */
 void linuxdvb_blindscan_network_gone ( struct mpegts_network *mn );
 /* a blind tune at freq (kHz) with the polarisation ("H", "V") and symbol

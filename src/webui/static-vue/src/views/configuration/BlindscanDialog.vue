@@ -22,6 +22,7 @@ import Dialog from 'primevue/dialog'
 import Button from 'primevue/button'
 import { Loader2, Lock } from 'lucide-vue-next'
 import BlindscanPointer from './BlindscanPointer.vue'
+import BlindscanLive from './BlindscanLive.vue'
 import { apiCall } from '@/api/client'
 import { cometClient } from '@/api/comet'
 import type { IdnodeNotification } from '@/types/comet'
@@ -159,6 +160,17 @@ interface MuxDetail {
 }
 /* (replaced as a whole, as the mux rows and the spectrum are: shallow) */
 const detail = shallowRef<MuxDetail | null>(null)
+
+/* the live view below the graph (BlindscanLive), opened at a pick; key: a
+ * new one for each opening */
+interface LiveAt {
+  freqMhz: number
+  pol: Pol
+  srHz: number
+  key: number
+}
+const liveAt = ref<LiveAt | null>(null)
+let liveKey = 0
 
 const running = computed(() => progress.value?.state === 'running')
 const shown = (p: Pol) => polSel.value.includes(p)
@@ -301,6 +313,7 @@ watch(
     view.value = null
     pick.value = null
     detail.value = null
+    liveAt.value = null
     muxRows.value = []
     muxesLoaded = ''
     void loadAndSettle(false)
@@ -364,7 +377,8 @@ const cometOff = cometClient.on('blindscan', (m) => {
 async function loadAndSettle(afterGap: boolean) {
   await loadMuxes()
   const uuid = props.networkUuid
-  if (uuid && props.visible && !disposed && muxesLoaded === uuid) settleTunes(uuid, muxRows.value, afterGap)
+  if (uuid && props.visible && !disposed && muxesLoaded === uuid)
+    settleTunes(uuid, muxRows.value, afterGap)
 }
 
 /* after a long Comet gap (tab asleep, server restarted): all again */
@@ -831,6 +845,14 @@ const tunes = computed<Record<string, TuneState>>(
 )
 const tuneArr = computed(() => Object.values(tunes.value))
 
+/* the live view at the pick: the symbol rate of the carrier there, or the
+ * one given */
+function openLive() {
+  const p = pick.value
+  if (!p || !inBand(p.freqMhz)) return
+  liveAt.value = { freqMhz: p.freqMhz, pol: p.pol, srHz: pickSr.value, key: ++liveKey }
+}
+
 async function tune() {
   const p = pick.value
   const net = props.networkUuid
@@ -1219,6 +1241,17 @@ const header = computed(() => t('Blindscan: {0}', props.networkName))
       />
     </svg>
 
+    <BlindscanLive
+      v-if="liveAt && networkUuid"
+      :key="liveAt.key"
+      :network-uuid="networkUuid"
+      :freq-mhz="liveAt.freqMhz"
+      :pol="liveAt.pol"
+      :sr-hz="liveAt.srHz"
+      :reference="result?.pols?.[liveAt.pol] ?? null"
+      @close="liveAt = null"
+    />
+
     <details
       v-if="newCarriers.length"
       class="bs-new-carriers"
@@ -1304,6 +1337,14 @@ const header = computed(() => t('Blindscan: {0}', props.networkName))
         text
         :label="t('Show the services')"
         @click="pickMux && showMux(pickMux.uuid)"
+      />
+      <Button
+        size="small"
+        text
+        :label="t('Live view')"
+        :disabled="running || !inBand(pick.freqMhz)"
+        :title="t('The spectrum around here again and again, to point the dish by hand')"
+        @click="openLive"
       />
       <Button size="small" text :label="t('Close')" @click="pick = null" />
       <span v-if="tuneProblem" class="bs-status--err bs-tune-problem">{{ tuneProblem }}</span>

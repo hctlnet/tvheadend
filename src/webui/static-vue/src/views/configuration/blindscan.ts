@@ -765,3 +765,123 @@ export function stageFinds(rows: MuxRow[], uuid: string, t: Translate): StageFin
   }
   return out
 }
+
+/* ---- the live view (BlindscanLive, mpegts/network/blindscan_live) ---- */
+
+/* what the second tuner of a live view has: state off, waiting (the RF
+ * input is not set up yet), searching, locked, lost, failed; C/N 0.01 dB
+ * and level 0.01 dBm; what it locked to */
+export interface LiveLock {
+  tuner?: string
+  state?: string
+  freq?: number
+  sr?: number
+  cnr?: number
+  level?: number
+  found?: string
+  found_sr?: number
+  found_freq?: number
+  error?: string
+}
+
+/* a message of a live view: a sweep of its window (kHz, levels 0.01 dB of
+ * the driver's scale), or its end (state done, failed,
+ * cancelled, with why) */
+export interface LiveSweep {
+  uuid: string
+  state: string
+  frontend?: string
+  center?: number
+  span?: number
+  pol?: string
+  ms?: number
+  freq?: number[]
+  level?: number[]
+  lock?: LiveLock
+  error?: string
+}
+
+/* the highest level of a sweep and where it is */
+export function livePeak(freq: number[], level: number[]): { freq: number; level: number } | null {
+  let at = -1
+  for (let i = 0; i < level.length; i++) if (at < 0 || level[i] > level[at]) at = i
+  return at < 0 ? null : { freq: freq[at], level: level[at] }
+}
+
+/* the 10th percentile of the levels: the noise of a window wider than the
+ * carrier in it */
+export function liveP10(level: number[]): number | null {
+  if (!level.length) return null
+  const s = [...level].sort((a, b) => a - b)
+  return s[Math.floor(s.length / 10)]
+}
+
+/* max hold: the highest level of each bucket of the window (lo to hi, kHz)
+ * that any sweep had - the sweeps' points move by a step, the buckets stay.
+ * A bucket no sweep reached is -Infinity */
+export function holdMerge(
+  hold: number[] | null,
+  freq: number[],
+  level: number[],
+  lo: number,
+  hi: number,
+  buckets: number
+): number[] {
+  const out =
+    hold && hold.length === buckets ? [...hold] : new Array<number>(buckets).fill(-Infinity)
+  if (!(hi > lo) || buckets <= 0) return out
+  const width = (hi - lo) / buckets
+  for (let i = 0; i < freq.length; i++) {
+    if (freq[i] < lo || freq[i] > hi) continue
+    const b = Math.min(buckets - 1, Math.floor((freq[i] - lo) / width))
+    if (level[i] > out[b]) out[b] = level[i]
+  }
+  return out
+}
+
+/* The C/N (Es/N0, dB) a carrier has by the spectrum: its level above the
+ * noise floor (dB) is that of signal and noise over noise in its band - the
+ * band of a carrier is flat over its symbol rate, so the signal over the
+ * noise there is Es/N0. No lock needed; it is as good as the floor (one
+ * between carriers holds their skirts: it comes out too low then). null:
+ * nothing above the floor */
+export function esn0FromAbove(aboveDb: number | null): number | null {
+  if (aboveDb === null || !(aboveDb > 0.05)) return null
+  return 10 * Math.log10(Math.pow(10, aboveDb / 10) - 1)
+}
+
+/* the noise floor of a sweep (0.01 dB): its deepest stretch of bin kHz,
+ * each stretch its mean taken as power - the floor as the sweep sees it now
+ * (between carriers: no lower than there); null for a sweep without one */
+export function sweepFloor(freq: number[], level: number[], bin = 2000): number | null {
+  if (!freq.length || freq.length !== level.length) return null
+  const lo = freq[0]
+  const sums = new Map<number, { sum: number; n: number }>()
+  for (let i = 0; i < freq.length; i++) {
+    const b = Math.floor((freq[i] - lo) / bin)
+    const e = sums.get(b) ?? { sum: 0, n: 0 }
+    e.sum += Math.pow(10, level[i] / 1000)
+    e.n++
+    sums.set(b, e)
+  }
+  let min: number | null = null
+  for (const e of sums.values()) {
+    const v = 1000 * Math.log10(e.sum / e.n)
+    if (min === null || v < min) min = v
+  }
+  return min
+}
+
+/* the mean level (0.01 dB) of the points within half (kHz) of f0, taken as
+ * power: the level of a carrier, steadier than its highest point; null
+ * where the sweep has none there */
+export function bandMean(freq: number[], level: number[], f0: number, half: number): number | null {
+  let sum = 0
+  let n = 0
+  for (let i = 0; i < freq.length; i++) {
+    if (Math.abs(freq[i] - f0) > half) continue
+    sum += Math.pow(10, level[i] / 1000)
+    n++
+  }
+  return n ? 1000 * Math.log10(sum / n) : null
+}

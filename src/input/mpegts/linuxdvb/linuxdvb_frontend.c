@@ -1346,6 +1346,15 @@ linuxdvb_frontend_blindscan_close ( linuxdvb_frontend_t *lfe, int rf_input )
       linuxdvb_frontend_close_fd(lfe, NULL);
   }
 }
+
+/* the second tuner of a live view gives its demod back (global_lock, no
+ * longer reserved): its device closes - the driver frees its reservation of
+ * the RF input as a slave - unless another frontend of the demod uses it */
+void
+linuxdvb_frontend_live_close ( linuxdvb_frontend_t *lfe )
+{
+  linuxdvb_frontend_demod_close(lfe);
+}
 #endif
 
 static void
@@ -3222,6 +3231,35 @@ static dvb_fe_code_rate_t
 linuxdvb2tvh_fec ( int fec )
 {
   return linuxdvb2tvh("fec", fec_tbl, fec, DVB_FEC_NONE);
+}
+
+/* the second tuner of a live view has locked (linuxdvb_blindscan.c): what
+ * the demodulator found - "DVB-S2 PSK/8 3/4" into buf -, its symbol rate
+ * and its frequency at the tuner (kHz). Asked only of a demod that locked:
+ * the driver answers when its search has ended. 0, or -1 */
+int
+linuxdvb_frontend_live_found
+  ( linuxdvb_frontend_t *lfe, char *buf, size_t len, uint32_t *sr, uint32_t *ifreq )
+{
+  struct dtv_property p[5];
+  struct dtv_properties ps = { .num = 5, .props = p };
+  const char *d, *m, *f;
+
+  memset(p, 0, sizeof(p));
+  p[0].cmd = DTV_DELIVERY_SYSTEM;
+  p[1].cmd = DTV_MODULATION;
+  p[2].cmd = DTV_INNER_FEC;
+  p[3].cmd = DTV_SYMBOL_RATE;
+  p[4].cmd = DTV_FREQUENCY;
+  if (linuxdvb_fe_get_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &ps))
+    return -1;
+  d = dvb_delsys2str(linuxdvb2tvh_delsys(p[0].u.data));
+  m = dvb_qam2str(linuxdvb2tvh_modulation(p[1].u.data));
+  f = dvb_fec2str(linuxdvb2tvh_fec(p[2].u.data));
+  snprintf(buf, len, "%s %s %s", d ?: "?", m ?: "?", f ?: "?");
+  *sr = p[3].u.data;
+  *ifreq = p[4].u.data;
+  return 0;
 }
 #endif
 #endif

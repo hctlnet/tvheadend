@@ -813,6 +813,11 @@ int linuxdvb_satconf_rf_input_fits
 #if ENABLE_LINUXDVB_NEUMO
 int linuxdvb_frontend_blindscan_open ( linuxdvb_frontend_t *lfe );
 void linuxdvb_frontend_blindscan_close ( linuxdvb_frontend_t *lfe, int rf_input );
+/* the second tuner of a live view of a blindscan: gives its demod back, and
+ * what it locked to (its search has ended) */
+void linuxdvb_frontend_live_close ( linuxdvb_frontend_t *lfe );
+int linuxdvb_frontend_live_found
+  ( linuxdvb_frontend_t *lfe, char *buf, size_t len, uint32_t *sr, uint32_t *ifreq );
 
 /* where a blindscan stands in the RF path of its element, between two
  * calls of the functions below (it waits without global_lock in between);
@@ -833,6 +838,10 @@ int linuxdvb_satconf_blindscan_rotor
   ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe,
     linuxdvb_blindscan_path_t *st, int *again );
 void linuxdvb_satconf_blindscan_rotor_done ( linuxdvb_satconf_ele_t *lse );
+/* ... a live view leaves the dish where it stands (with global_lock): it
+ * begins without the move, where the dish stands is not known from then on */
+void linuxdvb_satconf_blindscan_stay ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe );
+void linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls );
 /* the RF path of a satconf element for a frequency and polarisation (RF
  * input, DiSEqC switch or Unicable command, voltage, tone) as a tune sets it
  * up, without tuning: 0 with the frequency to give the demodulator (kHz) in

@@ -356,6 +356,38 @@ api_mpegts_network_blindscan_stop
   return mn ? 0 : ENOENT;
 }
 
+/* the live view of a network: starts it, or takes the window and keeps it
+ * on (the page asks every few seconds); with "lock" (a carrier's freq and
+ * sr, freq 0 none) the second tuner. Why it did not go: in the answer */
+static int
+api_mpegts_network_blindscan_live
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  mpegts_network_t *mn;
+  const char *uuid, *err = NULL;
+  int r;
+
+  if (!(uuid = htsmsg_get_str(args, "uuid")))
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  if ((mn = mpegts_network_find(uuid)) == NULL) {
+    tvh_mutex_unlock(&global_lock);
+    return ENOENT;
+  }
+  r = linuxdvb_blindscan_live(mn, htsmsg_get_u32_or_default(args, "freq", 0),
+                              htsmsg_get_u32_or_default(args, "span", 0),
+                              htsmsg_get_str(args, "pol"), &err);
+  if (r == 0 && htsmsg_get_str(args, "lock") != NULL)
+    r = linuxdvb_blindscan_live_lock(mn, htsmsg_get_u32_or_default(args, "lock_freq", 0),
+                                     htsmsg_get_u32_or_default(args, "lock_sr", 0), &err);
+  tvh_mutex_unlock(&global_lock);
+  *resp = htsmsg_create_map();
+  htsmsg_add_bool(*resp, "started", r == 0);
+  if (err)
+    htsmsg_add_str(*resp, "error", err);
+  return 0;
+}
+
 static int
 api_mpegts_network_blindscan_result
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
@@ -646,6 +678,7 @@ api_mpegts_init ( void )
     { "mpegts/network/blindscan_stop", ACCESS_ADMIN, api_mpegts_network_blindscan_stop, NULL },
     { "mpegts/network/blindscan_tune", ACCESS_ADMIN, api_mpegts_network_blindscan_tune, NULL },
     { "mpegts/network/blindscan_result", ACCESS_ADMIN, api_mpegts_network_blindscan_result, NULL },
+    { "mpegts/network/blindscan_live", ACCESS_ADMIN, api_mpegts_network_blindscan_live, NULL },
 #endif
     { "mpegts/mux/grid",           ACCESS_ADMIN, api_idnode_grid,  api_mpegts_mux_grid },
     { "mpegts/mux/pids",           ACCESS_ADMIN, api_mpegts_mux_pids, NULL },
