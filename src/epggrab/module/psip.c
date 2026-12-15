@@ -448,6 +448,10 @@ _psip_mgt_callback
   /* Validate */
   if (tableid != 0xc7) return -1;
 
+  /* (the mux has PSIP: the grab waits for its tables, epggrab_ota_data_timeout_cb) */
+  if (ps->ps_map)
+    ps->ps_map->om_first = 0;
+
   /* Statistics */
   ths = mpegts_mux_find_subscription_by_name(mm, "epggrab");
   if (ths) {
