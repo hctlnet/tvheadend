@@ -19,6 +19,7 @@
 
 #include "tvheadend.h"
 #include "linuxdvb_private.h"
+#include "input/mpegts/dvb_modcod.h"
 #include "config.h"
 #include "notify.h"
 #include "atomic.h"
@@ -1977,6 +1978,75 @@ linuxdvb_frontend_matype ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
 
 #if ENABLE_LINUXDVB_NEUMO
 /*
+ * The MODCODs of the carrier (Neumo driver, DVB-S/S2), to the transponder
+ * (dvb_mux_modcods_seen): of an ACM/VCM or multistream carrier the list the
+ * driver counts since the tune from the PL headers - frames it cannot
+ * decode too - (DTV_MODCOD_LIST: driver numbers, shares per mille); of one
+ * with constant coding - DVB-S, or DVB-S2 with CCM in its MATYPE - whose
+ * list stays empty, the MODCOD it locked to (DTV_MAIN_MODCOD), else that of
+ * its tuning. An empty list of another is no answer yet. Asked only while
+ * the tuner receives: during a search the driver answers when it has ended
+ */
+static void
+linuxdvb_frontend_modcods ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+{
+  struct dtv_modcod_entry entries[128];
+  struct dtv_property props[4];
+  struct dtv_properties cmdseq = { .num = 4, .props = props };
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  uint8_t codes[128];
+  uint16_t fracs[128];
+  int i, n = 0, code, sum = 0;
+
+  if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return;
+  memset(props, 0, sizeof(props));
+  props[0].cmd = DTV_DELIVERY_SYSTEM;
+  props[1].cmd = DTV_MAIN_MODCOD;
+  props[2].cmd = DTV_MODCOD_LIST;
+  props[2].u.modcod_list.entries = entries;
+  props[2].u.modcod_list.num_entries = ARRAY_SIZE(entries);
+  props[3].cmd = DTV_MATYPE;
+  if (linuxdvb_fe_get_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &cmdseq))
+    return;
+  if (props[0].u.data != SYS_DVBS && props[0].u.data != SYS_DVBS2)
+    return;
+  for (i = 0; i < (int)props[2].u.modcod_list.num_entries && i < (int)ARRAY_SIZE(entries); i++) {
+    codes[n] = entries[i].modcod;
+    fracs[n] = entries[i].frac;
+    sum += fracs[n++];
+  }
+  /* (the driver's shares - dummy frames, code 0, among them - can add up
+   * to more than the whole: 15.12. 1024 per mille for one code; taken as
+   * shares of their sum) */
+  if (sum > 1005) {
+    tvhdebug(LS_LINUXDVB, "%s - the driver's MODCOD shares add up to %d per mille",
+             mm->mm_nicename, sum);
+    for (i = 0; i < n; i++)
+      fracs[i] = fracs[i] * 1000 / sum;
+  }
+  if (n > 0) {
+    dvb_mux_modcods_seen(mm, codes, fracs, n, 1);
+    return;
+  }
+  /* (constant coding: DVB-S, or MATYPE-1 bit 4 CCM) */
+  if (props[0].u.data == SYS_DVBS2 &&
+      ((int)props[3].u.data < 0 || props[3].u.data > 0xff || !(props[3].u.data & 0x10)))
+    return;
+  {
+    code = props[1].u.data;
+    if (code <= 0 || code > 0xff || dvb_modcod_find(code) == NULL)
+      code = dvb_modcod_of_tuning(lm->lm_tuning.dmc_fe_delsys, lm->lm_tuning.dmc_fe_modulation,
+                                  lm->lm_tuning.u.dmc_fe_qpsk.fec_inner);
+    if (code < 0)
+      return;
+    codes[n] = code;
+    fracs[n++] = 1000;
+  }
+  dvb_mux_modcods_seen(mm, codes, fracs, n, 0);
+}
+
+/*
  * Linux DVB to TVH conversion helpers for blindscan: the tables of the
  * tune (below, with linuxdvb2tvh_delsys())
  */
@@ -2570,13 +2640,18 @@ linuxdvb_frontend_monitor ( void *aux )
 
 #if ENABLE_LINUXDVB_NEUMO
   /* (not while the tuner searches anew - the status is the one from before
-   * this tune, the driver answers this query only when the search has
+   * this tune, the driver answers these queries only when the search has
    * ended, and the timer thread would wait for it - and not of another
    * carrier it locked in place of that of the mux) */
   if (lfe->lfe_locked && status == SIGNAL_GOOD && !searching && !other &&
       !lfe->lfe_other_hold) {
     if (lfe->lfe_matype_tries > 0)
       linuxdvb_frontend_matype(lfe, mm);
+    /* (the MODCODs, now and then while it receives) */
+    if (lfe->lfe_modcod_next && mclk() >= lfe->lfe_modcod_next) {
+      lfe->lfe_modcod_next = mclk() + sec2mono(LINUXDVB_MODCOD_EVERY);
+      linuxdvb_frontend_modcods(lfe, mm);
+    }
   }
 #endif
 
@@ -3794,8 +3869,13 @@ linuxdvb_frontend_tune1
     dvb_mux_t *lm = (dvb_mux_t *)mmi->mmi_mux;
     lm->lm_matype = -1;
     lfe->lfe_matype_tries = lfe->lfe_supports_bbframes && !lm->lm_frames ? 20 : 0;
-  } else
+    /* (the driver counts the MODCODs anew from this tune: a first look
+     * a few seconds after it) */
+    lfe->lfe_modcod_next = mclk() + sec2mono(LINUXDVB_MODCOD_FIRST);
+  } else {
     lfe->lfe_matype_tries = 0;
+    lfe->lfe_modcod_next = 0;
+  }
 #endif
 
   /* Tune */

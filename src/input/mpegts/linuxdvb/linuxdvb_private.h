@@ -189,6 +189,7 @@ struct linuxdvb_frontend
   int                       lfe_supports_bbframes;  /* the driver puts out the BBFrames of a transponder */
   int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
   int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
+  int64_t                   lfe_modcod_next;        /* mclk: the MODCODs read next (0: not at this tune) */
   int64_t                   lfe_card_id;            /* card_mac_address: the same for the demods of a card */
 
   /*
@@ -691,6 +692,12 @@ void linuxdvb_satconf_destroy ( linuxdvb_satconf_t *ls, int delconf );
 /* the element a mux is tuned through (the first of its network) */
 linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mux );
+
+/* the MODCODs of a carrier (Neumo driver) are read so many seconds after
+ * a tune, then every so many while it receives */
+#define LINUXDVB_MODCOD_FIRST 3
+#define LINUXDVB_MODCOD_EVERY 10
+
 int linuxdvb_satconf_get_priority
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
 
