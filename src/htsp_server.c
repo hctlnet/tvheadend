@@ -3494,6 +3494,10 @@ htsp_build_service ( service_t *t, const char *network, const char *orbital,
       htsmsg_add_str(m, "mux", buf);
     }
     htsmsg_add_u32(m, "sid", service_id16(t));
+    /* the programme type its RDS told last (PTY, the European table of
+     * IEC 62106-2), none where it told none */
+    if (((mpegts_service_t *)t)->s_rds_pty > 0)
+      htsmsg_add_u32(m, "rdsPty", ((mpegts_service_t *)t)->s_rds_pty);
   }
 #endif
   htsp_service_streams(t, m);
