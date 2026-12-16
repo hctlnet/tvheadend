@@ -355,6 +355,7 @@ SRCS-2 += \
 	src/parsers/parser_h264.c \
 	src/parsers/parser_hevc.c \
 	src/parsers/parser_latm.c \
+	src/parsers/aac_dse.c \
 	src/parsers/parser_avc.c \
 	src/parsers/parser_teletext.c
 
