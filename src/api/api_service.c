@@ -99,6 +99,9 @@ api_service_streams_get_one ( elementary_stream_t *es, int use_filter )
     /* (the data its frames carry, as its ancillary data descriptor tells) */
     if (es->es_ancillary_data)
       htsmsg_add_u32(e, "ancillary_data", es->es_ancillary_data);
+  } else if (es->es_type == SCT_RDS && es->es_parent_pid) {
+    /* (the RDS of an audio stream: in the frames of that one) */
+    htsmsg_add_u32(e, "parent_pid", es->es_parent_pid);
   } else if (SCT_ISVIDEO(es->es_type)) {
     htsmsg_add_u32(e, "width",          es->es_width);
     htsmsg_add_u32(e, "height",         es->es_height);

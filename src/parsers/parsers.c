@@ -768,6 +768,111 @@ mpa_valid_frame(uint32_t h)
   return 1;
 }
 
+/*
+ * RDS in the ancillary data of MPEG audio, of an audio stream whose
+ * ancillary data descriptor tells RDS via UECP: the last byte of a frame
+ * is 0xFD, the one before it the number of data bytes in front of it,
+ * which are bytes of UECP frames in reverse order (as the frames carry it,
+ * and as pvr.hts of Kodi reads it). A UECP frame (0xFE ... 0xFF, its bytes
+ * 0xFD to 0xFF stuffed as 0xFD 0x00 to 0x02) spans audio frames. Each whole
+ * one with the right CRC goes to the RDS stream that is the child of the
+ * audio stream (dvb_psi_pmt.c), as it is: as an RDS stream on a PID of its
+ * own has it
+ */
+#define MPA_RDS_MAX 600   /* a UECP frame: up to 263 bytes, twice that stuffed */
+
+typedef struct mpa_rds {
+  int     len;            /* the bytes of the UECP frame collected, -1 none */
+  uint8_t buf[MPA_RDS_MAX];
+} mpa_rds_t;
+
+/* the CRC of a UECP frame: CCITT (x^16 + x^12 + x^5 + 1) from 0xFFFF,
+ * inverted, over its address up to the end of its messages */
+static uint16_t
+uecp_crc(const uint8_t *d, int len)
+{
+  uint16_t crc = 0xffff;
+  int i;
+
+  while (len-- > 0) {
+    crc ^= *d++ << 8;
+    for (i = 0; i < 8; i++)
+      crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
+  }
+  return crc ^ 0xffff;
+}
+
+/* whether a UECP frame (0xFE ... 0xFF, stuffed) is whole: as long as its
+ * message field length tells, with the right CRC */
+static int
+uecp_frame_ok(const uint8_t *f, int len)
+{
+  uint8_t d[MPA_RDS_MAX];
+  int i, n = 0;
+
+  for (i = 1; i < len - 1; i++) {
+    if (f[i] == 0xfd) {
+      if (i + 1 >= len - 1 || f[i + 1] > 2)
+        return 0;
+      d[n++] = 0xfd + f[++i];
+    } else {
+      d[n++] = f[i];
+    }
+  }
+  /* address (2 bytes), sequence counter, message field length, the
+   * messages, CRC (2 bytes) */
+  if (n < 6 || n != 4 + d[3] + 2)
+    return 0;
+  return uecp_crc(d, n - 2) == ((d[n - 2] << 8) | d[n - 1]);
+}
+
+static void
+parse_mpa_rds(parser_t *t, parser_es_t *st, const uint8_t *frame, int fsize,
+              int64_t dts)
+{
+  elementary_stream_t *es;
+  parser_es_t *rds = NULL;
+  mpa_rds_t *r;
+  th_pkt_t *pkt;
+  int n, i;
+
+  if (fsize < 8 || frame[fsize - 1] != 0xfd ||
+      (n = frame[fsize - 2]) == 0 || n > fsize - 6)
+    return;
+  TAILQ_FOREACH(es, &t->prs_components.set_filter, es_filter_link)
+    if (es->es_type == SCT_RDS && es->es_parent_pid == st->es_pid) {
+      rds = (parser_es_t *)es;
+      break;
+    }
+  if (rds == NULL)
+    return;
+  if ((r = st->es_priv) == NULL) {
+    r = st->es_priv = tvh_calloc(1, sizeof(*r));
+    r->len = -1;
+  }
+  for (i = fsize - 3; i >= fsize - 2 - n; i--) {
+    if (frame[i] == 0xfe) {
+      r->buf[0] = 0xfe;
+      r->len = 1;
+      continue;
+    }
+    if (r->len < 0)
+      continue;
+    if (r->len >= MPA_RDS_MAX) {
+      r->len = -1;
+      continue;
+    }
+    r->buf[r->len++] = frame[i];
+    if (frame[i] != 0xff)
+      continue;
+    if (uecp_frame_ok(r->buf, r->len)) {
+      pkt = pkt_alloc(SCT_RDS, r->buf, r->len, dts, dts, t->prs_current_pcr);
+      parser_deliver(t, rds, pkt);
+    }
+    r->len = -1;
+  }
+}
+
 /**
  *
  */
@@ -830,6 +935,8 @@ ok:
         st->es_audio_version = layer;
         service_update_elementary_stream(st->es_service, (elementary_stream_t *)st);
       }
+      if (layer == 2 && st->es_rds_uecp)
+        parse_mpa_rds(t, st, buf + i, fsize, dts);
       makeapkt(t, st, buf + i, fsize, dts, duration,
                channels, mpa_sri[(buf[i+2] >> 2) & 3]);
       i += fsize - 1;

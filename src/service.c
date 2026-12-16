@@ -1900,7 +1900,8 @@ void service_save ( service_t *t, htsmsg_t *m )
       htsmsg_add_u32(sub, "ancillartyid", st->es_ancillary_id);
     }
 
-    if(st->es_type == SCT_TEXTSUB)
+    /* (the RDS of an audio stream is a child of it too) */
+    if(st->es_type == SCT_TEXTSUB || (st->es_type == SCT_RDS && st->es_parent_pid))
       htsmsg_add_u32(sub, "parentpid", st->es_parent_pid);
 
     if(st->es_component_tag_set)
@@ -2107,7 +2108,7 @@ void service_load ( service_t *t, htsmsg_t *c )
 	        st->es_ancillary_id = u32;
       }
 
-      if(type == SCT_TEXTSUB) {
+      if(type == SCT_TEXTSUB || type == SCT_RDS) {
         if(!htsmsg_get_u32(c, "parentpid", &u32))
 	        st->es_parent_pid = u32;
       }

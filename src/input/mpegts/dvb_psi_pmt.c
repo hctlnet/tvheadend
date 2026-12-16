@@ -372,7 +372,50 @@ dvb_pmt_hbbtv_table_remove(mpegts_mux_t *mm, elementary_stream_t *st)
     mpegts_table_destroy(mt);
 }
 
-/** 
+/*
+ * The RDS of an MPEG audio stream whose ancillary data descriptor tells RDS
+ * via UECP: the UECP frames at the end of its audio frames (parsers.c takes
+ * them out) make a stream of their own, an RDS stream as one on a PID of
+ * its own is - for a client that shows the radio text of a station. It is
+ * a child of the audio stream on a PID beyond the TS ones, as a teletext
+ * subtitle page is. None where the service has an RDS stream on a PID: the
+ * clients take that one. Returns the PMT update flags
+ */
+static uint32_t
+psi_pmt_rds_streams(elementary_set_t *set)
+{
+  elementary_stream_t *st, *rds;
+  uint32_t update = 0;
+
+  TAILQ_FOREACH(st, &set->set_all, es_link)
+    if (st->es_type == SCT_RDS && st->es_parent_pid == 0 && !st->es_delete_me)
+      return 0;
+  TAILQ_FOREACH(st, &set->set_all, es_link) {
+    if (st->es_type != SCT_MPEG2AUDIO || st->es_delete_me || !st->es_rds_uecp ||
+        st->es_pid <= 0 || st->es_pid >= 8192)
+      continue;
+    rds = elementary_stream_find_parent(set, DVB_RDS_ANC_BASE + st->es_pid, st->es_pid);
+    if (rds == NULL || rds->es_type != SCT_RDS) {
+      update |= PMT_UPDATE_NEW_STREAM;
+      rds = elementary_stream_create_parent(set, DVB_RDS_ANC_BASE + st->es_pid,
+                                            st->es_pid, SCT_RDS);
+      rds->es_type = SCT_RDS;
+    }
+    rds->es_delete_me = 0;
+    /* (behind all streams of the PMT, as the teletext subtitles are) */
+    if (rds->es_position != st->es_position + 2000) {
+      rds->es_position = st->es_position + 2000;
+      update |= PMT_REORDERED;
+    }
+    if (memcmp(rds->es_lang, st->es_lang, 4)) {
+      memcpy(rds->es_lang, st->es_lang, 4);
+      update |= PMT_UPDATE_LANGUAGE;
+    }
+  }
+  return update;
+}
+
+/**
  * PMT parser, from ISO 13818-1 and ETSI EN 300 468
  */
 uint32_t
@@ -863,6 +906,8 @@ dvb_psi_parse_pmt
     }
     position++;
   }
+
+  update |= psi_pmt_rds_streams(set);
 
   /* the list of the streams, for a service: kept when it is another now */
   if (ms) {
