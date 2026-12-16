@@ -119,6 +119,9 @@ struct elementary_info {
                                 (EN 300 468 table 16): which data its frames
                                 carry (0x40 RDS via UECP, 0x08 DAB ...);
                                 0 none told */
+  uint8_t es_rds_sections; /* an RDS stream made of the text in the short
+                              private sections (table 0xF2) on its PID, not
+                              of UECP in PES */
   uint8_t es_receiver_mix; /* supplementary audio to be mixed with the main
                               audio by the receiver (not for playing alone) */
 

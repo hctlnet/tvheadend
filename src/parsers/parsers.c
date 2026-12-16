@@ -795,6 +795,9 @@ typedef struct parser_rds {
   int     len;            /* the bytes of the UECP frame collected, -1 none */
   int     named;          /* its first PS went to the service (parser_rds_name) */
   uint8_t buf[PARSER_RDS_MAX];
+  /* an RDS stream of text sections (parser_rds_text): */
+  int     ab;             /* the A/B flag of its RadioText, turned for a new text */
+  char    text[256];      /* the last text */
 } parser_rds_t;
 
 /* the CRC of a UECP frame: CCITT (x^16 + x^12 + x^5 + 1) from 0xFFFF,
@@ -964,6 +967,179 @@ parser_rds_feed(parser_t *t, parser_es_t *st, const uint8_t *p, int n, int step,
     }
     r->len = -1;
   }
+}
+
+/* ---- RadioText of the text of private sections ---- */
+
+/* the code of the RDS character set (IEC 62106 annex E) of a character; the
+ * lowest code of one the set has twice, a character close to it of one it
+ * has not (as libdvbdab does), '?' else; 0 = none, the character goes */
+static const char *
+rds_code(uint32_t cp, char *one)
+{
+  static const struct { uint32_t cp; const char *s; } closest[] = {
+    { 0x03B2, "\x8D" },               /* beta: the code of sharp s */
+    { 0x2018, "'" }, { 0x2019, "'" }, { 0x201A, "'" }, { 0x2032, "'" },
+    { 0x201C, "\"" }, { 0x201D, "\"" }, { 0x201E, "\"" },
+    { 0x00AB, "\"" }, { 0x00BB, "\"" },
+    { 0x2010, "-" }, { 0x2011, "-" }, { 0x2012, "-" }, { 0x2013, "-" },
+    { 0x2014, "-" }, { 0x2026, "..." }, { 0x00A0, " " }, { 0x2022, "*" },
+  };
+  int c;
+  size_t i;
+
+  for (c = 0x20; c <= 0xfe; c++)
+    if (rds_g0[c] == cp) {
+      one[0] = (char)c;
+      one[1] = 0;
+      return one;
+    }
+  for (i = 0; i < ARRAY_SIZE(closest); i++)
+    if (closest[i].cp == cp)
+      return closest[i].s;
+  return "?";
+}
+
+/* the next character of a valid UTF-8 text (its end checked before) */
+static uint32_t
+utf8_next(const uint8_t *s, int *i)
+{
+  uint32_t cp = s[(*i)++];
+  int more = cp >= 0xf0 ? 3 : cp >= 0xe0 ? 2 : cp >= 0xc0 ? 1 : 0;
+
+  cp &= more == 3 ? 0x07 : more == 2 ? 0x0f : more == 1 ? 0x1f : 0x7f;
+  while (more-- > 0)
+    cp = cp << 6 | (s[(*i)++] & 0x3f);
+  return cp;
+}
+
+/* whether len bytes are UTF-8 with no control character */
+static int
+utf8_text(const uint8_t *s, int len)
+{
+  int i = 0, more, k;
+
+  while (i < len) {
+    uint8_t b = s[i];
+    if (b < 0x20 || b == 0x7f)
+      return 0;
+    more = b < 0x80 ? 0 : (b & 0xe0) == 0xc0 ? 1 : (b & 0xf0) == 0xe0 ? 2 :
+           (b & 0xf8) == 0xf0 ? 3 : -1;
+    if (more < 0 || i + more >= len)
+      return 0;
+    for (k = 1; k <= more; k++)
+      if ((s[i + k] & 0xc0) != 0x80)
+        return 0;
+    i += 1 + more;
+  }
+  return 1;
+}
+
+/* one UECP frame around a message field into out (stuffed, with start, CRC
+ * and stop): its length */
+static int
+uecp_put(uint8_t *out, const uint8_t *msg, int mlen)
+{
+  uint8_t body[4 + 255 + 2];
+  uint16_t crc;
+  int i, n = 0, o = 0;
+
+  body[n++] = 0;                  /* address: all sites and encoders */
+  body[n++] = 0;
+  body[n++] = 0;                  /* sequence counter: not used */
+  body[n++] = mlen;
+  memcpy(body + n, msg, mlen);
+  n += mlen;
+  crc = uecp_crc(body, n);
+  body[n++] = crc >> 8;
+  body[n++] = crc;
+  out[o++] = 0xfe;
+  for (i = 0; i < n; i++) {
+    if (body[i] >= 0xfd) {
+      out[o++] = 0xfd;
+      out[o++] = body[i] - 0xfd;
+    } else
+      out[o++] = body[i];
+  }
+  out[o++] = 0xff;
+  return o;
+}
+
+void
+parser_rds_text(parser_t *t, parser_es_t *st, const uint8_t *sec, int len)
+{
+  parser_rds_t *r;
+  const uint8_t *s;
+  uint8_t msg[256], out[2 * (4 + 255 + 2) * 2 + 4];
+  char rt[256], one[2];
+  const char *c;
+  int n, i, rl, cut, dl, o;
+  th_pkt_t *pkt;
+
+  /* table 0xF2, no section syntax (no table extension, version): the text,
+   * a NUL behind it, then (left out) the CRC32 */
+  if (len < 5 || sec[0] != 0xf2 || (sec[1] & 0x80))
+    return;
+  s = sec + 3;
+  for (n = 0; n < len - 3 && s[n]; n++);
+  if (n >= len - 3)
+    return;                       /* no NUL: no such text */
+  while (n > 0 && s[n - 1] == ' ')
+    n--;
+  while (n > 0 && *s == ' ')
+    s++, n--;
+  if (n == 0 || n > 255 || !utf8_text(s, n))
+    return;
+  if ((r = st->es_rds) == NULL) {
+    r = st->es_rds = tvh_calloc(1, sizeof(*r));
+    r->len = -1;
+  }
+  if ((int)strlen(r->text) != n || memcmp(r->text, s, n)) {
+    memcpy(r->text, s, n);
+    r->text[n] = 0;
+    r->ab ^= 1;
+  }
+
+  /* RadioText: 64 characters of the RDS set at most, cut at the last space
+   * there when that is not before the middle */
+  rl = 0;
+  for (i = 0; i < n && rl < (int)sizeof(rt) - 4; ) {
+    for (c = rds_code(utf8_next(s, &i), one); *c && rl < (int)sizeof(rt) - 1; c++)
+      rt[rl++] = *c;
+  }
+  if (rl > 64) {
+    for (cut = 64; cut >= 32 && rt[cut] != ' '; cut--);
+    rl = cut >= 32 ? cut : 64;
+  }
+  while (rl > 0 && rt[rl - 1] == ' ')
+    rl--;
+  /* MEC 0x0A, data set, programme service, length, the configuration
+   * (buffer 00: this text alone; the A/B flag), the text */
+  msg[0] = 0x0a;
+  msg[1] = msg[2] = 0;
+  msg[3] = 1 + rl;
+  msg[4] = r->ab;
+  memcpy(msg + 5, rt, rl);
+  o = uecp_put(out, msg, 5 + rl);
+
+  /* the whole text as the dynamic label of DAB (MEC 0xAA, length, the
+   * character set UTF-8 in the high nibble, up to 128 bytes), which comes
+   * before a RadioText where both are read */
+  dl = n;
+  if (dl > 128) {
+    dl = 128;
+    while (dl > 0 && (s[dl] & 0xc0) == 0x80)
+      dl--;
+  }
+  msg[0] = 0xaa;
+  msg[1] = 1 + dl;
+  msg[2] = 15 << 4;
+  memcpy(msg + 3, s, dl);
+  o += uecp_put(out + o, msg, 3 + dl);
+
+  pkt = pkt_alloc(SCT_RDS, out, o, t->prs_current_pcr, t->prs_current_pcr,
+                  t->prs_current_pcr);
+  parser_deliver(t, st, pkt);
 }
 
 /* MPEG audio: the bytes at the end of a frame, backwards */

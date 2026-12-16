@@ -1903,6 +1903,8 @@ void service_save ( service_t *t, htsmsg_t *m )
     /* (the RDS of an audio stream is a child of it too) */
     if(st->es_type == SCT_TEXTSUB || (st->es_type == SCT_RDS && st->es_parent_pid))
       htsmsg_add_u32(sub, "parentpid", st->es_parent_pid);
+    if(st->es_type == SCT_RDS && st->es_rds_sections)
+      htsmsg_add_u32(sub, "rdssections", 1);
 
     if(st->es_component_tag_set)
       htsmsg_add_u32(sub, "componenttag", st->es_component_tag);
@@ -2112,6 +2114,8 @@ void service_load ( service_t *t, htsmsg_t *c )
         if(!htsmsg_get_u32(c, "parentpid", &u32))
 	        st->es_parent_pid = u32;
       }
+      if(type == SCT_RDS && !htsmsg_get_u32(c, "rdssections", &u32))
+        st->es_rds_sections = u32 != 0;
 
       if(!htsmsg_get_u32(c, "componenttag", &u32) && u32 <= 0xff) {
         st->es_component_tag = u32;

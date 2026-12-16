@@ -449,6 +449,7 @@ dvb_psi_parse_pmt
   int video_stream;
   int rds_uecp;
   int ancillary_data;  /* its ancillary_data_identifier, -1 no descriptor */
+  int rds_sections;    /* a PID of text sections: an RDS stream of that text */
   int ac4;
   int pcr_shared = 0;
   const char *lang;
@@ -554,6 +555,7 @@ dvb_psi_parse_pmt
     subtitling_type = -1;
     rds_uecp = 0;
     ancillary_data = -1;
+    rds_sections = 0;
     es_ca = 0;
     ac4 = 0;
     tt_position = 1000;
@@ -625,6 +627,18 @@ dvb_psi_parse_pmt
 
     case 0x87:	/* ATSC */
       hts_stream_type = SCT_EAC3;
+      break;
+
+    case 0xff:
+      /* A PID of stream type 0xFF with no descriptor in a radio service:
+       * some stations send the text of what is on there, in short private
+       * sections (table 0xF2: the text ended by a NUL, a CRC32; 13E
+       * 12149 V). Its RDS stream gets RadioText of such sections only -
+       * a PID with anything else in it makes none. */
+      if (dllen == 0 && ms && service_is_radio((service_t *)ms)) {
+        hts_stream_type = SCT_RDS;
+        rds_sections = 1;
+      }
       break;
 
     default:
@@ -888,6 +902,11 @@ dvb_psi_parse_pmt
 
       if(st->es_rds_uecp != rds_uecp) {
         st->es_rds_uecp = rds_uecp;
+        update |= PMT_UPDATE_RDS_UECP;
+      }
+
+      if(st->es_rds_sections != rds_sections) {
+        st->es_rds_sections = rds_sections;
         update |= PMT_UPDATE_RDS_UECP;
       }
 
