@@ -14,7 +14,9 @@
  * there, or a new one that is kept only when it locks
  * (`mpegts/network/blindscan_tune`). Drag to zoom, double click for all. A
  * click on a tune that locked, or on the services of a mux picked, shows
- * what the mux carries: its tuning, sub-muxes and services.
+ * what the mux carries: its tuning, sub-muxes and services. A mux picked
+ * that the spectrum shows no carrier for can go: deleted, or ignored (it
+ * stays known, and no scan makes it again).
  */
 
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
@@ -28,6 +30,7 @@ import { cometClient } from '@/api/comet'
 import type { IdnodeNotification } from '@/types/comet'
 import { useI18n } from '@/composables/useI18n'
 import { useStaleDataRecovery } from '@/composables/useStaleDataRecovery'
+import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToastNotify } from '@/composables/useToastNotify'
 import { apiErrorMessage } from '@/utils/apiErrorMessage'
 import { serialized } from '@/utils/serialized'
@@ -889,6 +892,51 @@ async function tune() {
   }
 }
 
+/* ---- a mux of the lanes away ---- */
+
+const confirmDialog = useConfirmDialog()
+/* a delete or ignore of the mux at the pick is on its way */
+const muxBusy = ref(false)
+
+/* The mux at the pick deleted, with its sub-muxes and services. A scan
+ * that finds it again (in a NIT, a blindscan tune that locks) makes it
+ * new; the lanes follow by the messages of the mux */
+async function deleteMux() {
+  const m = pickMux.value
+  if (!m || muxBusy.value) return
+  const ok = await confirmDialog.ask(
+    t(
+      'Do you really want to delete the mux {0}? Its sub-muxes and services go with it; a scan that finds it again makes it new.',
+      m.name
+    ),
+    { severity: 'danger' }
+  )
+  if (!ok) return
+  muxBusy.value = true
+  try {
+    await apiCall('idnode/delete', { uuid: JSON.stringify([m.uuid]) })
+  } catch (e) {
+    toast.error(`${t('Failed to delete')}: ${apiErrorMessage(e)}`)
+  } finally {
+    muxBusy.value = false
+  }
+}
+
+/* The mux at the pick ignored: it stays as a known transponder, so that
+ * neither a NIT nor a blindscan makes it again, and its services go */
+async function ignoreMux() {
+  const m = pickMux.value
+  if (!m || muxBusy.value || m.enabled === -1) return
+  muxBusy.value = true
+  try {
+    await apiCall('idnode/save', { node: JSON.stringify({ uuid: m.uuid, enabled: -1 }) })
+  } catch (e) {
+    toast.error(`${t('Failed to save')}: ${apiErrorMessage(e)}`)
+  } finally {
+    muxBusy.value = false
+  }
+}
+
 /* a tune of the network shown has ended (trackTunes has kept what it got):
  * the muxes again with the changes that come with it, then in the detail
  * what the stages found. (The tree follows the muxes by their own messages) */
@@ -1345,6 +1393,27 @@ const header = computed(() => t('Blindscan: {0}', props.networkName))
         :disabled="running || !inBand(pick.freqMhz)"
         :title="t('The spectrum around here again and again, to point the dish by hand')"
         @click="openLive"
+      />
+      <Button
+        v-if="pickMux && pickMux.enabled !== -1"
+        size="small"
+        text
+        class="bs-mux-ignore"
+        :label="t('Ignore the mux')"
+        :disabled="muxBusy"
+        :title="t('It stays known: neither a NIT nor a blindscan makes it again. Its services go.')"
+        @click="ignoreMux"
+      />
+      <Button
+        v-if="pickMux"
+        size="small"
+        text
+        severity="danger"
+        class="bs-mux-delete"
+        :label="t('Delete the mux')"
+        :disabled="muxBusy"
+        :title="t('With its sub-muxes and services. A scan that finds it again makes it new.')"
+        @click="deleteMux"
       />
       <Button size="small" text :label="t('Close')" @click="pick = null" />
       <span v-if="tuneProblem" class="bs-status--err bs-tune-problem">{{ tuneProblem }}</span>
