@@ -403,6 +403,7 @@ dvb_psi_parse_pmt
   int tt_initial_page;
   int video_stream;
   int rds_uecp;
+  int ancillary_data;  /* its ancillary_data_identifier, -1 no descriptor */
   int ac4;
   int pcr_shared = 0;
   const char *lang;
@@ -507,6 +508,7 @@ dvb_psi_parse_pmt
     component_tag = -1;
     subtitling_type = -1;
     rds_uecp = 0;
+    ancillary_data = -1;
     es_ca = 0;
     ac4 = 0;
     tt_position = 1000;
@@ -677,6 +679,7 @@ dvb_psi_parse_pmt
         if(dlen < 1)
           break;
 
+        ancillary_data = ptr[0];
         if((ptr[0] & 0x40) == 0x40) /* ancillary_data_id : RDS via UECP */
           rds_uecp = 1;
 
@@ -723,6 +726,11 @@ dvb_psi_parse_pmt
     }
     if (listed_es && hbbtv && listed_len + 3 < sizeof(listed))
       listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":h");
+    /* (":a<identifier>" behind one with an ancillary data descriptor: which
+     * data its audio frames carry, RDS for one) */
+    if (listed_es && ancillary_data >= 0 && listed_len + 5 < sizeof(listed))
+      listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":a%02x",
+                             ancillary_data);
 
     if (supp_lang)
       lang = supp_lang;
@@ -837,6 +845,10 @@ dvb_psi_parse_pmt
         st->es_rds_uecp = rds_uecp;
         update |= PMT_UPDATE_RDS_UECP;
       }
+
+      /* (what else the frames carry changes nothing for the clients: the
+       * list of the streams tells it, and is saved with it) */
+      st->es_ancillary_data = ancillary_data > 0 ? ancillary_data : 0;
 
       if(component_tag >= 0 ?
            !st->es_component_tag_set || st->es_component_tag != component_tag :

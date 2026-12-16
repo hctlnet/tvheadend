@@ -96,6 +96,9 @@ api_service_streams_get_one ( elementary_stream_t *es, int use_filter )
       htsmsg_add_u32(e, "receiver_mix", 1);
     if (es->es_audio_version)
       htsmsg_add_u32(e, "audio_version", es->es_audio_version);
+    /* (the data its frames carry, as its ancillary data descriptor tells) */
+    if (es->es_ancillary_data)
+      htsmsg_add_u32(e, "ancillary_data", es->es_ancillary_data);
   } else if (SCT_ISVIDEO(es->es_type)) {
     htsmsg_add_u32(e, "width",          es->es_width);
     htsmsg_add_u32(e, "height",         es->es_height);

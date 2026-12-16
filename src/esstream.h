@@ -114,6 +114,11 @@ struct elementary_info {
   uint8_t es_ext_sri;
   uint16_t es_channels;
   uint8_t es_rds_uecp; /* RDS via UECP data present */
+  uint8_t es_ancillary_data; /* the ancillary_data_identifier of the
+                                ancillary data descriptor of an audio stream
+                                (EN 300 468 table 16): which data its frames
+                                carry (0x40 RDS via UECP, 0x08 DAB ...);
+                                0 none told */
   uint8_t es_receiver_mix; /* supplementary audio to be mixed with the main
                               audio by the receiver (not for playing alone) */
 

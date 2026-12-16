@@ -252,11 +252,34 @@ mpegts_service_oui_maker ( uint32_t oui )
   return ret;
 }
 
+/* the data an audio stream carries in its frames, by the bits of the
+ * ancillary_data_identifier of its ancillary data descriptor (EN 300 468
+ * table 16), as a text: "DAB, RDS (UECP)" */
+static size_t
+mpegts_service_ancillary_text ( unsigned id, char *buf, size_t len )
+{
+  static const char *names[8] = {
+    "DVD-Video", "extended", "announcement switching", "DAB",
+    "ScF-CRC", "MPEG-4", "RDS (UECP)", "reserved bit 7"
+  };
+  size_t o = 0;
+  int i;
+
+  buf[0] = '\0';
+  for (i = 0; i < 8; i++)
+    if ((id & (1u << i)) && o + 32 < len)
+      o += snprintf(buf + o, len - o, "%s%s", o ? ", " : "", names[i]);
+  if (!o && len > 8)
+    o = snprintf(buf, len, "none");
+  return o;
+}
+
 /* the note of a stream of the list (s_pmt_streams: "pid:type" and then,
  * for a stream with a data broadcast id, ":b<id>" and a ".<OUI>" for each
  * maker a software update is for; ":h" for one that signals HbbTV
- * applications) as a text; 0 if it has none. *end: where the entry ends;
- * *ssu, *hbbtv (may be NULL): set when it is that */
+ * applications; ":a<id>" for one with an ancillary data descriptor) as a
+ * text; 0 if it has none. *end: where the entry ends; *ssu, *hbbtv (may be
+ * NULL): set when it is that */
 static size_t
 mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t len,
                              int *ssu, int *hbbtv )
@@ -294,6 +317,14 @@ mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t 
     if (hbbtv)
       *hbbtv = 1;
     o += snprintf(buf + o, len - o, "%sHbbTV applications", o ? ", " : "");
+    p += 2;
+  }
+  if (p[0] == ':' && p[1] == 'a' && o + 64 < len) {
+    id = strtoul(p + 2, &e, 16);
+    if (e != p + 2) {
+      o += snprintf(buf + o, len - o, "%sancillary data ", o ? ", " : "");
+      o += mpegts_service_ancillary_text(id, buf + o, len - o);
+    }
   }
   return o;
 }
@@ -643,7 +674,10 @@ const idclass_t mpegts_service_class =
                      "stream type, a comma between; behind a stream with "
                      "a data broadcast id that id and, for a software "
                      "update, the OUIs it tells; \":h\" behind one that "
-                     "signals HbbTV applications. The last PMT sets it."),
+                     "signals HbbTV applications; \":a\" and the "
+                     "ancillary_data_identifier (hex) behind an audio "
+                     "stream with an ancillary data descriptor, 40 for "
+                     "RDS. The last PMT sets it."),
       .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
       .off      = offsetof(mpegts_service_t, s_pmt_streams),
     },
