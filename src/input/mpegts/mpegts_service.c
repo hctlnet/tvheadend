@@ -72,6 +72,47 @@ mpegts_service_class_get_network ( void *ptr )
   return &s;
 }
 
+/* the programme types of RDS: the European table (IEC 62106-2 annex D) */
+static htsmsg_t *
+mpegts_service_rds_pty_list ( void *o, const char *lang )
+{
+  static const struct strtab tab[] = {
+    { N_("None"),                   0 },
+    { N_("News"),                   1 },
+    { N_("Current affairs"),        2 },
+    { N_("Information"),            3 },
+    { N_("Sport"),                  4 },
+    { N_("Education"),              5 },
+    { N_("Drama"),                  6 },
+    { N_("Culture"),                7 },
+    { N_("Science"),                8 },
+    { N_("Varied"),                 9 },
+    { N_("Pop music"),             10 },
+    { N_("Rock music"),            11 },
+    { N_("Easy listening"),        12 },
+    { N_("Light classical"),       13 },
+    { N_("Serious classical"),     14 },
+    { N_("Other music"),           15 },
+    { N_("Weather"),               16 },
+    { N_("Finance"),               17 },
+    { N_("Children's programmes"), 18 },
+    { N_("Social affairs"),        19 },
+    { N_("Religion"),              20 },
+    { N_("Phone-in"),              21 },
+    { N_("Travel"),                22 },
+    { N_("Leisure"),               23 },
+    { N_("Jazz music"),            24 },
+    { N_("Country music"),         25 },
+    { N_("National music"),        26 },
+    { N_("Oldies music"),          27 },
+    { N_("Folk music"),            28 },
+    { N_("Documentary"),           29 },
+    { N_("Alarm test"),            30 },
+    { N_("Alarm"),                 31 },
+  };
+  return strtab2htsmsg(tab, 1, lang);
+}
+
 static htsmsg_t *
 mpegts_service_pref_capid_lock_list ( void *o, const char *lang )
 {
@@ -512,6 +553,50 @@ mpegts_service_rds_name ( const char *service_uuid, const char *name )
   tasklet_arm_alloc(mpegts_service_rds_name_cb, n);
 }
 
+typedef struct mpegts_service_rds_pty {
+  char uuid[UUID_HEX_SIZE];
+  int  pty;
+} mpegts_service_rds_pty_t;
+
+static void
+mpegts_service_rds_pty_cb ( void *opaque, int disarmed )
+{
+  mpegts_service_rds_pty_t *p = opaque;
+  mpegts_service_t *ms;
+  service_t *s;
+
+  if (!disarmed) {
+    tvh_mutex_lock(&global_lock);
+    s = service_find_by_uuid(p->uuid);
+    if (s && idnode_is_instance(&s->s_id, &mpegts_service_class)) {
+      ms = (mpegts_service_t *)s;
+      if (ms->s_rds_pty != p->pty) {
+        tvhdebug(LS_MPEGTS, "%s - programme type by its RDS: %d (was %d)",
+                 s->s_nicename, p->pty, ms->s_rds_pty);
+        ms->s_rds_pty = p->pty;
+        idnode_changed(&s->s_id);
+      }
+    }
+    tvh_mutex_unlock(&global_lock);
+  }
+  free(p);
+}
+
+/* the programme type the RDS of a service tells (PTY 0-31): kept as the
+ * last one it told - from a parser thread, a tasklet sets it */
+void
+mpegts_service_rds_pty ( const char *service_uuid, int pty )
+{
+  mpegts_service_rds_pty_t *p;
+
+  if (service_uuid == NULL || pty < 0 || pty > 31 ||
+      (p = calloc(1, sizeof(*p))) == NULL)
+    return;
+  strlcpy(p->uuid, service_uuid, sizeof(p->uuid));
+  p->pty = pty;
+  tasklet_arm_alloc(mpegts_service_rds_pty_cb, p);
+}
+
 /* whether a service is an HbbTV application and nothing else: its PMT has
  * neither sound nor picture, and a stream that signals HbbTV applications.
  * With s_stream_mutex */
@@ -735,6 +820,19 @@ const idclass_t mpegts_service_class =
                      "RDS. The last PMT sets it."),
       .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
       .off      = offsetof(mpegts_service_t, s_pmt_streams),
+    },
+    {
+      .type     = PT_INT,
+      .id       = "rds_pty",
+      .name     = N_("RDS programme type"),
+      .desc     = N_("The programme type the RDS of the service told "
+                     "last (PTY: news, pop music, oldies ...). A station "
+                     "may change it with what is on; DAB services have it "
+                     "from their FIG 0/17 (libdvbdab 2.13 on). None "
+                     "when its RDS told none."),
+      .opts     = PO_RDONLY | PO_EXPERT,
+      .off      = offsetof(mpegts_service_t, s_rds_pty),
+      .list     = mpegts_service_rds_pty_list,
     },
     {
       .type     = PT_STR,

@@ -747,6 +747,7 @@ struct mpegts_service
    * s_stream_mutex; saved with the service
    */
   char    *s_pmt_streams;
+  int      s_rds_pty;      /* the programme type its RDS told last (PTY 1-31), 0 none */
 
   int (*s_update_pids)(mpegts_service_t *t, struct mpegts_apids *pids);
   int (*s_link)(mpegts_service_t *master, mpegts_service_t *slave);
@@ -1440,6 +1441,7 @@ int  mpegts_service_hbbtv_only ( const mpegts_service_t *ms );
  * service when that has none - no SDT name, none set (from any thread:
  * the service is named in a tasklet) */
 void mpegts_service_rds_name ( const char *service_uuid, const char *name );
+void mpegts_service_rds_pty ( const char *service_uuid, int pty );
 /* the service of the parent whose PMT lists the PIDs of the first stage of
  * the chain, 0: none (or more than one) */
 uint16_t mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text );

@@ -794,6 +794,7 @@ mpa_valid_frame(uint32_t h)
 typedef struct parser_rds {
   int     len;            /* the bytes of the UECP frame collected, -1 none */
   int     named;          /* its first PS went to the service (parser_rds_name) */
+  int     pty;            /* the programme type told to the service, -1 none yet */
   uint8_t buf[PARSER_RDS_MAX];
   /* an RDS stream of text sections (parser_rds_text): */
   int     ab;             /* the A/B flag of its RadioText, turned for a new text */
@@ -920,6 +921,42 @@ parser_rds_name(parser_es_t *st, const uint8_t *d, int n)
 #endif
 }
 
+/* A frame with the programme type (PTY, MEC 0x07: data set, PS number, the
+ * type in its 5 low bits) to the service of st when it is another than the
+ * one told last (mpegts_service_rds_pty); d: a whole frame without its
+ * stuffing */
+static void
+parser_rds_pty(parser_es_t *st, parser_rds_t *r, const uint8_t *d, int n)
+{
+#if ENABLE_MPEGTS
+  char ubuf[UUID_HEX_SIZE];
+  const uint8_t *msg = d + 4;
+  int pty;
+
+  if (n < 4 + 4 + 2 || d[3] < 4 || msg[0] != 0x07 || st->es_service == NULL)
+    return;
+  pty = msg[3] & 0x1f;
+  if (pty == r->pty)
+    return;
+  r->pty = pty;
+  mpegts_service_rds_pty(idnode_uuid_as_str(&st->es_service->s_id, ubuf), pty);
+#endif
+}
+
+/* the state of the RDS of a stream (parser_rds_feed, parse_rds) */
+static parser_rds_t *
+parser_rds_state(parser_es_t *st)
+{
+  parser_rds_t *r = st->es_rds;
+
+  if (r == NULL) {
+    r = st->es_rds = tvh_calloc(1, sizeof(*r));
+    r->len = -1;
+    r->pty = -1;
+  }
+  return r;
+}
+
 /* n bytes of UECP frames from the audio frames of st, in their order
  * from p on (step 1, or -1: backwards) */
 static void
@@ -940,10 +977,7 @@ parser_rds_feed(parser_t *t, parser_es_t *st, const uint8_t *p, int n, int step,
     }
   if (rds == NULL)
     return;
-  if ((r = st->es_rds) == NULL) {
-    r = st->es_rds = tvh_calloc(1, sizeof(*r));
-    r->len = -1;
-  }
+  r = parser_rds_state(st);
   for (; n > 0; n--, p += step) {
     if (*p == 0xfe) {
       r->buf[0] = 0xfe;
@@ -964,6 +998,7 @@ parser_rds_feed(parser_t *t, parser_es_t *st, const uint8_t *p, int n, int step,
       parser_deliver(t, rds, pkt);
       if (!r->named)
         r->named = parser_rds_name(st, d, dn);
+      parser_rds_pty(st, r, d, dn);
     }
     r->len = -1;
   }
@@ -1090,10 +1125,7 @@ parser_rds_text(parser_t *t, parser_es_t *st, const uint8_t *sec, int len)
     s++, n--;
   if (n == 0 || n > 255 || !utf8_text(s, n))
     return;
-  if ((r = st->es_rds) == NULL) {
-    r = st->es_rds = tvh_calloc(1, sizeof(*r));
-    r->len = -1;
-  }
+  r = parser_rds_state(st);
   if ((int)strlen(r->text) != n || memcmp(r->text, s, n)) {
     memcpy(r->text, s, n);
     r->text[n] = 0;
@@ -2770,6 +2802,21 @@ parse_rds(parser_t *t, parser_es_t *st, const uint8_t *data,
 
   if(psize < 2 || buf[0] != 0xfe || buf[psize-1] != 0xff)
     return;
+
+  /* the frames of the PES (several, from libdvbdab): the programme type */
+  {
+    parser_rds_t *r = parser_rds_state(st);
+    uint8_t fd[PARSER_RDS_MAX];
+    int i, j, fn;
+    for (i = 0; i < psize; i = j + 1) {
+      for (; i < psize && buf[i] != 0xfe; i++);
+      for (j = i + 1; j < psize && buf[j] != 0xff; j++);
+      if (j >= psize || j - i + 1 > PARSER_RDS_MAX)
+        break;
+      if ((fn = uecp_frame_ok(buf + i, j - i + 1, fd)) > 0)
+        parser_rds_pty(st, r, fd, fn);
+    }
+  }
 
   if(psize > 2) {
     pkt = pkt_alloc(st->es_type, buf, psize,
