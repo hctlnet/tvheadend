@@ -106,8 +106,8 @@ struct lang_str;
 #define DVB_ATSC_STT_MASK             0xFF
 
 #define DVB_TELETEXT_BASE             0x2000
-/* the RDS of an MPEG audio stream (in its ancillary data): a stream on
- * this PID plus the one of the audio, beyond the teletext pages */
+/* the RDS of an audio stream (in its ancillary data): a stream on this
+ * PID plus the one of the audio, beyond the teletext pages */
 #define DVB_RDS_ANC_BASE              0x4000
 
 /* Descriptors */

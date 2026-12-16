@@ -23,6 +23,7 @@
 #include "parser_hevc.h"
 #include "parser_latm.h"
 #include "parser_teletext.h"
+#include "aac_dse.h"
 #include "bitstream.h"
 #include "packet.h"
 #include "streaming.h"
@@ -63,6 +64,8 @@ typedef int (packet_parser_t)(parser_t *t, parser_es_t *st, size_t len,
 typedef void (aparser_t)(parser_t *t, parser_es_t *st, th_pkt_t *pkt);
 
 static void parser_deliver(parser_t *t, parser_es_t *st, th_pkt_t *pkt);
+static void parse_aac_rds(parser_t *t, parser_es_t *st, const uint8_t *f, int len,
+                          int64_t dts);
 
 /**
  *
@@ -621,6 +624,7 @@ static void parse_mp4a_data(parser_t *t, parser_es_t *st,
 
           int channels = ((p[2] & 0x01) << 2) | ((p[3] & 0xc0) >> 6);
 
+          parse_aac_rds(t, st, p, fsize, dts);
           makeapkt(t, st, p, fsize, dts, duration, channels, sri);
           sbuf_cut(&st->es_buf_a, i + fsize);
           goto again;
@@ -701,6 +705,8 @@ parse_aac(parser_t *t, parser_es_t *st, const uint8_t *data,
 
       if(pkt != NULL) {
         pkt->pkt_err = st->es_buf.sb_err;
+        parse_aac_rds(t, st, pktbuf_ptr(pkt->pkt_payload), pktbuf_len(pkt->pkt_payload),
+                      pkt->pkt_dts);
         parser_deliver(t, st, pkt);
         st->es_buf.sb_err = 0;
       }
@@ -775,7 +781,9 @@ mpa_valid_frame(uint32_t h)
  * and as pvr.hts of Kodi reads it:
  * - MPEG audio: the last byte of a frame is 0xFD, the one before it the
  *   number of data bytes in front of it, bytes of UECP frames in reverse
- *   order.
+ *   order;
+ * - AAC: the bytes of the data stream elements of a frame (aac_dse.c), in
+ *   their order.
  * A UECP frame (0xFE ... 0xFF, its bytes 0xFD to 0xFF stuffed as 0xFD 0x00
  * to 0x02) spans audio frames. Each whole one with the right CRC goes to
  * the RDS stream that is the child of the audio stream (dvb_psi_pmt.c), as
@@ -969,6 +977,25 @@ parse_mpa_rds(parser_t *t, parser_es_t *st, const uint8_t *frame, int fsize,
       (n = frame[fsize - 2]) == 0 || n > fsize - 6)
     return;
   parser_rds_feed(t, st, frame + fsize - 3, n, -1, dts);
+}
+
+/* AAC: the bytes of the data stream elements of a frame - an ADTS one (the
+ * frames of LATM come as such too: their block is byte aligned then) of a
+ * single raw_data_block; the sampling frequency index of its header is
+ * that of the AAC core */
+static void
+parse_aac_rds(parser_t *t, parser_es_t *st, const uint8_t *f, int len, int64_t dts)
+{
+  uint8_t dse[1024];
+  int hdr, n;
+
+  if (!st->es_rds_uecp || len < 9 || f[0] != 0xff || (f[1] & 0xf6) != 0xf0 ||
+      (f[6] & 3) != 0)
+    return;
+  hdr = (f[1] & 1) ? 7 : 9;
+  n = aac_dse_read(f, hdr * 8, len * 8, (f[2] >> 2) & 15, dse, sizeof(dse));
+  if (n > 0)
+    parser_rds_feed(t, st, dse, n, 1, dts);
 }
 
 /**

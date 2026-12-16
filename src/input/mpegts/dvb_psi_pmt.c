@@ -373,9 +373,10 @@ dvb_pmt_hbbtv_table_remove(mpegts_mux_t *mm, elementary_stream_t *st)
 }
 
 /*
- * The RDS of an MPEG audio stream whose ancillary data descriptor tells RDS
- * via UECP: the UECP frames at the end of its audio frames (parsers.c takes
- * them out) make a stream of their own, an RDS stream as one on a PID of
+ * The RDS of an audio stream (MPEG audio, AAC) whose ancillary data
+ * descriptor tells RDS via UECP: the UECP frames in its audio frames - at
+ * the end of an MPEG audio frame, in the data stream elements of AAC
+ * (parsers.c takes them out) - make a stream of their own, an RDS stream as one on a PID of
  * its own is - for a client that shows the radio text of a station. It is
  * a child of the audio stream on a PID beyond the TS ones, as a teletext
  * subtitle page is. None where the service has an RDS stream on a PID: the
@@ -391,7 +392,8 @@ psi_pmt_rds_streams(elementary_set_t *set)
     if (st->es_type == SCT_RDS && st->es_parent_pid == 0 && !st->es_delete_me)
       return 0;
   TAILQ_FOREACH(st, &set->set_all, es_link) {
-    if (st->es_type != SCT_MPEG2AUDIO || st->es_delete_me || !st->es_rds_uecp ||
+    if ((st->es_type != SCT_MPEG2AUDIO && st->es_type != SCT_AAC && st->es_type != SCT_MP4A) ||
+        st->es_delete_me || !st->es_rds_uecp ||
         st->es_pid <= 0 || st->es_pid >= 8192)
       continue;
     rds = elementary_stream_find_parent(set, DVB_RDS_ANC_BASE + st->es_pid, st->es_pid);
