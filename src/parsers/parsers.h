@@ -51,6 +51,8 @@ struct parser_es {
   int       es_parser_ptr;
   int       es_meta_change;
   void     *es_priv;          /* Parser private data */
+  void     *es_rds;           /* the RDS of its audio frames being collected
+                                 (parsers.c, parser_rds_feed) */
   sbuf_t    es_buf_a;         /* Audio packet reassembly */
   uint8_t  *es_global_data;
   int       es_global_data_len;

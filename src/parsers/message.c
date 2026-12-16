@@ -279,6 +279,8 @@ static void parser_clean_es(parser_es_t *pes)
     parser_latm_clean(pes);
   free(pes->es_priv);
   pes->es_priv = NULL;
+  free(pes->es_rds);
+  pes->es_rds = NULL;
 
   streaming_queue_clear(&pes->es_backlog);
 

@@ -1436,6 +1436,10 @@ char *mpegts_submux_chain_no_key ( const char *text );
 int  mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid );
 int  mpegts_service_hbbtv ( const mpegts_service_t *ms );
 int  mpegts_service_hbbtv_only ( const mpegts_service_t *ms );
+/* the name the RDS of a radio service sends (a PS, UTF-8): it names the
+ * service when that has none - no SDT name, none set (from any thread:
+ * the service is named in a tasklet) */
+void mpegts_service_rds_name ( const char *service_uuid, const char *name );
 /* the service of the parent whose PMT lists the PIDs of the first stage of
  * the chain, 0: none (or more than one) */
 uint16_t mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text );

@@ -457,6 +457,61 @@ mpegts_service_hbbtv ( const mpegts_service_t *ms )
   return hbbtv;
 }
 
+/* the name the RDS of a radio service sends: for a service without one (a
+ * feed of radio stations has no SDT), whatever part of the station name
+ * comes first - a PS that runs through words names it by one of them */
+typedef struct mpegts_service_rds_name {
+  char uuid[UUID_HEX_SIZE];
+  char name[64];
+} mpegts_service_rds_name_t;
+
+static void
+mpegts_service_rds_name_cb ( void *opaque, int disarmed )
+{
+  mpegts_service_rds_name_t *n = opaque;
+  const elementary_stream_t *es;
+  mpegts_service_t *ms;
+  service_t *s;
+  int video = 0;
+
+  if (!disarmed) {
+    tvh_mutex_lock(&global_lock);
+    s = service_find_by_uuid(n->uuid);
+    if (s && idnode_is_instance(&s->s_id, &mpegts_service_class)) {
+      ms = (mpegts_service_t *)s;
+      tvh_mutex_lock(&s->s_stream_mutex);
+      TAILQ_FOREACH(es, &s->s_components.set_all, es_link)
+        if (SCT_ISVIDEO(es->es_type))
+          video = 1;
+      tvh_mutex_unlock(&s->s_stream_mutex);
+      if (!video && (ms->s_dvb_svcname == NULL || ms->s_dvb_svcname[0] == '\0')) {
+        tvh_str_update(&ms->s_dvb_svcname, n->name);
+        tvh_mutex_lock(&s->s_stream_mutex);
+        service_make_nicename(s);
+        tvh_mutex_unlock(&s->s_stream_mutex);
+        tvhinfo(LS_MPEGTS, "%s - named by its RDS: \"%s\"", s->s_nicename, n->name);
+        idnode_changed(&s->s_id);
+        service_refresh_channel(s);
+      }
+    }
+    tvh_mutex_unlock(&global_lock);
+  }
+  free(n);
+}
+
+void
+mpegts_service_rds_name ( const char *service_uuid, const char *name )
+{
+  mpegts_service_rds_name_t *n;
+
+  if (service_uuid == NULL || name == NULL || name[0] == '\0' ||
+      (n = calloc(1, sizeof(*n))) == NULL)
+    return;
+  strlcpy(n->uuid, service_uuid, sizeof(n->uuid));
+  strlcpy(n->name, name, sizeof(n->name));
+  tasklet_arm_alloc(mpegts_service_rds_name_cb, n);
+}
+
 /* whether a service is an HbbTV application and nothing else: its PMT has
  * neither sound nor picture, and a stream that signals HbbTV applications.
  * With s_stream_mutex */

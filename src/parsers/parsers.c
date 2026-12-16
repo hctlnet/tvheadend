@@ -27,6 +27,7 @@
 #include "packet.h"
 #include "streaming.h"
 #include "config.h"
+#include "input.h"
 
 /* parser states */
 #define PARSER_APPEND 0
@@ -769,22 +770,24 @@ mpa_valid_frame(uint32_t h)
 }
 
 /*
- * RDS in the ancillary data of MPEG audio, of an audio stream whose
- * ancillary data descriptor tells RDS via UECP: the last byte of a frame
- * is 0xFD, the one before it the number of data bytes in front of it,
- * which are bytes of UECP frames in reverse order (as the frames carry it,
- * and as pvr.hts of Kodi reads it). A UECP frame (0xFE ... 0xFF, its bytes
- * 0xFD to 0xFF stuffed as 0xFD 0x00 to 0x02) spans audio frames. Each whole
- * one with the right CRC goes to the RDS stream that is the child of the
- * audio stream (dvb_psi_pmt.c), as it is: as an RDS stream on a PID of its
- * own has it
+ * RDS in the ancillary data of the audio frames, of an audio stream whose
+ * ancillary data descriptor tells RDS via UECP - as the frames carry it,
+ * and as pvr.hts of Kodi reads it:
+ * - MPEG audio: the last byte of a frame is 0xFD, the one before it the
+ *   number of data bytes in front of it, bytes of UECP frames in reverse
+ *   order.
+ * A UECP frame (0xFE ... 0xFF, its bytes 0xFD to 0xFF stuffed as 0xFD 0x00
+ * to 0x02) spans audio frames. Each whole one with the right CRC goes to
+ * the RDS stream that is the child of the audio stream (dvb_psi_pmt.c), as
+ * it is: as an RDS stream on a PID of its own has it
  */
-#define MPA_RDS_MAX 600   /* a UECP frame: up to 263 bytes, twice that stuffed */
+#define PARSER_RDS_MAX 600  /* a UECP frame: up to 263 bytes, twice that stuffed */
 
-typedef struct mpa_rds {
+typedef struct parser_rds {
   int     len;            /* the bytes of the UECP frame collected, -1 none */
-  uint8_t buf[MPA_RDS_MAX];
-} mpa_rds_t;
+  int     named;          /* its first PS went to the service (parser_rds_name) */
+  uint8_t buf[PARSER_RDS_MAX];
+} parser_rds_t;
 
 /* the CRC of a UECP frame: CCITT (x^16 + x^12 + x^5 + 1) from 0xFFFF,
  * inverted, over its address up to the end of its messages */
@@ -802,12 +805,12 @@ uecp_crc(const uint8_t *d, int len)
   return crc ^ 0xffff;
 }
 
-/* whether a UECP frame (0xFE ... 0xFF, stuffed) is whole: as long as its
- * message field length tells, with the right CRC */
+/* a UECP frame (0xFE ... 0xFF, stuffed) without its stuffing, from its
+ * address to its CRC, into d (PARSER_RDS_MAX): its length when it is whole -
+ * as long as its message field length tells, with the right CRC -, else 0 */
 static int
-uecp_frame_ok(const uint8_t *f, int len)
+uecp_frame_ok(const uint8_t *f, int len, uint8_t *d)
 {
-  uint8_t d[MPA_RDS_MAX];
   int i, n = 0;
 
   for (i = 1; i < len - 1; i++) {
@@ -823,22 +826,102 @@ uecp_frame_ok(const uint8_t *f, int len)
    * messages, CRC (2 bytes) */
   if (n < 6 || n != 4 + d[3] + 2)
     return 0;
-  return uecp_crc(d, n - 2) == ((d[n - 2] << 8) | d[n - 1]);
+  return uecp_crc(d, n - 2) == ((d[n - 2] << 8) | d[n - 1]) ? n : 0;
 }
 
+/* IEC 62106 annex E, the RDS G0 code table, as Unicode (0: no character -
+ * the control codes, 0x7F, 0xFF; as libdvbdab has it) */
+static const uint16_t rds_g0[256] = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  0x0020, 0x0021, 0x0022, 0x0023, 0x00A4, 0x0025, 0x0026, 0x0027,
+  0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,
+  0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
+  0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
+  0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047,
+  0x0048, 0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F,
+  0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
+  0x0058, 0x0059, 0x005A, 0x005B, 0x005C, 0x005D, 0x2015, 0x005F,
+  0x2016, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067,
+  0x0068, 0x0069, 0x006A, 0x006B, 0x006C, 0x006D, 0x006E, 0x006F,
+  0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077,
+  0x0078, 0x0079, 0x007A, 0x007B, 0x007C, 0x007D, 0x00AF, 0,
+  0x00E1, 0x00E0, 0x00E9, 0x00E8, 0x00ED, 0x00EC, 0x00F3, 0x00F2,
+  0x00FA, 0x00F9, 0x00D1, 0x00C7, 0x015E, 0x00DF, 0x00A1, 0x0132,
+  0x00E2, 0x00E4, 0x00EA, 0x00EB, 0x00EE, 0x00EF, 0x00F4, 0x00F6,
+  0x00FB, 0x00FC, 0x00F1, 0x00E7, 0x015F, 0x01E7, 0x0131, 0x0133,
+  0x00AA, 0x03B1, 0x00A9, 0x2030, 0x01E6, 0x011B, 0x0148, 0x0151,
+  0x03C0, 0x20AC, 0x00A3, 0x0024, 0x2190, 0x2191, 0x2192, 0x2193,
+  0x00BA, 0x00B9, 0x00B2, 0x00B3, 0x00B1, 0x0130, 0x0144, 0x0171,
+  0x00B5, 0x00BF, 0x00F7, 0x00B0, 0x00BC, 0x00BD, 0x00BE, 0x00A7,
+  0x00C1, 0x00C0, 0x00C9, 0x00C8, 0x00CD, 0x00CC, 0x00D3, 0x00D2,
+  0x00DA, 0x00D9, 0x0158, 0x010C, 0x0160, 0x017D, 0x00D0, 0x013F,
+  0x00C2, 0x00C4, 0x00CA, 0x00CB, 0x00CE, 0x00CF, 0x00D4, 0x00D6,
+  0x00DB, 0x00DC, 0x0159, 0x010D, 0x0161, 0x017E, 0x0111, 0x0140,
+  0x00C3, 0x00C5, 0x00C6, 0x0152, 0x0177, 0x00DD, 0x00D5, 0x00D8,
+  0x00DE, 0x014A, 0x0154, 0x0106, 0x015A, 0x0179, 0x0166, 0x00F0,
+  0x00E3, 0x00E5, 0x00E6, 0x0153, 0x0175, 0x00FD, 0x00F5, 0x00F8,
+  0x00FE, 0x014B, 0x0155, 0x0107, 0x015B, 0x017A, 0x0167, 0,
+};
+
+/* the first PS (UECP message 0x02) of the RDS of a service names it, when
+ * it has no name (mpegts_service_rds_name); d: a whole frame without its
+ * stuffing. 1: one was given */
+static int
+parser_rds_name(parser_es_t *st, const uint8_t *d, int n)
+{
+#if ENABLE_MPEGTS
+  char name[8 * 3 + 1], ubuf[UUID_HEX_SIZE];
+  const uint8_t *msg = d + 4;
+  size_t o = 0, last = 0;
+  uint16_t cp;
+  int i;
+
+  /* (address, sequence counter, message field length; the message: its
+   * code, data set and PS number, 8 characters) */
+  if (n < 4 + 11 + 2 || d[3] < 11 || msg[0] != 0x02 || st->es_service == NULL)
+    return 0;
+  for (i = 0; i < 8; i++) {
+    if ((cp = rds_g0[msg[3 + i]]) == 0)
+      continue;
+    if (cp == ' ' && o == 0)
+      continue;
+    if (cp < 0x80) {
+      name[o++] = cp;
+    } else if (cp < 0x800) {
+      name[o++] = 0xC0 | (cp >> 6);
+      name[o++] = 0x80 | (cp & 0x3F);
+    } else {
+      name[o++] = 0xE0 | (cp >> 12);
+      name[o++] = 0x80 | ((cp >> 6) & 0x3F);
+      name[o++] = 0x80 | (cp & 0x3F);
+    }
+    if (cp != ' ')
+      last = o;
+  }
+  name[last] = '\0';
+  if (last == 0)
+    return 0;
+  mpegts_service_rds_name(idnode_uuid_as_str(&st->es_service->s_id, ubuf), name);
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+/* n bytes of UECP frames from the audio frames of st, in their order
+ * from p on (step 1, or -1: backwards) */
 static void
-parse_mpa_rds(parser_t *t, parser_es_t *st, const uint8_t *frame, int fsize,
-              int64_t dts)
+parser_rds_feed(parser_t *t, parser_es_t *st, const uint8_t *p, int n, int step,
+                int64_t dts)
 {
   elementary_stream_t *es;
   parser_es_t *rds = NULL;
-  mpa_rds_t *r;
+  parser_rds_t *r;
   th_pkt_t *pkt;
-  int n, i;
+  uint8_t d[PARSER_RDS_MAX];
+  int dn;
 
-  if (fsize < 8 || frame[fsize - 1] != 0xfd ||
-      (n = frame[fsize - 2]) == 0 || n > fsize - 6)
-    return;
   TAILQ_FOREACH(es, &t->prs_components.set_filter, es_filter_link)
     if (es->es_type == SCT_RDS && es->es_parent_pid == st->es_pid) {
       rds = (parser_es_t *)es;
@@ -846,31 +929,46 @@ parse_mpa_rds(parser_t *t, parser_es_t *st, const uint8_t *frame, int fsize,
     }
   if (rds == NULL)
     return;
-  if ((r = st->es_priv) == NULL) {
-    r = st->es_priv = tvh_calloc(1, sizeof(*r));
+  if ((r = st->es_rds) == NULL) {
+    r = st->es_rds = tvh_calloc(1, sizeof(*r));
     r->len = -1;
   }
-  for (i = fsize - 3; i >= fsize - 2 - n; i--) {
-    if (frame[i] == 0xfe) {
+  for (; n > 0; n--, p += step) {
+    if (*p == 0xfe) {
       r->buf[0] = 0xfe;
       r->len = 1;
       continue;
     }
     if (r->len < 0)
       continue;
-    if (r->len >= MPA_RDS_MAX) {
+    if (r->len >= PARSER_RDS_MAX) {
       r->len = -1;
       continue;
     }
-    r->buf[r->len++] = frame[i];
-    if (frame[i] != 0xff)
+    r->buf[r->len++] = *p;
+    if (*p != 0xff)
       continue;
-    if (uecp_frame_ok(r->buf, r->len)) {
+    if ((dn = uecp_frame_ok(r->buf, r->len, d)) > 0) {
       pkt = pkt_alloc(SCT_RDS, r->buf, r->len, dts, dts, t->prs_current_pcr);
       parser_deliver(t, rds, pkt);
+      if (!r->named)
+        r->named = parser_rds_name(st, d, dn);
     }
     r->len = -1;
   }
+}
+
+/* MPEG audio: the bytes at the end of a frame, backwards */
+static void
+parse_mpa_rds(parser_t *t, parser_es_t *st, const uint8_t *frame, int fsize,
+              int64_t dts)
+{
+  int n;
+
+  if (fsize < 8 || frame[fsize - 1] != 0xfd ||
+      (n = frame[fsize - 2]) == 0 || n > fsize - 6)
+    return;
+  parser_rds_feed(t, st, frame + fsize - 3, n, -1, dts);
 }
 
 /**
