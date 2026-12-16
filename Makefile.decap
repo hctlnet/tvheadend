@@ -54,11 +54,11 @@ LIBDVBCSA_TB   = $(LIBDVBCSA).tar.gz
 LIBDVBCSA_URL  = https://github.com/oe-mirrors/libdvbcsa/archive/$(LIBDVBCSA_REF).tar.gz
 LIBDVBCSA_SHA1 = 56329166d20aa29e4ff178bf71ff3c361af87a80
 
-LIBDVBDAB_VER  = 2.12.0
+LIBDVBDAB_VER  = 2.13.0
 LIBDVBDAB      = libdvbdab-$(LIBDVBDAB_VER)
 LIBDVBDAB_TB   = $(LIBDVBDAB).tar.gz
 LIBDVBDAB_URL  = https://github.com/hctlnet/libdvbdab/archive/refs/tags/v$(LIBDVBDAB_VER).tar.gz
-LIBDVBDAB_SHA1 = bfca6063d8b3f3e78aab125bc15d14ed2f21c616
+LIBDVBDAB_SHA1 = 0ee84fe5cdef27e83b3743d6724bfa3445e734f1
 
 TVHDECAP_VER   = 0.7.1
 TVHDECAP       = tvh-decap-$(TVHDECAP_VER)
