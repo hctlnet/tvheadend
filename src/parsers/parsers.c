@@ -1381,19 +1381,16 @@ ac4_toc(const uint8_t *buf, int len, int *rate, int *duration, int *channels)
 }
 
 /**
- * The AC-4 frame at buf: its size when it is complete and the next sync
- * word follows it or it ends the data, 0 when there is none, -1 when
- * more data is needed to tell
+ * The AC-4 frame at buf: its size when the next sync word follows it or
+ * it ends the data, 0 when there is none
  */
 static int
 ac4_frame(const uint8_t *buf, int len, int *hlen)
 {
   int fsize = ac4_sync_frame(buf, hlen);
 
-  if (fsize == 0)
+  if (fsize == 0 || fsize > len || len == fsize + 1)
     return 0;
-  if (len < fsize || len == fsize + 1)
-    return -1;
   if (len > fsize && !ac4_sync_word(buf + fsize))
     return 0;
   return fsize;
@@ -1421,13 +1418,15 @@ parse_ac4(parser_t *t, parser_es_t *st, size_t ilen,
   buf = st->es_buf_a.sb_data;
   len = st->es_buf_a.sb_ptr;
 
+  /* A PES packet holds whole AC-4 frames from its first byte on (ETSI
+   * TS 103 190-2 annex D, TS 101 154): nothing waits for the next one */
   for (i = 0; i + 7 <= len; i++) {
     p = buf + i;
     fsize = ac4_frame(p, len - i, &hlen);
-    if (fsize < 0)
-      break;
-    if (fsize == 0 ||
-        !ac4_toc(p + hlen, fsize - hlen, &rate, &duration, &channels))
+    if (fsize == 0)
+      continue;
+    i += fsize - 1;
+    if (!ac4_toc(p + hlen, fsize - hlen, &rate, &duration, &channels))
       continue;
 
     dts = st->es_curdts;
@@ -1435,9 +1434,8 @@ parse_ac4(parser_t *t, parser_es_t *st, size_t ilen,
       dts = st->es_nextdts;
     if (dts != PTS_UNSET)
       makeapkt(t, st, p, fsize, dts, duration, channels, rate_to_sri(rate));
-    i += fsize - 1;
   }
-  sbuf_cut(&st->es_buf_a, i);
+  sbuf_cut(&st->es_buf_a, len);
 
   return PARSER_RESET;
 }
