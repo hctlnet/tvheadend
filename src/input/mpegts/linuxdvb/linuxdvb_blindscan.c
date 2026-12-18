@@ -79,7 +79,6 @@
 #define BS_BAND_OVERLAP 50000     /* kHz each band is taken into the other */
 #define BS_POINTS     65536       /* of a slice at most (1638 MHz) */
 #define BS_CANDIDATES 512
-#define BS_TIMEOUT_MS 60000       /* for the spectrum of one slice */
 #define BS_WEIGHT     SUBSCRIPTION_PRIO_SCAN_USER /* what weighs less makes room */
 
 #define LB_LIVE_IDLE_MS   15000   /* the page asks every few seconds: not for this long, the live view ends */
@@ -88,7 +87,6 @@
 #define LB_LIVE_POINTS    1000    /* of a sweep sent at most (the highest of each group) */
 #define LB_LIVE_SPAN_MIN  2000    /* kHz of the window */
 #define LB_LIVE_SPAN_MAX  200000
-#define LB_LOCK_SEARCH_MS 6000    /* a blind tune of the second tuner not locked by then: again */
 #define LB_LOCK_LOST_MS   3000    /* a lock lost this long: tuned again */
 
 typedef enum {
@@ -138,6 +136,8 @@ typedef struct linuxdvb_blindscan {
   int                     lb_live_gen;
   int64_t                 lb_live_seen;
   uint32_t                lb_lk_freq, lb_lk_sr;
+  int                     lb_lk_wait;     /* s its blind tune has to lock */
+  int                     lb_spectrum_wait; /* s the spectrum of one slice may take (its tuner's setting) */
   int                     lb_lk_gen;
 } linuxdvb_blindscan_t;
 
@@ -207,7 +207,7 @@ lb_acquire ( linuxdvb_blindscan_t *lb, int fd, uint32_t ifl, uint32_t ifh,
   struct dvb_frontend_event ev;
   struct pollfd pfd;
   struct spectral_peak_t *cand;
-  int64_t until = getfastmonoclock() + ms2mono(BS_TIMEOUT_MS);
+  int64_t until = getfastmonoclock() + sec2mono(lb->lb_spectrum_wait);
   int n = 0, done = 0, r;
 
   memset(p, 0, sizeof(p));
@@ -837,7 +837,8 @@ lb_live_tune ( linuxdvb_frontend_t *lfe, const lb_win_t *w, lb_lk_t *k )
  * that mutex - while a spectrum runs it answers with what it had. It joins the RF
  * input as a slave - the input is set up by then, the first spectrum
  * marked it so at the driver - and tunes blind to the carrier asked for;
- * again when it did not lock within LB_LOCK_SEARCH_MS, or lost its lock
+ * again when it did not lock within the time its tuner gives a blind tune
+ * (linuxdvb_frontend_blind_wait), or lost its lock
  * for LB_LOCK_LOST_MS (the dish is being moved). What it has: state,
  * C/N and level (0.01 dB, dBm), and what it locked to. NULL without a
  * second tuner.
@@ -853,13 +854,14 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
   htsmsg_t *m;
   uint32_t freq, sr, fi;
   int64_t now = mclk();
-  int gen, r;
+  int gen, r, wait;
 
   tvh_mutex_lock(&lb->lb_lock);
   lfe = lb->lb_lk_lfe;
   freq = lb->lb_lk_freq;
   sr = lb->lb_lk_sr;
   gen = lb->lb_lk_gen;
+  wait = lb->lb_lk_wait;
   tvh_mutex_unlock(&lb->lb_lock);
   if (lfe == NULL)
     return NULL;
@@ -881,7 +883,11 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
   htsmsg_add_u32(m, "freq", k->freq);
   htsmsg_add_u32(m, "sr", k->sr);
   if (!k->error[0] && !k->reserved) {
-    r = linuxdvb_frontend_rf_input_set(lfe, FE_RESERVATION_MODE_SLAVE, 0);
+    /* (a tuner without an RF input to choose - the slave tuner of the
+     * live view's - listens to the cable as it is) */
+    r = linuxdvb_frontend_rf_port(lfe)
+          ? linuxdvb_frontend_rf_input_set(lfe, FE_RESERVATION_MODE_SLAVE, 0)
+          : FE_RESERVATION_NOT_SUPPORTED;
     if (r == FE_RESERVATION_SLAVE || r == FE_RESERVATION_UNCHANGED ||
         r == FE_RESERVATION_NOT_SUPPORTED) {
       k->reserved = 1;
@@ -895,9 +901,12 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
   }
   if (!k->error[0] &&
       (!k->tuned ||
-       (!k->locked && !k->lost_at && now - k->tuned_at > ms2mono(LB_LOCK_SEARCH_MS)) ||
-       (k->lost_at && now - k->lost_at > ms2mono(LB_LOCK_LOST_MS))))
-    lb_live_tune(lfe, w, k);
+       (!k->locked && !k->lost_at && now - k->tuned_at > sec2mono(wait)) ||
+       (k->lost_at && now - k->lost_at > ms2mono(LB_LOCK_LOST_MS)))) {
+    if (lb_live_tune(lfe, w, k) == 0)
+      tvhdebug(LS_LINUXDVB, "%s - live view: %s tunes blind to %u kHz (%u sym/s), %d s to lock",
+               lb->lb_name, lb->lb_lk_name, k->freq, k->sr, wait);
+  }
   if (k->error[0]) {
     htsmsg_add_str(m, "state", "failed");
     htsmsg_add_str(m, "error", k->error);
@@ -1250,8 +1259,8 @@ lb_end_cb ( void *opaque, int disarmed )
 static int
 lb_rf_shared ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
 {
-  return linuxdvb_frontend_same_rf_input(lfe, lfe2) ||
-         !strcmp(lfe->lfe_fe_path, lfe2->lfe_fe_path);
+  return linuxdvb_frontend_shares_input(lfe, lfe2) ||
+         linuxdvb_frontend_same_demod(lfe, lfe2);
 }
 
 /* how much the use of a tuner weighs for a blindscan: 0 = free, INT_MAX =
@@ -1297,7 +1306,7 @@ lb_in_the_way
 {
   if (lfe2 == lfe)
     return 0;
-  return lse->lse_en50494 ? !strcmp(lfe->lfe_fe_path, lfe2->lfe_fe_path)
+  return lse->lse_en50494 ? linuxdvb_frontend_same_demod(lfe, lfe2)
                           : lb_rf_shared(lfe, lfe2);
 }
 
@@ -1342,7 +1351,7 @@ lb_frontend ( mpegts_network_t *mn, linuxdvb_satconf_ele_t **lsep, const char **
       if (lb_in_the_way(lfe, lse, lfe2)) {
         w2 = lb_weight(lfe2);
         if (w2 < 0)
-          w2 = !lse->lse_en50494 && linuxdvb_frontend_same_rf_input(lfe, lfe2) ? 1 : INT_MAX;
+          w2 = !lse->lse_en50494 && linuxdvb_frontend_shares_input(lfe, lfe2) ? 1 : INT_MAX;
         w = MAX(w, w2);
       }
     tvhdebug(LS_LINUXDVB, "blindscan: %s at '%s': its use weighs %d", lfe->lfe_fe_path,
@@ -1422,6 +1431,7 @@ linuxdvb_blindscan_start
   strlcpy(lb->lb_network, uuid, sizeof(lb->lb_network));
   lfe->mi_display_name((mpegts_input_t *)lfe, lb->lb_name, sizeof(lb->lb_name));
   lb->lb_lfe = lfe;
+  lb->lb_spectrum_wait = MINMAX((int)lfe->lfe_spectrum_wait, 5, 3600);
   lb->lb_lse = lse;
   idnode_uuid_as_str(&lse->lse_id, lb->lb_lse_uuid);
   lb->lb_unicable = lse->lse_en50494 != NULL;
@@ -1456,8 +1466,10 @@ linuxdvb_blindscan_start
   return 0;
 }
 
-/* a second tuner for the live view: a free Neumo frontend on the RF input
- * of its tuner, of another demod - all frontends of that demod free */
+/* a second tuner for the live view: a free Neumo frontend on the cable of
+ * its tuner - on its RF input, or linked to it as master and slave where
+ * the tuners have no RF input to choose (linuxdvb_frontend_shares_input) -
+ * of another demod, all frontends of that demod free */
 static linuxdvb_frontend_t *
 lb_lock_frontend ( linuxdvb_blindscan_t *lb, const char **err )
 {
@@ -1468,17 +1480,17 @@ lb_lock_frontend ( linuxdvb_blindscan_t *lb, const char **err )
 
   LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
     if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_neumo_supported || !lfe->mi_enabled ||
-        !linuxdvb_frontend_same_rf_input(lb->lb_lfe, lfe) ||
-        !strcmp(lfe->lfe_fe_path, lb->lb_lfe->lfe_fe_path))
+        !linuxdvb_frontend_shares_input(lb->lb_lfe, lfe) ||
+        linuxdvb_frontend_same_demod(lfe, lb->lb_lfe))
       continue;
     free = 1;
     LINUXDVB_FOREACH_FRONTEND(th2, la2, lfe2)
-      if (!strcmp(lfe2->lfe_fe_path, lfe->lfe_fe_path) && lb_weight(lfe2) != 0)
+      if (linuxdvb_frontend_same_demod(lfe2, lfe) && lb_weight(lfe2) != 0)
         free = 0;
     if (free)
       return lfe;
   }
-  *err = "no second tuner on the RF input is free";
+  *err = "no second tuner on the RF input is free (without RF inputs: a slave tuner of this one)";
   return NULL;
 }
 
@@ -1543,6 +1555,7 @@ linuxdvb_blindscan_live
   strlcpy(lb->lb_network, uuid, sizeof(lb->lb_network));
   lfe->mi_display_name((mpegts_input_t *)lfe, lb->lb_name, sizeof(lb->lb_name));
   lb->lb_lfe = lfe;
+  lb->lb_spectrum_wait = MINMAX((int)lfe->lfe_spectrum_wait, 5, 3600);
   lb->lb_lse = lse;
   idnode_uuid_as_str(&lse->lse_id, lb->lb_lse_uuid);
   lb->lb_live = 1;
@@ -1581,7 +1594,7 @@ linuxdvb_blindscan_live_lock
   linuxdvb_blindscan_t *lb;
   linuxdvb_frontend_t *lfe;
   char uuid[UUID_HEX_SIZE];
-  int running;
+  int running, wait;
 
   lock_assert(&global_lock);
   *err = NULL;
@@ -1614,7 +1627,9 @@ linuxdvb_blindscan_live_lock
     lb->lb_lk_lfe = lfe;
     tvh_mutex_unlock(&lb->lb_lock);
   }
+  wait = lb->lb_lk_lfe ? linuxdvb_frontend_blind_wait(lb->lb_lk_lfe) : LINUXDVB_BLIND_WAIT;
   tvh_mutex_lock(&lb->lb_lock);
+  lb->lb_lk_wait = wait;
   lb->lb_lk_freq = freq;
   lb->lb_lk_sr = freq ? sr : 0;
   lb->lb_lk_gen++;

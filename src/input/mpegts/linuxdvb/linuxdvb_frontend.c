@@ -126,7 +126,7 @@ linuxdvb_frontend_blindscan_busy ( linuxdvb_frontend_t *lfe )
     if (lfe2->lfe_blindscan == NULL)
       continue;
     if (lfe_group(lfe, lfe2) ||
-        (lfe2->lfe_blindscan_rf && linuxdvb_frontend_same_rf_input(lfe, lfe2)))
+        (lfe2->lfe_blindscan_rf && linuxdvb_frontend_shares_input(lfe, lfe2)))
       return 1;
   }
   return 0;
@@ -526,6 +526,35 @@ const idclass_t linuxdvb_frontend_dvbs_class =
       .def.u32  = 25,
       .off      = offsetof(linuxdvb_frontend_t, lfe_narrow_grace),
     },
+    {
+      .type     = PT_U32,
+      .id       = "blind_wait",
+      .name     = N_("Time for a blind tune (seconds)"),
+      .desc     = N_("A blind tune of the blindscan page gets this many "
+                     "seconds to find its carrier: the second tuner of "
+                     "the live view tunes again when it has not locked "
+                     "by then, and the scan of a carrier a blindscan "
+                     "found waits longer by what this exceeds 6 s. "
+                     "Raise it for a tuner whose driver searches long "
+                     "(a Si2183: up to 15 s). The slave tuners of this "
+                     "tuner use its value."),
+      .opts     = PO_ADVANCED,
+      .def.u32  = LINUXDVB_BLIND_WAIT,
+      .off      = offsetof(linuxdvb_frontend_t, lfe_blind_wait),
+    },
+    {
+      .type     = PT_U32,
+      .id       = "spectrum_wait",
+      .name     = N_("Time for a spectrum (seconds)"),
+      .desc     = N_("A blindscan waits this long for the spectrum of "
+                     "one band and polarisation (of one slice through "
+                     "Unicable) before it gives up. Raise it for a "
+                     "tuner that sweeps slowly (a Si2183 takes about "
+                     "60 s for a whole band)."),
+      .opts     = PO_ADVANCED,
+      .def.u32  = LINUXDVB_SPECTRUM_WAIT,
+      .off      = offsetof(linuxdvb_frontend_t, lfe_spectrum_wait),
+    },
 #endif
     {
       .id       = "networks",
@@ -822,6 +851,9 @@ linuxdvb_frontend_rf_satconf ( linuxdvb_frontend_t *lfe )
 /* what a scan gets with a lock: the grace without the time a narrow
  * carrier is given to be found (it was found) */
 static int linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm );
+#if ENABLE_LINUXDVB_NEUMO
+static int linuxdvb_frontend_blind_extra ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm );
+#endif
 static int
 linuxdvb_frontend_get_grace_locked ( mpegts_input_t *mi, mpegts_mux_t *mm )
 {
@@ -836,6 +868,8 @@ linuxdvb_frontend_get_grace_locked ( mpegts_input_t *mi, mpegts_mux_t *mm )
       lfe2 = linuxdvb_frontend_master(lfe);
     r -= (lfe2 ?: lfe)->lfe_narrow_grace;
   }
+  /* (nor the time a blind tune of a blindscan is given longer) */
+  r -= linuxdvb_frontend_blind_extra(lfe, mm);
 #endif
   return r;
 }
@@ -869,6 +903,9 @@ linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
       lfe2 = linuxdvb_frontend_master(lfe);
     r += (lfe2 ?: lfe)->lfe_narrow_grace;
   }
+  /* a tune a blindscan asked for searches its carrier blind: the time the
+   * tuner is given for that above the usual one (a slow driver) on top */
+  r += linuxdvb_frontend_blind_extra(lfe, mm);
 #endif
   return r;
 }
@@ -894,6 +931,51 @@ linuxdvb_frontend_linked ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
 {
   return linuxdvb_frontend_slave_of(lfe, lfe2) || linuxdvb_frontend_slave_of(lfe2, lfe) ||
          (lfe->lfe_master && lfe2->lfe_master && !strcmp(lfe->lfe_master, lfe2->lfe_master));
+}
+
+int
+linuxdvb_frontend_same_demod ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
+{
+  return lfe_group(lfe, lfe2);
+}
+
+/* lfe2 listens to the cable of lfe. The RF input of a Neumo card tells it;
+ * a tuner without one (a card with one input per tuner, a pair of tuners
+ * behind one socket) shares its cable with the tuners it is linked to as
+ * master and slave */
+int
+linuxdvb_frontend_shares_input ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
+{
+  if (lfe == lfe2)
+    return 0;
+  if (linuxdvb_frontend_rf_port(lfe) || linuxdvb_frontend_rf_port(lfe2))
+    return linuxdvb_frontend_same_rf_input(lfe, lfe2);
+  return lfe->lfe_type == DVB_TYPE_S && lfe2->lfe_type == DVB_TYPE_S &&
+         linuxdvb_frontend_linked(lfe, lfe2);
+}
+
+int
+linuxdvb_frontend_blind_wait ( linuxdvb_frontend_t *lfe )
+{
+  linuxdvb_frontend_t *master = lfe->lfe_master ? linuxdvb_frontend_master(lfe) : NULL;
+  uint32_t w = (master ?: lfe)->lfe_blind_wait;
+
+  return w < 1 ? 1 : w > 600 ? 600 : (int)w;
+}
+
+/* what the scan of a tune asked for by a blindscan waits longer: the time
+ * the tuner gives a blind tune above the usual one */
+static int
+linuxdvb_frontend_blind_extra ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+{
+  int w;
+
+  if (mm == NULL || !lfe->lfe_neumo_supported || lfe->lfe_type != DVB_TYPE_S ||
+      !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) ||
+      !dvb_mux_blind_tune((dvb_mux_t *)mm))
+    return 0;
+  w = linuxdvb_frontend_blind_wait(lfe);
+  return w > LINUXDVB_BLIND_WAIT ? w - LINUXDVB_BLIND_WAIT : 0;
 }
 
 /*
@@ -4080,6 +4162,8 @@ linuxdvb_frontend_create
   lfe->lfe_snr_multiplier = 100;
   lfe->lfe_grace_period = 5;
   lfe->lfe_narrow_grace = 25;
+  lfe->lfe_blind_wait = LINUXDVB_BLIND_WAIT;
+  lfe->lfe_spectrum_wait = LINUXDVB_SPECTRUM_WAIT;
   lfe = (linuxdvb_frontend_t*)mpegts_input_create0((mpegts_input_t*)lfe, idc, uuid, conf);
   if (!lfe) return NULL;
 

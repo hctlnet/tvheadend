@@ -173,6 +173,8 @@ struct linuxdvb_frontend
   uint32_t                  lfe_snr_multiplier;
   uint32_t                  lfe_grace_period;
   uint32_t                  lfe_narrow_grace;   /* Neumo: seconds a scan of a narrow carrier gets on top */
+  uint32_t                  lfe_blind_wait;     /* Neumo: seconds a blind tune of a blindscan has to lock */
+  uint32_t                  lfe_spectrum_wait;  /* Neumo: seconds the spectrum of one slice of a blindscan may take */
 
   /*
    * Neumo DVB driver support
@@ -806,6 +808,22 @@ int linuxdvb_frontend_rf_input_others ( linuxdvb_frontend_t *lfe );
 
 /* a blindscan has the demod of the tuner, or its RF input alone */
 int linuxdvb_frontend_blindscan_busy ( linuxdvb_frontend_t *lfe );
+
+/* lfe and lfe2 are frontends of one demod (its devices are one) */
+int linuxdvb_frontend_same_demod
+  ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 );
+
+/* lfe2 listens to the cable of lfe: a tuner on its RF input (a Neumo card
+ * with several), or - tuners that have no RF input to choose - its master
+ * or slave tuner, or a slave of its master */
+int linuxdvb_frontend_shares_input
+  ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 );
+
+/* the seconds a blind tune of a blindscan has to lock on the tuner (the
+ * setting of its master for a slave); global_lock */
+#define LINUXDVB_BLIND_WAIT 6
+#define LINUXDVB_SPECTRUM_WAIT 60
+int linuxdvb_frontend_blind_wait ( linuxdvb_frontend_t *lfe );
 
 /* the tuner gives its own reservation of the RF input back (its devices
  * close, the driver frees it when the frontend thread sleeps) / opens its
