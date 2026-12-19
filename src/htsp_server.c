@@ -3462,8 +3462,11 @@ htsp_service_streams ( service_t *t, htsmsg_t *m )
     htsmsg_add_u32(m, "hbbtv", 1);
 }
 
+/* where: with its place (network, mux, position) and provider - not for a
+ * client whose access is anonymized (htsp_anonymize) */
 static htsmsg_t *
-htsp_build_service ( service_t *t, const char *network, const char *orbital )
+htsp_build_service ( service_t *t, const char *network, const char *orbital,
+                     int where )
 {
   htsmsg_t *m = htsmsg_create_map();
   idnode_list_mapping_t *ilm;
@@ -3475,7 +3478,7 @@ htsp_build_service ( service_t *t, const char *network, const char *orbital )
    * stand-in "network/mux/{PMT:...}") */
   if (t->s_channel_name && (str = t->s_channel_name(t)) != NULL && *str)
     htsmsg_add_str(m, "name", str);
-  if (t->s_provider_name && (str = t->s_provider_name(t)) != NULL && *str)
+  if (where && t->s_provider_name && (str = t->s_provider_name(t)) != NULL && *str)
     htsmsg_add_str(m, "provider", str);
   htsmsg_add_str(m, "kind", service_kind_txt(t));
   if (network)
@@ -3486,7 +3489,7 @@ htsp_build_service ( service_t *t, const char *network, const char *orbital )
   if (idnode_is_instance(&t->s_id, &mpegts_service_class)) {
     mpegts_mux_t *mm = ((mpegts_service_t *)t)->s_dvb_mux;
     char buf[128];
-    if (mm) {
+    if (mm && where) {
       mpegts_mux_nice_name(mm, buf, sizeof(buf));
       htsmsg_add_str(m, "mux", buf);
     }
@@ -3501,16 +3504,26 @@ htsp_build_service ( service_t *t, const char *network, const char *orbital )
   return m;
 }
 
-/* whether a service has sound in a language: or sound of no (or of an
- * unknown) language - such a service is never left out */
+/* whether a service has sound in a language: or no sound known, or sound of
+ * no (or of an unknown) language - such a service is never left out */
 static int
-htsp_service_has_lang ( htsmsg_t *m, const char *lang )
+htsp_service_has_lang ( service_t *t, const char *lang )
 {
-  htsmsg_t *audio = htsmsg_get_list(m, "audio");
+  elementary_stream_t *st;
+  const char *l;
+  int found = 0, sound = 0;
 
-  if (audio == NULL)
-    return 1;
-  return htsp_list_has_str(audio, lang) || htsp_list_has_str(audio, "und");
+  tvh_mutex_lock(&t->s_stream_mutex);
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {
+    if (!SCT_ISAUDIO(st->es_type))
+      continue;
+    sound = 1;
+    l = st->es_lang[0] ? lang_code_get(st->es_lang) : "und";
+    if ((found = !strcmp(l, lang) || !strcmp(l, "und")) != 0)
+      break;
+  }
+  tvh_mutex_unlock(&t->s_stream_mutex);
+  return found || !sound;
 }
 
 /**
@@ -3529,7 +3542,8 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
   uint32_t limit = MIN(htsmsg_get_u32_or_default(in, "limit", 1000), 5000);
   int all = htsmsg_get_u32_or_default(in, "all", 0);
   int summary = htsmsg_get_u32_or_default(in, "summary", 0);
-  htsmsg_t *out = htsmsg_create_map(), *l, *nets = NULL, *e, *m;
+  const int where = !htsp_anonymize(htsp);
+  htsmsg_t *out = htsmsg_create_map(), *l, *nets = NULL, *e;
   const char *net, *orb;
   char obuf[16];
   uint32_t total = 0;
@@ -3543,7 +3557,10 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
   TAILQ_FOREACH(t, &service_all, s_all_link) {
     if (t->s_status == SERVICE_ZOMBIE || (!all && !t->s_enabled))
       continue;
-    htsp_service_where(t, &net, &orb, obuf, sizeof(obuf));
+    if (where)
+      htsp_service_where(t, &net, &orb, obuf, sizeof(obuf));
+    else
+      net = orb = NULL;
     if (orbital && (orb == NULL || strcasecmp(orbital, orb)))
       continue;
     if (network && (net == NULL || strcmp(network, net)))
@@ -3563,16 +3580,11 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
       total++;
       continue;
     }
-    m = htsp_build_service(t, net, orb);
-    if (lang && !htsp_service_has_lang(m, lang)) {
-      htsmsg_destroy(m);
+    if (lang && !htsp_service_has_lang(t, lang))
       continue;
-    }
     /* (the page: the services offset .. offset + limit - 1 of those that match) */
-    if (total < offset || total >= offset + limit)
-      htsmsg_destroy(m);
-    else
-      htsmsg_add_msg(l, NULL, m);
+    if (total >= offset && total - offset < limit)
+      htsmsg_add_msg(l, NULL, htsp_build_service(t, net, orb, where));
     total++;
   }
   if (summary) {
@@ -3590,30 +3602,32 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
   return out;
 }
 
-/* the orbital position a bouquet's source names ("dvb-bouquet://dvbs,19.2E,
- * ..."): the first of its fields that is one */
+/* the orbital position a bouquet's source names: its second field when the
+ * first is the kind of a satellite network ("dvb-bouquet://dvbs,19.2E,...",
+ * "dvb-fastscan://DVB-S,19.2E,..."; behind another one a field may look
+ * like a position: "dvb-bouquet://dvbt,103E,...", an id) */
 static const char *
 htsp_bouquet_orbital ( const char *src, char *buf, size_t len )
 {
-  const char *p = src ? strstr(src, "://") : NULL, *q;
+  const char *p = src ? strstr(src, "://") : NULL;
   size_t n;
 
   if (p == NULL)
     return NULL;
-  for (p += 3; *p; p = *q ? q + 1 : q) {
-    q = strchr(p, ',');
-    if (q == NULL)
-      q = p + strlen(p);
-    n = q - p;
-    if (n >= 2 && n < len && (p[n - 1] == 'E' || p[n - 1] == 'W') &&
-        isdigit((unsigned char)p[0]) &&
-        strspn(p, "0123456789.") == n - 1) {
-      memcpy(buf, p, n);
-      buf[n] = '\0';
-      return buf;
-    }
-  }
-  return NULL;
+  p += 3;
+  n = strcspn(p, ",");
+  if (p[n] != ',' ||
+      !((n == 4 && !strncmp(p, "dvbs", 4)) || (n == 5 && !strncmp(p, "DVB-S", 5)) ||
+        (n == 6 && !strncmp(p, "DVB-S2", 6))))
+    return NULL;
+  p += n + 1;
+  n = strcspn(p, ",");
+  if (n < 2 || n >= len || (p[n - 1] != 'E' && p[n - 1] != 'W') ||
+      !isdigit((unsigned char)p[0]) || strspn(p, "0123456789.") != n - 1)
+    return NULL;
+  memcpy(buf, p, n);
+  buf[n] = '\0';
+  return buf;
 }
 
 /* the source of a bouquet of a BAT without the transponder it came on (its
@@ -3760,7 +3774,7 @@ htsp_method_getBouquets(htsp_connection_t *htsp, htsmsg_t *in)
     e = htsmsg_create_map();
     htsmsg_add_str(e, "bouquetId", idnode_uuid_as_str(&bq->bq_id, ubuf));
     htsmsg_add_str(e, "name", bq->bq_name ?: "");
-    if (bq->bq_src) {
+    if (bq->bq_src && !htsp_anonymize(htsp)) {
       htsmsg_add_str(e, "source", bq->bq_src);
       if ((orb = htsp_bouquet_orbital(bq->bq_src, obuf, sizeof(obuf))) != NULL)
         htsmsg_add_str(e, "orbital", orb);
