@@ -55,6 +55,8 @@ import {
   graphMuxes,
   levelAt,
   levelRange,
+  hitLane,
+  muxesOfCarrier,
   muxOfCarrier,
   muxScan,
   contentLines,
@@ -144,6 +146,10 @@ const busy = ref(false)
 interface Pick {
   freqMhz: number
   pol: Pol
+  /* the mux that was clicked or chosen, while the frequency and the
+   * polarisation are those it was picked with: what is deleted or ignored
+   * is that one, not another one there */
+  mux: { uuid: string; freqMhz: number; pol: Pol } | null
   srAuto: boolean
   srK: number
   rangeMhz: number | null
@@ -601,7 +607,8 @@ const laneRects = computed<LaneRect[]>(() => {
   const out: LaneRect[] = []
   lanes.value.forEach((ln, i) => {
     if (ln.kind === 'mux') {
-      for (const m of muxes.value) {
+      /* (of some over each other those in use on top, see hitLane) */
+      for (const m of [...muxes.value].sort((a, b) => +(a.enabled === 1) - +(b.enabled === 1))) {
         if (m.pol !== ln.pol) continue
         /* as wide as a carrier found: its symbol rate, where half the
          * power is (the occupied width is more by the rolloff) */
@@ -734,7 +741,7 @@ function pickAt(px: number, py: number) {
   /* a lane: what is there */
   const li = lanes.value.findIndex((_, i) => py >= laneY(i) - 1 && py <= laneY(i) + LANE_H + 1)
   if (li >= 0) {
-    const hit = laneRects.value.find((r) => r.lane === li && px >= r.x - 2 && px <= r.x + r.w + 2)
+    const hit = hitLane(laneRects.value, li, px)[0]
     if (!hit) return
     if (hit.found) setPick(hit.found.c.freq, hit.found.pol, hit.found, hit.found.mux)
     else if (hit.mux)
@@ -762,9 +769,11 @@ function pickAt(px: number, py: number) {
 /* a pick, with the symbol rate of the carrier or mux there */
 function setPick(freq: number, pol: Pol, fd: Found | null, mux: GraphMux | null) {
   const sr = fd ? fd.c.sr : mux ? mux.sr : 27500000
+  const freqMhz = Math.round(freq) / 1000
   pick.value = {
-    freqMhz: Math.round(freq) / 1000,
+    freqMhz,
     pol,
+    mux: mux ? { uuid: mux.uuid, freqMhz, pol } : null,
     srAuto: !!fd,
     srK: Math.round(sr / 1000),
     rangeMhz: null,
@@ -811,12 +820,25 @@ const pickSr = computed(() => {
   if (!p) return 0
   return p.srAuto && pickFound.value ? pickFound.value.c.sr : p.srK * 1000
 })
-const pickMux = computed(() => {
+const pickMuxes = computed<GraphMux[]>(() => {
   const p = pick.value
-  if (!p || !isNum(p.freqMhz)) return null
+  if (!p || !isNum(p.freqMhz)) return []
   const at = { freq: Math.round(p.freqMhz * 1000), sr: pickSr.value, bw: 0, snr: 0, peak: 0 }
-  return muxOfCarrier(at, p.pol, muxes.value)
+  return muxesOfCarrier(at, p.pol, muxes.value)
 })
+/* ... the one picked, else the nearest */
+const pickMux = computed<GraphMux | null>(() => {
+  const p = pick.value
+  const c = p?.mux
+  const chosen =
+    c && c.freqMhz === p.freqMhz && c.pol === p.pol && muxes.value.find((m) => m.uuid === c.uuid)
+  return chosen || (pickMuxes.value[0] ?? null)
+})
+/* one of some over each other chosen in the panel */
+function chooseMux(uuid: string) {
+  const p = pick.value
+  if (p) p.mux = { uuid, freqMhz: p.freqMhz, pol: p.pol }
+}
 
 /* why there is no tune with what the panel has, '' there is: a frequency
  * of the band, a symbol rate and a search range as the fields have them */
@@ -898,6 +920,21 @@ const confirmDialog = useConfirmDialog()
 /* a delete or ignore of the mux at the pick is on its way */
 const muxBusy = ref(false)
 
+/* a mux as a question names it: its name, its state and its services (with
+ * those of its sub-muxes) - the same carrier may be there twice, with the
+ * same name */
+function servicesBelow(m: GraphMux): number {
+  const own = muxRows.value.find((r) => r.uuid === m.uuid)
+  return [own, ...subMuxesOf(muxRows.value, m.uuid).map((x) => x.row)].reduce(
+    (n, r) => n + (r?.num_svc ?? 0),
+    0
+  )
+}
+function muxInWords(m: GraphMux): string {
+  const n = servicesBelow(m)
+  return `${m.name} (${muxState(m)}, ${tn('{0} service', '{0} services', n)})`
+}
+
 /* The mux at the pick deleted, with its sub-muxes and services. A scan
  * that finds it again (in a NIT, a blindscan tune that locks) makes it
  * new; the lanes follow by the messages of the mux */
@@ -907,7 +944,7 @@ async function deleteMux() {
   const ok = await confirmDialog.ask(
     t(
       'Do you really want to delete the mux {0}? Its sub-muxes and services go with it; a scan that finds it again makes it new.',
-      m.name
+      muxInWords(m)
     ),
     { severity: 'danger' }
   )
@@ -923,10 +960,21 @@ async function deleteMux() {
 }
 
 /* The mux at the pick ignored: it stays as a known transponder, so that
- * neither a NIT nor a blindscan makes it again, and its services go */
+ * neither a NIT nor a blindscan makes it again, and its services go - for
+ * good, so it is asked for when there are some */
 async function ignoreMux() {
   const m = pickMux.value
   if (!m || muxBusy.value || m.enabled === -1) return
+  if (servicesBelow(m)) {
+    const ok = await confirmDialog.ask(
+      t(
+        'Do you really want to ignore the mux {0}? Its services are deleted, channels lose them.',
+        muxInWords(m)
+      ),
+      { severity: 'danger' }
+    )
+    if (!ok) return
+  }
   muxBusy.value = true
   try {
     await apiCall('idnode/save', { node: JSON.stringify({ uuid: m.uuid, enabled: -1 }) })
@@ -1327,7 +1375,18 @@ const header = computed(() => t('Blindscan: {0}', props.networkName))
         </template>
         <template v-else>{{ t('No carrier found here') }}</template>
         ·
-        <template v-if="pickMux"
+        <label v-if="pickMux && pickMuxes.length > 1" class="bs-pick-mux">
+          {{ t('{0} muxes here', pickMuxes.length) }}:
+          <select
+            :value="pickMux.uuid"
+            @change="chooseMux(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="m in pickMuxes" :key="m.uuid" :value="m.uuid">
+              {{ m.name }} ({{ muxState(m) }})
+            </option>
+          </select>
+        </label>
+        <template v-else-if="pickMux"
           >{{ t('Mux') }} {{ pickMux.name }} ({{ muxState(pickMux) }})</template
         >
         <template v-else>{{ t('no mux: a new one is kept only when it locks') }}</template>

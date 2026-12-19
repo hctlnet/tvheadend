@@ -393,8 +393,86 @@ describe('BlindscanDialog mux away', () => {
     expect(calls('idnode/delete')).toEqual([{ uuid: JSON.stringify(['m1']) }])
   })
 
-  it('ignores the mux at the pick without asking, and offers it no more once ignored', async () => {
+  /* the transponder in use and a twin of it that is ignored, a little
+   * beside it or at the same frequency */
+  function twins(freq: number) {
     const s = server()
+    s.muxes[0].num_svc = 3
+    s.muxes.push({
+      ...s.muxes[0],
+      uuid: 'twin',
+      frequency: freq,
+      scan_result: 4,
+      enabled: -1,
+      num_svc: 0,
+    })
+    return s
+  }
+  type LaneVm = PickVm & {
+    laneRects: Array<{ key: string; lane: number; x: number; w: number; mux?: { uuid: string } }>
+    laneY: (i: number) => number
+    pickAt: (x: number, y: number) => void
+    pickMux: { uuid: string } | null
+  }
+
+  it.each([11494500, 11494000, 11493500])(
+    'takes the mux in use of two over each other (the twin at %i), the other one when chosen',
+    async (freq) => {
+      const w = await mountDialog(twins(freq))
+      const vm = w.vm as unknown as LaneVm
+      const r = vm.laneRects.filter((x) => x.mux)
+      /* (drawn last: on top) */
+      expect(r.map((x) => x.mux!.uuid)).toEqual(['twin', 'm1'])
+      const px = (Math.max(r[0].x, r[1].x) + Math.min(r[0].x + r[0].w, r[1].x + r[1].w)) / 2
+      vm.pickAt(px, vm.laneY(r[0].lane) + 2)
+      await flushPromises()
+      expect(vm.pickMux?.uuid).toBe('m1')
+      const choice = w.find('.bs-pick-mux select')
+      expect(choice.findAll('option').map((o) => o.attributes('value')).sort()).toEqual(['m1', 'twin'])
+      askMock.mockResolvedValueOnce(false)
+      await button(w, 'bs-mux-delete').trigger('click')
+      await flushPromises()
+      expect(String(askMock.mock.lastCall?.[0])).toContain('3 services')
+      await choice.setValue('twin')
+      await button(w, 'bs-mux-delete').trigger('click')
+      await flushPromises()
+      expect(String(askMock.mock.lastCall?.[0])).toContain('0 services')
+      expect(calls('idnode/delete')).toEqual([{ uuid: JSON.stringify(['twin']) }])
+    }
+  )
+
+  it('the mux picked is that of the place it was picked at', async () => {
+    const s = twins(11494500)
+    s.muxes.push({ ...s.muxes[0], uuid: 'm2', name: '11538H', frequency: 11538000 })
+    const w = await mountDialog(s)
+    const vm = w.vm as unknown as LaneVm
+    vm.setPick(11494500, 'H', null, { uuid: 'twin', sr: 27500000 })
+    await flushPromises()
+    expect(vm.pickMux?.uuid).toBe('twin')
+    await w.find('.bs-pick-panel input[type="number"]').setValue('11538')
+    await flushPromises()
+    expect(vm.pickMux?.uuid).toBe('m2')
+    expect(w.find('.bs-pick-mux').exists()).toBe(false)
+  })
+
+  it('asks before it ignores a mux that has services', async () => {
+    const w = await mountDialog()
+    ;(w.vm as unknown as PickVm).setPick(11494000, 'H', null, null)
+    await flushPromises()
+    askMock.mockClear()
+    askMock.mockResolvedValueOnce(false)
+    await button(w, 'bs-mux-ignore').trigger('click')
+    await flushPromises()
+    expect(String(askMock.mock.calls[0][0])).toContain('11494H')
+    expect(calls('idnode/save')).toEqual([])
+    await button(w, 'bs-mux-ignore').trigger('click')
+    await flushPromises()
+    expect(calls('idnode/save')).toHaveLength(1)
+  })
+
+  it('ignores a mux without services at the pick without asking, and offers it no more once ignored', async () => {
+    const s = server()
+    s.muxes[0].num_svc = 0
     const w = await mountDialog(s)
     ;(w.vm as unknown as PickVm).setPick(11494000, 'H', null, null)
     await flushPromises()

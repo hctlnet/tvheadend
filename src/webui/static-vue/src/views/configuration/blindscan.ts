@@ -146,20 +146,33 @@ export function muxWidth(sr: number): number {
  * side of the LNB as here (dvb_polarisation_same_side()): a change of one
  * belongs into the other */
 export function muxOfCarrier(c: BlindscanCarrier, pol: Pol, muxes: GraphMux[]): GraphMux | null {
-  let best: GraphMux | null = null
-  let bestD = Infinity
+  return muxesOfCarrier(c, pol, muxes)[0] ?? null
+}
+
+/* all the transponders a carrier is by that rule, the nearest one first:
+ * a network may have one twice (as a NIT describes it too, or the same
+ * carrier of a satellite close by, one of them ignored) */
+export function muxesOfCarrier(c: BlindscanCarrier, pol: Pol, muxes: GraphMux[]): GraphMux[] {
+  const out: { m: GraphMux; d: number }[] = []
   for (const m of muxes) {
     if (m.pol !== pol) continue
     const d = Math.abs(m.freq - c.freq)
     const sr = c.sr > 0 && (!m.sr || c.sr < m.sr) ? c.sr : m.sr
     const least = sr > 0 && sr < 1000000 ? sr / 1000 : 1000
     const tol = Math.max(least, muxWidth(sr) / 2)
-    if (d <= tol && d < bestD) {
-      best = m
-      bestD = d
-    }
+    if (d <= tol) out.push({ m, d })
   }
-  return best
+  return out.sort((a, b) => a.d - b.d).map((x) => x.m)
+}
+
+/* what is at an x of a lane, the rectangle on top - the last one drawn -
+ * first (some pixels beside a narrow one count) */
+export function hitLane<R extends { lane: number; x: number; w: number }>(
+  rects: R[],
+  lane: number,
+  px: number
+): R[] {
+  return rects.filter((r) => r.lane === lane && px >= r.x - 2 && px <= r.x + r.w + 2).reverse()
 }
 
 /* linear between the points (xp ascending), the values at the ends beyond */
