@@ -24,6 +24,7 @@
 #include "parser_latm.h"
 #include "parser_teletext.h"
 #include "aac_dse.h"
+#include "rds_uecp.h"
 #include "bitstream.h"
 #include "packet.h"
 #include "streaming.h"
@@ -784,177 +785,38 @@ mpa_valid_frame(uint32_t h)
  *   order;
  * - AAC: the bytes of the data stream elements of a frame (aac_dse.c), in
  *   their order.
- * A UECP frame (0xFE ... 0xFF, its bytes 0xFD to 0xFF stuffed as 0xFD 0x00
- * to 0x02) spans audio frames. Each whole one with the right CRC goes to
- * the RDS stream that is the child of the audio stream (dvb_psi_pmt.c), as
- * it is: as an RDS stream on a PID of its own has it
+ * A UECP frame spans audio frames. Each whole one with the right CRC
+ * (rds_uecp.c) goes to the RDS stream that is the child of the audio stream
+ * (dvb_psi_pmt.c), as it is: as an RDS stream on a PID of its own has it
  */
-#define PARSER_RDS_MAX 600  /* a UECP frame: up to 263 bytes, twice that stuffed */
 
-typedef struct parser_rds {
-  int     len;            /* the bytes of the UECP frame collected, -1 none */
-  int     named;          /* its first PS went to the service (parser_rds_name) */
-  int     pty;            /* the programme type told to the service, -1 none yet */
-  uint8_t buf[PARSER_RDS_MAX];
-  /* an RDS stream of text sections (parser_rds_text): */
-  int     ab;             /* the A/B flag of its RadioText, turned for a new text */
-  char    text[256];      /* the last text */
-} parser_rds_t;
-
-/* the CRC of a UECP frame: CCITT (x^16 + x^12 + x^5 + 1) from 0xFFFF,
- * inverted, over its address up to the end of its messages */
-static uint16_t
-uecp_crc(const uint8_t *d, int len)
+/* the state of the RDS of a stream (parser_rds_feed, parse_rds) */
+static rds_uecp_t *
+parser_rds_state(parser_es_t *st)
 {
-  uint16_t crc = 0xffff;
-  int i;
-
-  while (len-- > 0) {
-    crc ^= *d++ << 8;
-    for (i = 0; i < 8; i++)
-      crc = crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1;
-  }
-  return crc ^ 0xffff;
+  if (st->es_rds == NULL)
+    st->es_rds = rds_uecp_create();
+  return st->es_rds;
 }
 
-/* a UECP frame (0xFE ... 0xFF, stuffed) without its stuffing, from its
- * address to its CRC, into d (PARSER_RDS_MAX): its length when it is whole -
- * as long as its message field length tells, with the right CRC -, else 0 */
-static int
-uecp_frame_ok(const uint8_t *f, int len, uint8_t *d)
-{
-  int i, n = 0;
-
-  for (i = 1; i < len - 1; i++) {
-    if (f[i] == 0xfd) {
-      if (i + 1 >= len - 1 || f[i + 1] > 2)
-        return 0;
-      d[n++] = 0xfd + f[++i];
-    } else {
-      d[n++] = f[i];
-    }
-  }
-  /* address (2 bytes), sequence counter, message field length, the
-   * messages, CRC (2 bytes) */
-  if (n < 6 || n != 4 + d[3] + 2)
-    return 0;
-  return uecp_crc(d, n - 2) == ((d[n - 2] << 8) | d[n - 1]) ? n : 0;
-}
-
-/* IEC 62106 annex E, the RDS G0 code table, as Unicode (0: no character -
- * the control codes, 0x7F, 0xFF; as libdvbdab has it) */
-static const uint16_t rds_g0[256] = {
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0x0020, 0x0021, 0x0022, 0x0023, 0x00A4, 0x0025, 0x0026, 0x0027,
-  0x0028, 0x0029, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,
-  0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037,
-  0x0038, 0x0039, 0x003A, 0x003B, 0x003C, 0x003D, 0x003E, 0x003F,
-  0x0040, 0x0041, 0x0042, 0x0043, 0x0044, 0x0045, 0x0046, 0x0047,
-  0x0048, 0x0049, 0x004A, 0x004B, 0x004C, 0x004D, 0x004E, 0x004F,
-  0x0050, 0x0051, 0x0052, 0x0053, 0x0054, 0x0055, 0x0056, 0x0057,
-  0x0058, 0x0059, 0x005A, 0x005B, 0x005C, 0x005D, 0x2015, 0x005F,
-  0x2016, 0x0061, 0x0062, 0x0063, 0x0064, 0x0065, 0x0066, 0x0067,
-  0x0068, 0x0069, 0x006A, 0x006B, 0x006C, 0x006D, 0x006E, 0x006F,
-  0x0070, 0x0071, 0x0072, 0x0073, 0x0074, 0x0075, 0x0076, 0x0077,
-  0x0078, 0x0079, 0x007A, 0x007B, 0x007C, 0x007D, 0x00AF, 0,
-  0x00E1, 0x00E0, 0x00E9, 0x00E8, 0x00ED, 0x00EC, 0x00F3, 0x00F2,
-  0x00FA, 0x00F9, 0x00D1, 0x00C7, 0x015E, 0x00DF, 0x00A1, 0x0132,
-  0x00E2, 0x00E4, 0x00EA, 0x00EB, 0x00EE, 0x00EF, 0x00F4, 0x00F6,
-  0x00FB, 0x00FC, 0x00F1, 0x00E7, 0x015F, 0x01E7, 0x0131, 0x0133,
-  0x00AA, 0x03B1, 0x00A9, 0x2030, 0x01E6, 0x011B, 0x0148, 0x0151,
-  0x03C0, 0x20AC, 0x00A3, 0x0024, 0x2190, 0x2191, 0x2192, 0x2193,
-  0x00BA, 0x00B9, 0x00B2, 0x00B3, 0x00B1, 0x0130, 0x0144, 0x0171,
-  0x00B5, 0x00BF, 0x00F7, 0x00B0, 0x00BC, 0x00BD, 0x00BE, 0x00A7,
-  0x00C1, 0x00C0, 0x00C9, 0x00C8, 0x00CD, 0x00CC, 0x00D3, 0x00D2,
-  0x00DA, 0x00D9, 0x0158, 0x010C, 0x0160, 0x017D, 0x00D0, 0x013F,
-  0x00C2, 0x00C4, 0x00CA, 0x00CB, 0x00CE, 0x00CF, 0x00D4, 0x00D6,
-  0x00DB, 0x00DC, 0x0159, 0x010D, 0x0161, 0x017E, 0x0111, 0x0140,
-  0x00C3, 0x00C5, 0x00C6, 0x0152, 0x0177, 0x00DD, 0x00D5, 0x00D8,
-  0x00DE, 0x014A, 0x0154, 0x0106, 0x015A, 0x0179, 0x0166, 0x00F0,
-  0x00E3, 0x00E5, 0x00E6, 0x0153, 0x0175, 0x00FD, 0x00F5, 0x00F8,
-  0x00FE, 0x014B, 0x0155, 0x0107, 0x015B, 0x017A, 0x0167, 0,
-};
-
-/* the first PS (UECP message 0x02) of the RDS of a service names it, when
- * it has no name (mpegts_service_rds_name); d: a whole frame without its
- * stuffing. 1: one was given */
-static int
-parser_rds_name(parser_es_t *st, const uint8_t *d, int n)
-{
-#if ENABLE_MPEGTS
-  char name[8 * 3 + 1], ubuf[UUID_HEX_SIZE];
-  const uint8_t *msg = d + 4;
-  size_t o = 0, last = 0;
-  uint16_t cp;
-  int i;
-
-  /* (address, sequence counter, message field length; the message: its
-   * code, data set and PS number, 8 characters) */
-  if (n < 4 + 11 + 2 || d[3] < 11 || msg[0] != 0x02 || st->es_service == NULL)
-    return 0;
-  for (i = 0; i < 8; i++) {
-    if ((cp = rds_g0[msg[3 + i]]) == 0)
-      continue;
-    if (cp == ' ' && o == 0)
-      continue;
-    if (cp < 0x80) {
-      name[o++] = cp;
-    } else if (cp < 0x800) {
-      name[o++] = 0xC0 | (cp >> 6);
-      name[o++] = 0x80 | (cp & 0x3F);
-    } else {
-      name[o++] = 0xE0 | (cp >> 12);
-      name[o++] = 0x80 | ((cp >> 6) & 0x3F);
-      name[o++] = 0x80 | (cp & 0x3F);
-    }
-    if (cp != ' ')
-      last = o;
-  }
-  name[last] = '\0';
-  if (last == 0)
-    return 0;
-  mpegts_service_rds_name(idnode_uuid_as_str(&st->es_service->s_id, ubuf), name);
-  return 1;
-#else
-  return 0;
-#endif
-}
-
-/* A frame with the programme type (PTY, MEC 0x07: data set, PS number, the
- * type in its 5 low bits) to the service of st when it is another than the
- * one told last (mpegts_service_rds_pty); d: a whole frame without its
- * stuffing */
+/* what a frame tells about the programme, to the service of st: the first
+ * PS names it when it has no name (mpegts_service_rds_name), the programme
+ * type when it is another one (mpegts_service_rds_pty) */
 static void
-parser_rds_pty(parser_es_t *st, parser_rds_t *r, const uint8_t *d, int n)
+parser_rds_told(parser_es_t *st, rds_uecp_t *r)
 {
 #if ENABLE_MPEGTS
   char ubuf[UUID_HEX_SIZE];
-  const uint8_t *msg = d + 4;
-  int pty;
+  int told = rds_uecp_read(r);
 
-  if (n < 4 + 4 + 2 || d[3] < 4 || msg[0] != 0x07 || st->es_service == NULL)
+  if (told == 0 || st->es_service == NULL)
     return;
-  pty = msg[3] & 0x1f;
-  if (pty == r->pty)
-    return;
-  r->pty = pty;
-  mpegts_service_rds_pty(idnode_uuid_as_str(&st->es_service->s_id, ubuf), pty);
+  idnode_uuid_as_str(&st->es_service->s_id, ubuf);
+  if (told & RDS_UECP_NAME)
+    mpegts_service_rds_name(ubuf, r->name);
+  if (told & RDS_UECP_PTY)
+    mpegts_service_rds_pty(ubuf, r->pty);
 #endif
-}
-
-/* the state of the RDS of a stream (parser_rds_feed, parse_rds) */
-static parser_rds_t *
-parser_rds_state(parser_es_t *st)
-{
-  parser_rds_t *r = st->es_rds;
-
-  if (r == NULL) {
-    r = st->es_rds = tvh_calloc(1, sizeof(*r));
-    r->len = -1;
-    r->pty = -1;
-  }
-  return r;
 }
 
 /* n bytes of UECP frames from the audio frames of st, in their order
@@ -965,10 +827,8 @@ parser_rds_feed(parser_t *t, parser_es_t *st, const uint8_t *p, int n, int step,
 {
   elementary_stream_t *es;
   parser_es_t *rds = NULL;
-  parser_rds_t *r;
+  rds_uecp_t *r;
   th_pkt_t *pkt;
-  uint8_t d[PARSER_RDS_MAX];
-  int dn;
 
   TAILQ_FOREACH(es, &t->prs_components.set_filter, es_filter_link)
     if (es->es_type == SCT_RDS && es->es_parent_pid == st->es_pid) {
@@ -978,138 +838,21 @@ parser_rds_feed(parser_t *t, parser_es_t *st, const uint8_t *p, int n, int step,
   if (rds == NULL)
     return;
   r = parser_rds_state(st);
-  for (; n > 0; n--, p += step) {
-    if (*p == 0xfe) {
-      r->buf[0] = 0xfe;
-      r->len = 1;
-      continue;
-    }
-    if (r->len < 0)
-      continue;
-    if (r->len >= PARSER_RDS_MAX) {
-      r->len = -1;
-      continue;
-    }
-    r->buf[r->len++] = *p;
-    if (*p != 0xff)
-      continue;
-    if ((dn = uecp_frame_ok(r->buf, r->len, d)) > 0) {
+  for (; n > 0; n--, p += step)
+    if (rds_uecp_byte(r, *p)) {
       pkt = pkt_alloc(SCT_RDS, r->buf, r->len, dts, dts, t->prs_current_pcr);
       parser_deliver(t, rds, pkt);
-      if (!r->named)
-        r->named = parser_rds_name(st, d, dn);
-      parser_rds_pty(st, r, d, dn);
+      parser_rds_told(st, r);
     }
-    r->len = -1;
-  }
-}
-
-/* ---- RadioText of the text of private sections ---- */
-
-/* the code of the RDS character set (IEC 62106 annex E) of a character; the
- * lowest code of one the set has twice, a character close to it of one it
- * has not (as libdvbdab does), '?' else; 0 = none, the character goes */
-static const char *
-rds_code(uint32_t cp, char *one)
-{
-  static const struct { uint32_t cp; const char *s; } closest[] = {
-    { 0x03B2, "\x8D" },               /* beta: the code of sharp s */
-    { 0x2018, "'" }, { 0x2019, "'" }, { 0x201A, "'" }, { 0x2032, "'" },
-    { 0x201C, "\"" }, { 0x201D, "\"" }, { 0x201E, "\"" },
-    { 0x00AB, "\"" }, { 0x00BB, "\"" },
-    { 0x2010, "-" }, { 0x2011, "-" }, { 0x2012, "-" }, { 0x2013, "-" },
-    { 0x2014, "-" }, { 0x2026, "..." }, { 0x00A0, " " }, { 0x2022, "*" },
-  };
-  int c;
-  size_t i;
-
-  for (c = 0x20; c <= 0xfe; c++)
-    if (rds_g0[c] == cp) {
-      one[0] = (char)c;
-      one[1] = 0;
-      return one;
-    }
-  for (i = 0; i < ARRAY_SIZE(closest); i++)
-    if (closest[i].cp == cp)
-      return closest[i].s;
-  return "?";
-}
-
-/* the next character of a valid UTF-8 text (its end checked before) */
-static uint32_t
-utf8_next(const uint8_t *s, int *i)
-{
-  uint32_t cp = s[(*i)++];
-  int more = cp >= 0xf0 ? 3 : cp >= 0xe0 ? 2 : cp >= 0xc0 ? 1 : 0;
-
-  cp &= more == 3 ? 0x07 : more == 2 ? 0x0f : more == 1 ? 0x1f : 0x7f;
-  while (more-- > 0)
-    cp = cp << 6 | (s[(*i)++] & 0x3f);
-  return cp;
-}
-
-/* whether len bytes are UTF-8 with no control character */
-static int
-utf8_text(const uint8_t *s, int len)
-{
-  int i = 0, more, k;
-
-  while (i < len) {
-    uint8_t b = s[i];
-    if (b < 0x20 || b == 0x7f)
-      return 0;
-    more = b < 0x80 ? 0 : (b & 0xe0) == 0xc0 ? 1 : (b & 0xf0) == 0xe0 ? 2 :
-           (b & 0xf8) == 0xf0 ? 3 : -1;
-    if (more < 0 || i + more >= len)
-      return 0;
-    for (k = 1; k <= more; k++)
-      if ((s[i + k] & 0xc0) != 0x80)
-        return 0;
-    i += 1 + more;
-  }
-  return 1;
-}
-
-/* one UECP frame around a message field into out (stuffed, with start, CRC
- * and stop): its length */
-static int
-uecp_put(uint8_t *out, const uint8_t *msg, int mlen)
-{
-  uint8_t body[4 + 255 + 2];
-  uint16_t crc;
-  int i, n = 0, o = 0;
-
-  body[n++] = 0;                  /* address: all sites and encoders */
-  body[n++] = 0;
-  body[n++] = 0;                  /* sequence counter: not used */
-  body[n++] = mlen;
-  memcpy(body + n, msg, mlen);
-  n += mlen;
-  crc = uecp_crc(body, n);
-  body[n++] = crc >> 8;
-  body[n++] = crc;
-  out[o++] = 0xfe;
-  for (i = 0; i < n; i++) {
-    if (body[i] >= 0xfd) {
-      out[o++] = 0xfd;
-      out[o++] = body[i] - 0xfd;
-    } else
-      out[o++] = body[i];
-  }
-  out[o++] = 0xff;
-  return o;
 }
 
 void
 parser_rds_text(parser_t *t, parser_es_t *st, const uint8_t *sec, int len)
 {
-  parser_rds_t *r;
+  uint8_t out[RDS_UECP_TEXT_MAX];
   const uint8_t *s;
-  uint8_t msg[256], out[2 * (4 + 255 + 2) * 2 + 4];
-  char rt[256], one[2];
-  const char *c;
-  int n, i, rl, cut, dl, o;
   th_pkt_t *pkt;
+  int n;
 
   /* table 0xF2, no section syntax (no table extension, version): the text,
    * a NUL behind it, then (left out) the CRC32 */
@@ -1119,57 +862,9 @@ parser_rds_text(parser_t *t, parser_es_t *st, const uint8_t *sec, int len)
   for (n = 0; n < len - 3 && s[n]; n++);
   if (n >= len - 3)
     return;                       /* no NUL: no such text */
-  while (n > 0 && s[n - 1] == ' ')
-    n--;
-  while (n > 0 && *s == ' ')
-    s++, n--;
-  if (n == 0 || n > 255 || !utf8_text(s, n))
+  if ((n = rds_uecp_text(parser_rds_state(st), s, n, out)) == 0)
     return;
-  r = parser_rds_state(st);
-  if ((int)strlen(r->text) != n || memcmp(r->text, s, n)) {
-    memcpy(r->text, s, n);
-    r->text[n] = 0;
-    r->ab ^= 1;
-  }
-
-  /* RadioText: 64 characters of the RDS set at most, cut at the last space
-   * there when that is not before the middle */
-  rl = 0;
-  for (i = 0; i < n && rl < (int)sizeof(rt) - 4; ) {
-    for (c = rds_code(utf8_next(s, &i), one); *c && rl < (int)sizeof(rt) - 1; c++)
-      rt[rl++] = *c;
-  }
-  if (rl > 64) {
-    for (cut = 64; cut >= 32 && rt[cut] != ' '; cut--);
-    rl = cut >= 32 ? cut : 64;
-  }
-  while (rl > 0 && rt[rl - 1] == ' ')
-    rl--;
-  /* MEC 0x0A, data set, programme service, length, the configuration
-   * (buffer 00: this text alone; the A/B flag), the text */
-  msg[0] = 0x0a;
-  msg[1] = msg[2] = 0;
-  msg[3] = 1 + rl;
-  msg[4] = r->ab;
-  memcpy(msg + 5, rt, rl);
-  o = uecp_put(out, msg, 5 + rl);
-
-  /* the whole text as the dynamic label of DAB (MEC 0xAA, length, the
-   * character set UTF-8 in the high nibble, up to 128 bytes), which comes
-   * before a RadioText where both are read */
-  dl = n;
-  if (dl > 128) {
-    dl = 128;
-    while (dl > 0 && (s[dl] & 0xc0) == 0x80)
-      dl--;
-  }
-  msg[0] = 0xaa;
-  msg[1] = 1 + dl;
-  msg[2] = 15 << 4;
-  memcpy(msg + 3, s, dl);
-  o += uecp_put(out + o, msg, 3 + dl);
-
-  pkt = pkt_alloc(SCT_RDS, out, o, t->prs_current_pcr, t->prs_current_pcr,
+  pkt = pkt_alloc(SCT_RDS, out, n, t->prs_current_pcr, t->prs_current_pcr,
                   t->prs_current_pcr);
   parser_deliver(t, st, pkt);
 }
@@ -2767,7 +2462,8 @@ parse_rds(parser_t *t, parser_es_t *st, const uint8_t *data,
           int len, int start)
 {
   th_pkt_t *pkt;
-  int psize, hlen;
+  rds_uecp_t *r;
+  int psize, hlen, i;
   const uint8_t *buf;
   const uint8_t *d;
 
@@ -2803,20 +2499,12 @@ parse_rds(parser_t *t, parser_es_t *st, const uint8_t *data,
   if(psize < 2 || buf[0] != 0xfe || buf[psize-1] != 0xff)
     return;
 
-  /* the frames of the PES (several, from libdvbdab): the programme type */
-  {
-    parser_rds_t *r = parser_rds_state(st);
-    uint8_t fd[PARSER_RDS_MAX];
-    int i, j, fn;
-    for (i = 0; i < psize; i = j + 1) {
-      for (; i < psize && buf[i] != 0xfe; i++);
-      for (j = i + 1; j < psize && buf[j] != 0xff; j++);
-      if (j >= psize || j - i + 1 > PARSER_RDS_MAX)
-        break;
-      if ((fn = uecp_frame_ok(buf + i, j - i + 1, fd)) > 0)
-        parser_rds_pty(st, r, fd, fn);
-    }
-  }
+  /* the frames of the PES (several, from libdvbdab): the name and the
+   * programme type */
+  r = parser_rds_state(st);
+  for (i = 0; i < psize; i++)
+    if (rds_uecp_byte(r, buf[i]))
+      parser_rds_told(st, r);
 
   if(psize > 2) {
     pkt = pkt_alloc(st->es_type, buf, psize,

@@ -376,11 +376,13 @@ dvb_pmt_hbbtv_table_remove(mpegts_mux_t *mm, elementary_stream_t *st)
  * The RDS of an audio stream (MPEG audio, AAC) whose ancillary data
  * descriptor tells RDS via UECP: the UECP frames in its audio frames - at
  * the end of an MPEG audio frame, in the data stream elements of AAC
- * (parsers.c takes them out) - make a stream of their own, an RDS stream as one on a PID of
- * its own is - for a client that shows the radio text of a station. It is
+ * (parsers.c takes them out) - make a stream of their own, an RDS stream as
+ * one on a PID of its own is - for a client that shows the radio text of a
+ * station. It is
  * a child of the audio stream on a PID beyond the TS ones, as a teletext
  * subtitle page is. None where the service has an RDS stream on a PID: the
- * clients take that one. Returns the PMT update flags
+ * clients take that one (but a PID of text sections is one by its stream
+ * type only, it may have no text: both then). Returns the PMT update flags
  */
 static uint32_t
 psi_pmt_rds_streams(elementary_set_t *set)
@@ -389,7 +391,8 @@ psi_pmt_rds_streams(elementary_set_t *set)
   uint32_t update = 0;
 
   TAILQ_FOREACH(st, &set->set_all, es_link)
-    if (st->es_type == SCT_RDS && st->es_parent_pid == 0 && !st->es_delete_me)
+    if (st->es_type == SCT_RDS && st->es_parent_pid == 0 && !st->es_delete_me &&
+        !st->es_rds_sections)
       return 0;
   TAILQ_FOREACH(st, &set->set_all, es_link) {
     if ((st->es_type != SCT_MPEG2AUDIO && st->es_type != SCT_AAC && st->es_type != SCT_MP4A) ||
