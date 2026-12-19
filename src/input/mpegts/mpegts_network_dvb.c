@@ -1204,7 +1204,7 @@ dvb_network_isi_retune ( dvb_network_t *ln, mpegts_mux_t *tp,
 mpegts_mux_t *
 dvb_network_create_isi_mux
   ( mpegts_network_t *mn, void *origin, uint32_t onid, uint32_t tsid,
-    dvb_mux_conf_t *dmc, int force, int ts )
+    dvb_mux_conf_t *dmc, int force, int ts, mpegts_mux_t **transponder )
 {
   dvb_network_t *ln = (dvb_network_t *)mn;
   const int create = ln->mn_autodiscovery != MN_DISCOVERY_DISABLE || force;
@@ -1212,6 +1212,8 @@ dvb_network_create_isi_mux
   dvb_mux_t *lm;
   char chain[32], label[16];
 
+  if (transponder)
+    *transponder = NULL;
   /* the transponders of this network only */
   if (dvb_fe_type_by_network_class(mn->mn_id.in_class) != dmc->dmc_fe_type ||
       dvb_network_check_orbital_pos(dvb_network_get_orbital_pos(mn),
@@ -1222,6 +1224,8 @@ dvb_network_create_isi_mux
     dvb_network_pol_named((dvb_mux_t *)tp, dmc->u.dmc_fe_qpsk.polarisation, 0);
     dvb_network_isi_retune(ln, tp, dmc, origin, force);
   }
+  if (transponder)
+    *transponder = tp;
   if (tp == NULL || !ts)
     return NULL;
   snprintf(chain, sizeof(chain), "bbf-ts stream=%d", dmc->dmc_fe_stream_id);

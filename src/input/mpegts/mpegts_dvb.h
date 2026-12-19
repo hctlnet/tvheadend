@@ -226,10 +226,11 @@ const idclass_t *dvb_network_mux_class(mpegts_network_t *mn);
 /* the TS of an input stream of a multistream transponder, from its NIT: the
  * transponder (no ids, no TS of its own) and the input stream as its sub-mux
  * ("bbf-ts stream=<n>", the ids of the TS); ts 0: a stream of another kind,
- * only the transponder. Returns the sub-mux */
+ * only the transponder. Returns the sub-mux; the transponder in *transponder
+ * (when not NULL) */
 mpegts_mux_t *dvb_network_create_isi_mux
   ( mpegts_network_t *mn, void *origin, uint32_t onid, uint32_t tsid,
-    dvb_mux_conf_t *dmc, int force, int ts );
+    dvb_mux_conf_t *dmc, int force, int ts, mpegts_mux_t **transponder );
 /* mm is a transponder of input streams, it has no TS of its own (tuned for
  * its BBFrames, or an input stream of it is a sub-mux) */
 int dvb_network_isi_is_transponder ( mpegts_mux_t *mm );

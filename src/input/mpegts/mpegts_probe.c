@@ -1102,14 +1102,15 @@ probe_carrier_pol ( char pol )
 }
 
 /* a carrier is of the satellite of the network (satpos; INT_MAX: the network
- * has none): its position is the network's - or, said by neither, it is of
- * the network the stream is part of */
+ * has none): its position is the network's - or, for a network without one,
+ * it is of the network the stream is part of (the information describes
+ * carriers of other satellites too) */
 static int
 probe_carrier_here ( const decap_carrier_t *c, int satpos )
 {
-  if (c->orbital != DECAP_ORBITAL_NONE)
-    return satpos == INT_MAX || abs(satpos - c->orbital) <= 2;
-  return satpos == INT_MAX && c->actual;
+  if (satpos == INT_MAX)
+    return c->actual;
+  return c->orbital != DECAP_ORBITAL_NONE && abs(satpos - c->orbital) <= 2;
 }
 
 /* the carriers of the broadcast network that a stage told (the NIF of
@@ -1119,15 +1120,16 @@ probe_carrier_here ( const decap_carrier_t *c, int satpos )
  * there, by the position of the satellite only when that is the one of the
  * network (or, for one of a network without a position, the network the
  * stream is part of). An input stream of a transponder becomes the
- * transponder and that stream as its sub-mux; input stream 0 is the single
- * stream of a carrier (the NIF names one for every stream) */
+ * transponder: what the stream is - no TS, as a rule - its probe finds;
+ * input stream 0 is the single stream of a carrier (the NIF names one for
+ * every stream) */
 static void
 probe_apply_network ( mpegts_probe_t *pr )
 {
   mpegts_network_t *mn = pr->pr_mm->mm_network;
   const probe_carrier_t *pc;
   const decap_carrier_t *c;
-  mpegts_mux_t *mm;
+  mpegts_mux_t *mm, *newest;
   dvb_mux_conf_t dmc;
   char buf[128];
   int satpos;
@@ -1170,17 +1172,19 @@ probe_apply_network ( mpegts_probe_t *pr )
       dmc.dmc_fe_pls_code = (uint32_t)c->pls_code;
     }
     dvb_mux_conf_str(&dmc, buf, sizeof(buf));
+    newest = LIST_FIRST(&mn->mn_muxes);
 #if ENABLE_DECAP
     if (delsys == DVB_SYS_DVBS2 && c->stream > 0) {
       dmc.dmc_fe_stream_id = c->stream;
-      mm = dvb_network_create_isi_mux(mn, pr->pr_mm, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE, &dmc, 0, 0);
+      dvb_network_create_isi_mux(mn, pr->pr_mm, MPEGTS_ONID_NONE, MPEGTS_TSID_NONE, &dmc, 0, 0, &mm);
     } else
 #endif
       mm = mn->mn_create_mux(mn, pr->pr_mm, c->ts_ids ? c->onid : MPEGTS_ONID_NONE,
                              c->ts_ids ? c->tsid : MPEGTS_TSID_NONE, &dmc, 0);
-    tvhinfo(LS_DECAP, "%s - the network information of DVB-NIP (%s) describes %s, input stream %d: %s",
-            pr->pr_name, pc->provider[0] ? pc->provider : "no provider", buf, c->stream,
-            mm ? mm->mm_nicename : "no mux of it (the network discovers none)");
+    tvhlog(mm && newest != LIST_FIRST(&mn->mn_muxes) ? LOG_INFO : LOG_DEBUG, LS_DECAP,
+           "%s - the network information of DVB-NIP (%s) describes %s, input stream %d: %s",
+           pr->pr_name, pc->provider[0] ? pc->provider : "no provider", buf, c->stream,
+           mm ? mm->mm_nicename : "no mux of it (the network discovers none)");
   }
 }
 #endif

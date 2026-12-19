@@ -459,7 +459,8 @@ dvb_desc_sat_del
    * stream as its sub-mux */
   if (dmc.dmc_fe_delsys == DVB_SYS_DVBS2 && s2->isi >= 0) {
     dmc.dmc_fe_stream_id = s2->isi;
-    return dvb_network_create_isi_mux(mm->mm_network, mm, onid, tsid, &dmc, force, s2->ts);
+    return dvb_network_create_isi_mux(mm->mm_network, mm, onid, tsid, &dmc, force, s2->ts,
+                                      NULL);
   }
 #endif
 
