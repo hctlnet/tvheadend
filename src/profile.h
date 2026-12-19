@@ -47,6 +47,7 @@ typedef enum {
 
 
 
+struct channel;
 struct profile;
 struct muxer;
 struct streaming_target;
@@ -81,6 +82,8 @@ typedef struct profile_chain {
 
   struct profile           *prch_pro;
   void                     *prch_id;
+  char                     *prch_variant; /* of the channel (channel_variants.h) */
+  int                       prch_variant_strict; /* this one, no other in its place */
 
   int64_t                   prch_ts_delta;
 
@@ -192,6 +195,8 @@ int profile_chain_open(profile_chain_t *prch,
                        muxer_hints_t *hints,
                        int flags, size_t qsize);
 void profile_chain_init(profile_chain_t *prch, profile_t *pro, void *id, int queue);
+void profile_chain_set_variant
+  (profile_chain_t *prch, const struct channel *ch, const char *variant);
 int  profile_chain_raw_open(profile_chain_t *prch, void *id, size_t qsize, int muxer);
 void profile_chain_close(profile_chain_t *prch);
 int  profile_chain_weight(profile_chain_t *prch, int custom);

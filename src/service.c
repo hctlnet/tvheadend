@@ -34,6 +34,7 @@
 #include "esfilter.h"
 #include "bouquet.h"
 #include "memoryinfo.h"
+#include "channel_variants.h"
 #include "config.h"
 
 static void service_data_timeout(void *aux);
@@ -78,9 +79,43 @@ service_class_channel_set
   ( void *obj, const void *p )
 {
   service_t *svc = obj;
-  return idnode_list_set1(&svc->s_id, &svc->s_channels,
-                          &channel_class, (htsmsg_t *)p,
-                          service_mapper_create);
+  idnode_list_mapping_t *ilm;
+  channel_t **old = NULL;
+  int i, n = 0, r;
+
+  /* (the channels it leaves: their variants may be others without it) */
+  LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link) {
+    old = tvh_realloc(old, (n + 1) * sizeof(*old));
+    old[n++] = (channel_t *)ilm->ilm_in2;
+  }
+  r = idnode_list_set1(&svc->s_id, &svc->s_channels,
+                       &channel_class, (htsmsg_t *)p,
+                       service_mapper_create);
+  if (r) {
+    for (i = 0; i < n; i++)
+      channel_variant_services_changed(old[i]);
+    LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link) {
+      for (i = 0; i < n && old[i] != (channel_t *)ilm->ilm_in2; i++);
+      if (i == n)
+        channel_variant_services_changed((channel_t *)ilm->ilm_in2);
+    }
+  }
+  free(old);
+  return r;
+}
+
+static const void *
+service_class_variant_get ( void *obj )
+{
+  service_t *svc = obj;
+  prop_ptr = svc->s_variant ?: "";
+  return &prop_ptr;
+}
+
+static int
+service_class_variant_set ( void *obj, const void *p )
+{
+  return service_set_variant(obj, p);
 }
 
 static void
@@ -240,6 +275,19 @@ const idclass_t service_class = {
       .list     = channel_class_get_list,
       .rend     = service_class_channel_rend,
       .opts     = PO_NOSAVE
+    },
+    {
+      .type     = PT_STR,
+      .id       = "variant",
+      .name     = N_("Regional variant"),
+      .desc     = N_("The name of the regional variant this service is of "
+                     "its channel (e.g. Tirol), for a channel whose "
+                     "services send the same programme but for some "
+                     "regional windows a day. Services of one name are "
+                     "equal sources of that variant."),
+      .get      = service_class_variant_get,
+      .set      = service_class_variant_set,
+      .opts     = PO_ADVANCED,
     },
     {
       .type     = PT_INT,
@@ -470,6 +518,30 @@ service_video_type(const service_t *s)
 }
 
 /**
+ * May the service be taken for the channel? With a variant, only one of it
+ */
+static int
+service_channel_usable(service_t *s, channel_t *ch, int flags, const char *variant)
+{
+  return s->s_is_enabled(s, flags) && channel_variant_match(ch, s, variant);
+}
+
+/**
+ * Is there an instance that runs or may be started with this weight?
+ */
+static int
+service_instance_usable(service_instance_list_t *sil, int weight)
+{
+  service_instance_t *si;
+
+  TAILQ_FOREACH(si, sil, si_link)
+    if (!si->si_mark && !si->si_error &&
+        (si->si_weight < weight || si->si_s->s_status == SERVICE_RUNNING))
+      return 1;
+  return 0;
+}
+
+/**
  * Main entry point for starting a service based on a channel
  */
 service_instance_t *
@@ -481,6 +553,7 @@ service_find_instance
   idnode_list_mapping_t *ilm;
   service_instance_t *si, *next;
   profile_t *pro = prch ? prch->prch_pro : NULL;
+  const char *variant;
   int r, r1, vt;
 
   lock_assert(&global_lock);
@@ -511,9 +584,11 @@ service_find_instance
       *error = SM_CODE_SVC_NOT_ENABLED;
       return NULL;
     }
+    variant = channel_variant_resolve(ch, prch ? prch->prch_variant : NULL, NULL);
+enlist:
     LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
       s = (service_t *)ilm->ilm_in1;
-      if (s->s_is_enabled(s, flags)) {
+      if (service_channel_usable(s, ch, flags, variant)) {
         if (pro == NULL || service_is_svf(s, pro->pro_svfilter)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
@@ -529,7 +604,7 @@ service_find_instance
         pro->pro_svfilter == PROFILE_SVF_SD) {
       LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
         s = (service_t *)ilm->ilm_in1;
-        if (s->s_is_enabled(s, flags) && service_is_hdtv(s)) {
+        if (service_channel_usable(s, ch, flags, variant) && service_is_hdtv(s)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -537,7 +612,7 @@ service_find_instance
       }
       LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
         s = (service_t *)ilm->ilm_in1;
-        if (s->s_is_enabled(s, flags) && service_is_fhdtv(s)) {
+        if (service_channel_usable(s, ch, flags, variant) && service_is_fhdtv(s)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -545,7 +620,7 @@ service_find_instance
       }
       LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
         s = (service_t *)ilm->ilm_in1;
-        if (s->s_is_enabled(s, flags) && service_is_uhdtv(s)) {
+        if (service_channel_usable(s, ch, flags, variant) && service_is_uhdtv(s)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -560,7 +635,7 @@ service_find_instance
         pro->pro_svfilter == PROFILE_SVF_UHD) {
       LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
         s = (service_t *)ilm->ilm_in1;
-        if (s->s_is_enabled(s, flags) && service_is_fhdtv(s)) {
+        if (service_channel_usable(s, ch, flags, variant) && service_is_fhdtv(s)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -568,7 +643,7 @@ service_find_instance
       }
       LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
         s = (service_t *)ilm->ilm_in1;
-        if (s->s_is_enabled(s, flags) && service_is_hdtv(s)) {
+        if (service_channel_usable(s, ch, flags, variant) && service_is_hdtv(s)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -576,7 +651,7 @@ service_find_instance
       }
       LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
         s = (service_t *)ilm->ilm_in1;
-        if (s->s_is_enabled(s, flags) && service_is_sdtv(s)) {
+        if (service_channel_usable(s, ch, flags, variant) && service_is_sdtv(s)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -590,7 +665,7 @@ service_find_instance
     if (si == NULL) {
       LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
         s = (service_t *)ilm->ilm_in1;
-        if (s->s_is_enabled(s, flags)) {
+        if (service_channel_usable(s, ch, flags, variant)) {
           r1 = s->s_enlist(s, ti, sil, flags, weight);
           if (r1 && r == 0)
             r = r1;
@@ -602,6 +677,17 @@ service_find_instance
         r = 0;
         break;
       }
+    /* No service of the wanted variant can be had (they are bad, or no
+     * tuner is left for their mux): the default one, then any, and the
+     * client is told which. Not for one that wants this variant only */
+    if (variant && !(prch && prch->prch_variant_strict) &&
+        !service_instance_usable(sil, weight)) {
+      tvhdebug(LS_SERVICE, "%s: no service of the variant '%s' to start, trying %s",
+               channel_get_name(ch, channel_blank_name), variant,
+               strcmp(variant, channel_variant_default(ch)) ? "the default" : "the others");
+      if (channel_variant_fallback(ch, &variant))
+        goto enlist;
+    }
   } else {
     if (!s->s_is_enabled(s, flags)) {
       *error = SM_CODE_SVC_NOT_ENABLED;
@@ -743,6 +829,7 @@ service_unref(service_t *t)
     if (t->s_unref)
       t->s_unref(t);
     free(t->s_nicename);
+    free(t->s_variant);
     free(t);
   }
 }
@@ -767,6 +854,7 @@ service_destroy(service_t *t, int delconf)
 {
   th_subscription_t *s;
   idnode_list_mapping_t *ilm;
+  channel_t *ch;
 
   lock_assert(&global_lock);
 
@@ -783,8 +871,12 @@ service_destroy(service_t *t, int delconf)
 
   bouquet_destroy_by_service(t, delconf);
 
-  while ((ilm = LIST_FIRST(&t->s_channels)))
+  while ((ilm = LIST_FIRST(&t->s_channels))) {
+    ch = (channel_t *)ilm->ilm_in2;
     idnode_list_unlink(ilm, delconf ? t : NULL);
+    if (delconf)
+      channel_variant_services_changed(ch);
+  }
 
   idnode_unlink(&t->s_id);
 
@@ -1550,6 +1642,7 @@ service_source_info_free(struct source_info *si)
   free(si->si_provider);
   free(si->si_service);
   free(si->si_satpos);
+  free(si->si_variant);
 }
 
 
@@ -1565,6 +1658,7 @@ service_source_info_copy(source_info_t *dst, const source_info_t *src)
   COPY(provider);
   COPY(service);
   COPY(satpos);
+  COPY(variant);
 #undef COPY
 }
 

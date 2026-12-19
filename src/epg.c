@@ -753,6 +753,11 @@ static epg_broadcast_t *_epg_channel_add_broadcast
   return ret;
 }// END _epg_channel_add_broadcast
 
+void epg_channel_remove_broadcast ( channel_t *ch, epg_broadcast_t *ebc )
+{
+  _epg_channel_rem_broadcast(ch, ebc, NULL);
+}
+
 void epg_channel_unlink ( channel_t *ch )
 {
   epg_broadcast_t *ebc;

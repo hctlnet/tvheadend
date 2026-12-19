@@ -22,6 +22,7 @@
 #include "access.h"
 #include "api.h"
 #include "epg.h"
+#include "epg_variants.h"
 #include "imagecache.h"
 #include "dvr/dvr.h"
 #include "lang_codes.h"
@@ -770,6 +771,43 @@ api_epg_load
   return 0;
 }
 
+/* The events of the regional variants that the default variant of their
+ * channel - whose schedule is the EPG of the channel - does not have: of one
+ * channel (uuid), or of all */
+static void
+api_epg_variant_channel(channel_t *ch, htsmsg_t *m)
+{
+  htsmsg_add_uuid(m, "channelUuid", &ch->ch_id.in_uuid);
+  htsmsg_add_str(m, "channelName", channel_get_name(ch, channel_blank_name));
+}
+
+static int
+api_epg_variants
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid = htsmsg_get_str(args, "channel");
+  char *lang = access_get_lang(perm, htsmsg_get_str(args, "lang"));
+  htsmsg_t *l = htsmsg_create_list();
+  channel_t *ch;
+
+  tvh_mutex_lock(&global_lock);
+  if (!strempty(uuid)) {
+    ch = channel_find_by_uuid(uuid);
+    if (ch && channel_access(ch, perm, 0))
+      epg_variant_events(ch, lang, l, api_epg_variant_channel);
+  } else {
+    CHANNEL_FOREACH(ch)
+      if (channel_access(ch, perm, 0))
+        epg_variant_events(ch, lang, l, api_epg_variant_channel);
+  }
+  tvh_mutex_unlock(&global_lock);
+  free(lang);
+
+  *resp = htsmsg_create_map();
+  htsmsg_add_msg(*resp, "entries", l);
+  return 0;
+}
+
 static int
 api_epg_content_type_list(access_t *perm, void *opaque, const char *op,
                           htsmsg_t *args, htsmsg_t **resp)
@@ -792,6 +830,7 @@ void api_epg_init ( void )
     { "epg/events/alternative", ACCESS_ANONYMOUS, api_epg_alternative, NULL },
     { "epg/events/related",     ACCESS_ANONYMOUS, api_epg_related, NULL },
     { "epg/events/load",        ACCESS_ANONYMOUS, api_epg_load, NULL },
+    { "epg/variants/list",      ACCESS_ANONYMOUS, api_epg_variants, NULL },
     { "epg/content_type/list",  ACCESS_ANONYMOUS, api_epg_content_type_list, NULL },
 
     { NULL },

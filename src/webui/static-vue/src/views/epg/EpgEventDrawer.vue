@@ -93,6 +93,7 @@ function onResizeHandleDblclick(): void {
 }
 
 import { iconUrl } from './epgGridShared'
+import EpgVariantEvents from './EpgVariantEvents.vue'
 import { fmtDate, fmtDateOnly } from '@/utils/formatTime'
 import { classifyRating, type RatingDisplay } from './epgClassification'
 import { categoriseCredits, type CreditsDisplay } from './epgCredits'
@@ -1002,6 +1003,18 @@ const flags = computed(() => {
           </div>
         </div>
       </details>
+
+      <!--
+        What the regional variants of the channel show instead,
+        nothing for a channel without them.
+      -->
+      <EpgVariantEvents
+        :channel-uuid="event.channelUuid"
+        :start="event.start"
+        :stop="event.stop"
+        :can-record="!!access.data?.dvr"
+        :config-uuid="selectedConfigUuid"
+      />
 
       <!--
         Description group — separate <details> so the user can

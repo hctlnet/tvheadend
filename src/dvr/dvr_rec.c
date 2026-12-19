@@ -24,6 +24,8 @@
 #include "streaming.h"
 #include "tcp.h"
 #include "dvr.h"
+#include "channel_variants.h"
+#include "epg_variants.h"
 #include "spawn.h"
 #include "service.h"
 #include "htsp_server.h"
@@ -65,6 +67,55 @@ dvr_spawn_fetch_artwork(dvr_entry_t *de)
            idnode_uuid_as_str(&de->de_id, ubuf),
            de->de_config->dvr_fetch_artwork_options);
   dvr_spawn_cmd(de, buf, NULL, 1);
+}
+
+/**
+ * The regional variant of the channel a recording is for. Another one may
+ * take its place only where it is known that all of them show the same over
+ * its time: what one variant shows alone would be another programme, and
+ * then the recording waits for the right one as it would for a channel
+ */
+static void
+dvr_rec_set_variant(profile_chain_t *prch, dvr_entry_t *de)
+{
+  channel_variant_how_t how;
+  const char *variant = channel_variant_resolve(de->de_channel, de->de_variant, &how);
+
+  profile_chain_set_variant(prch, de->de_channel, de->de_variant);
+  if (how == CHANNEL_VARIANT_NONE)
+    return;
+  if (how == CHANNEL_VARIANT_UNKNOWN)
+    tvhwarn(LS_DVR, "\"%s\" on \"%s\": the channel has no variant '%s', recording its default '%s'",
+            lang_str_get(de->de_title, NULL), DVR_CH_NAME(de), de->de_variant, variant);
+  prch->prch_variant_strict =
+    !epg_variant_shared(de->de_channel, dvr_entry_get_start_time(de, 0),
+                        dvr_entry_get_stop_time(de));
+  tvhdebug(LS_DVR, "\"%s\" on \"%s\": variant '%s'%s",
+           lang_str_get(de->de_title, NULL), DVR_CH_NAME(de), variant,
+           prch->prch_variant_strict ? " only" : ", or another one (all show the same)");
+}
+
+/**
+ * Which variant the recording is made of
+ */
+static void
+dvr_rec_variant_recorded(dvr_entry_t *de, const source_info_t *si)
+{
+  const char *wanted, *got;
+
+  if (de->de_channel == NULL ||
+      (wanted = channel_variant_resolve(de->de_channel, de->de_variant, NULL)) == NULL)
+    return;
+  /* (a service without a name is one of the default) */
+  got = strempty(si->si_variant) ? channel_variant_default(de->de_channel) : si->si_variant;
+  if (strcmp(got, wanted))
+    tvhwarn(LS_DVR, "\"%s\" on \"%s\": the variant '%s' cannot be had, recording '%s' "
+                    "(all variants show the same)",
+            lang_str_get(de->de_title, NULL), DVR_CH_NAME(de), wanted, got);
+  if (strcmp(de->de_variant_recorded ?: "", got)) {
+    free(de->de_variant_recorded);
+    de->de_variant_recorded = tvh_strdup(got);
+  }
 }
 
 /**
@@ -153,6 +204,7 @@ dvr_rec_subscribe(dvr_entry_t *de)
   pro = de->de_config->dvr_profile;
   prch = tvh_malloc(sizeof(*prch));
   profile_chain_init(prch, pro, de->de_channel, 1);
+  dvr_rec_set_variant(prch, de);
   prch->prch_dvbbuffer_full = 1;   /* instant zapping: the whole backlog */
   if (profile_chain_open(prch, &de->de_config->dvr_muxcnf, NULL, 0, 0)) {
     profile_chain_close(prch);
@@ -160,6 +212,7 @@ dvr_rec_subscribe(dvr_entry_t *de)
              profile_get_name(pro), channel_get_name(de->de_channel, channel_blank_name));
     pro = profile_find_by_name(NULL, NULL);
     profile_chain_init(prch, pro, de->de_channel, 1);
+    dvr_rec_set_variant(prch, de);
     prch->prch_dvbbuffer_full = 1;
     if (profile_chain_open(prch, &de->de_config->dvr_muxcnf, NULL, 0, 0)) {
       tvherror(LS_DVR, "unable to create channel streaming default chain '%s' for '%s'",
@@ -1455,6 +1508,8 @@ dvr_rec_start(dvr_entry_t *de, const streaming_start_t *ss)
       goto _err;
     }
   }
+
+  dvr_rec_variant_recorded(de, si);
 
   tvhinfo(LS_DVR, "%s from "
 	 "adapter: \"%s\", "

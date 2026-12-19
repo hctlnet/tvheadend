@@ -32,6 +32,7 @@
 #include "channels.h"
 #include "epg.h"
 #include "epggrab.h"
+#include "epg_variants.h"
 #include "config.h"
 #include "memoryinfo.h"
 
@@ -61,6 +62,10 @@ _epgdb_v3_process( char **sect, htsmsg_t *m, epggrab_stats_t *stats )
   /* Broadcasts */
   } else if ( !strcmp(*sect, "broadcasts") ) {
     if (epg_broadcast_deserialize(m, 1, &save)) stats->broadcasts.total++;
+
+  /* Events of the regional variants of the channels */
+  } else if ( !strcmp(*sect, "variants") ) {
+    epg_variant_deserialize(m);
 
   /* Global config */
   } else if ( !strcmp(*sect, "config") ) {
@@ -289,6 +294,11 @@ static int _epg_write ( sbuf_t *sb, htsmsg_t *m )
   return ret;
 }
 
+static int _epg_write_variant ( void *aux, htsmsg_t *m )
+{
+  return _epg_write(aux, m);
+}
+
 static int _epg_write_sect ( sbuf_t *sb, const char *sect )
 {
   htsmsg_t *m = htsmsg_create_map();
@@ -382,6 +392,9 @@ void epg_save ( void )
       stats.broadcasts.total++;
     }
   }
+  if ( _epg_write_sect(sb, "variants") ) goto error;
+  CHANNEL_FOREACH(ch)
+    if (epg_variant_serialize(ch, _epg_write_variant, sb)) goto error;
 
   tasklet_arm_alloc(epg_save_tsk_callback, sb);
 

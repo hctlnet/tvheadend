@@ -385,6 +385,7 @@ struct source_info {
   char *si_mux;
   char *si_provider;
   char *si_service;
+  char *si_variant;    /* the regional variant of its channel */
   int   si_type;
   uint16_t si_tsid;
   uint16_t si_onid;

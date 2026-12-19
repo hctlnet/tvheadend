@@ -75,6 +75,11 @@ typedef struct channel
   gtimer_t              ch_epg_timer_current;
   uint32_t              ch_epg_limit;
 
+  /* Regional variants (channel_variants.c, epg_variants.c) */
+  char                 *ch_variant;                /* the default, as set */
+  char                 *ch_variant_active;         /* the default in use */
+  struct epg_variants  *ch_epg_variants;           /* what each of them sends */
+
   int                   ch_epgauto;
   idnode_list_head_t    ch_epggrab;                /* 1 = epggrab channel, 2 = channel */
 

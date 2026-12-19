@@ -53,6 +53,7 @@ import BooleanCell from '@/components/BooleanCell.vue'
 import EnumNameCell from '@/components/EnumNameCell.vue'
 import EditableTagChipCell from '@/components/EditableTagChipCell.vue'
 import ChannelManageDrawer from './ChannelManageDrawer.vue'
+import ChannelVariantsDialog from './ChannelVariantsDialog.vue'
 import type { ColumnDef } from '@/types/column'
 import type { BaseRow } from '@/types/grid'
 import type { ActionDef } from '@/types/action'
@@ -209,6 +210,14 @@ const cols: ColumnDef[] = [
     pickerTitle: t('Tags'),
   },
   {
+    /* The regional variant played unless the client asks for another one;
+     * empty: the first of the channel's. */
+    field: 'variant',
+    sortable: true,
+    filterType: 'string',
+    width: 160,
+  },
+  {
     /* `bouquet` is read-only and auto-populated when the
      * channel was created via the bouquet mapper. Resolves to
      * the bouquet's display name via the standard class-based
@@ -263,6 +272,8 @@ const editList = ref('')
  * `mapsel: service_mapper_none`, `chconf.js:163-165`). */
 const mapperOpen = ref(false)
 const mapperAll = ref(false)
+/* Regional variants dialog: services of one programme as one channel */
+const variantsOpen = ref(false)
 
 const {
   editingUuid,
@@ -410,11 +421,13 @@ function buildActions(selection: BaseRow[], clearSelection: () => void): ActionD
     onClick: () => onResetIcon(selection, clearSelection),
   }
   /* Map services — parent submenu mirroring Classic's
-   * `chconf.js:133-168` shape. Three children:
+   * `chconf.js:133-168` shape, and the regional variants:
    *   - Map all services : open the mapper dialog with every
    *                        service preselected. Always enabled.
    *   - Map services… : open the mapper dialog and let the user
    *                     pick services to map. Always enabled.
+   *   - Regional variants… : open the dialog that makes one channel
+   *                          of services with the same programme.
    *   - Detach from bouquet : POST `api/bouquet/detach` with the
    *                           selected channel uuids; gated on
    *                           ≥1 row + not in-flight. */
@@ -434,6 +447,14 @@ function buildActions(selection: BaseRow[], clearSelection: () => void): ActionD
         label: t('Map services…'),
         tooltip: t('Open the Service Mapper to add channels from services'),
         onClick: () => onMapServices(false),
+      },
+      {
+        id: 'map-services-variants',
+        label: t('Regional variants…'),
+        tooltip: t('Make one channel of services that differ only in regional windows'),
+        onClick: () => {
+          variantsOpen.value = true
+        },
       },
       {
         id: 'map-services-detach',
@@ -556,6 +577,7 @@ watch(
     </template>
   </IdnodeGrid>
   <ChannelManageDrawer v-model:visible="manageDrawerVisible" />
+  <ChannelVariantsDialog v-model:visible="variantsOpen" />
   <IdnodeEditor
     :uuid="editingUuid"
     :uuids="editingUuids"

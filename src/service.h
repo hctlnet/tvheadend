@@ -204,6 +204,7 @@ typedef struct service {
   int s_prio;
   int s_type_user;
   int s_pts_shift; // in ms (may be negative)
+  char *s_variant; // regional variant of its channel (channel_variants.h)
 
   LIST_ENTRY(service) s_active_link;
 

@@ -262,6 +262,8 @@ SRCS-1 = \
 	src/esstream.c \
 	src/streaming.c \
 	src/channels.c \
+	src/channel_variants.c \
+	src/epg_variants.c \
 	src/subscriptions.c \
 	src/service.c \
 	src/htsp_server.c \

@@ -1043,6 +1043,9 @@ mpegts_service_setsourceinfo(service_t *t, source_info_t *si)
   if(s->s_dvb_svcname != NULL)
     si->si_service = tvh_strdup(s->s_dvb_svcname);
 
+  if(!strempty(s->s_variant))
+    si->si_variant = tvh_strdup(s->s_variant);
+
 #if ENABLE_MPEGTS_DVB
  if(m->mm_network != NULL && m->mm_network->mn_satpos != INT_MAX) {
     dvb_sat_position_to_str(m->mm_network->mn_satpos, buf, sizeof(buf));
