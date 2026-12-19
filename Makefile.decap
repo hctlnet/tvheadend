@@ -206,6 +206,9 @@ $(LIB_ROOT)/$(LIBDVBDAB)/.tvh_build: \
 
 #
 # tvh-decap: the library tvheadend links, and its plugins
+# (built anew when a library of theirs is: its Makefile, as that of
+# tvh-decap-air, does not know that the static libraries in the plugins
+# are others)
 #
 
 ifeq ($(CONFIG_LIBDVBCSA_STATIC),yes)
@@ -221,6 +224,7 @@ $(LIB_ROOT)/$(TVHDECAP)/.tvh_build: \
 		$(LIB_ROOT)/$(LIBDVBDAB)/.tvh_build \
 		$(TVHDECAP_DEPS) \
 		$(LIB_ROOT)/$(TVHDECAP)/.tvh_download
+	@rm -rf $(LIB_ROOT)/$(TVHDECAP)/build
 	$(PKGCONF_ENV) $(MAKE) -C $(LIB_ROOT)/$(TVHDECAP) CC="$(CC)" \
 		PREFIX=$(EPREFIX) PLUGINDIR=$(PLUGINS_OUT) EXTDIR=$(EXTDIR) \
 		DVBDAB=$(EPREFIX) CSA_PREFIX=$(CSA_PREFIX) install
@@ -239,6 +243,7 @@ $(LIB_ROOT)/$(DECAPAIR)/.tvh_build: \
 		$(LIB_ROOT)/$(TVHDECAP)/.tvh_build \
 		$(LIB_ROOT)/$(FFMPEG)/.tvh_build \
 		$(LIB_ROOT)/$(DECAPAIR)/.tvh_download
+	@rm -rf $(LIB_ROOT)/$(DECAPAIR)/build
 	$(PKGCONF_ENV) $(MAKE) -C $(LIB_ROOT)/$(DECAPAIR) CXX="$(CXX)" \
 		AV_LIBS="$$($(PKGCONF_ENV) $(PKG_CONFIG) --static --libs libavcodec libavutil)" \
 		build/air.so

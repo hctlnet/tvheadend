@@ -999,7 +999,7 @@ endif
 ${BUILDDIR}/libdecap_stamp: ${BUILDDIR}/decap/build/.tvh_built
 	@touch $@
 
-${BUILDDIR}/decap/build/.tvh_built: Makefile.decap
+${BUILDDIR}/decap/build/.tvh_built: Makefile.decap Makefile.ffmpeg
 ifeq ($(CONFIG_PCLOUD_CACHE),yes)
 	$(MAKE) -f Makefile.decap libcacheget
 	$(MAKE) -f Makefile.decap build
