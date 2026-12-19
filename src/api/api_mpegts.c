@@ -351,20 +351,24 @@ api_mpegts_network_blindscan_stop
     return EINVAL;
   tvh_mutex_lock(&global_lock);
   if ((mn = mpegts_network_find(uuid)) != NULL)
-    linuxdvb_blindscan_stop(mn);
+    linuxdvb_blindscan_stop(mn, htsmsg_get_u32_or_default(args, "run", 0));
   tvh_mutex_unlock(&global_lock);
   return mn ? 0 : ENOENT;
 }
 
 /* the live view of a network: starts it, or takes the window and keeps it
  * on (the page asks every few seconds); with "lock" (a carrier's freq and
- * sr, freq 0 none) the second tuner. Why it did not go: in the answer */
+ * sr, freq 0 none) the second tuner. The answer: whether it runs
+ * ("started") and which run it is (its messages have it), else why not
+ * ("error"; "ending": the one before has not ended yet, ask again);
+ * "lock_error": it runs, the second tuner does not */
 static int
 api_mpegts_network_blindscan_live
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
 {
   mpegts_network_t *mn;
-  const char *uuid, *err = NULL;
+  linuxdvb_live_run_t run;
+  const char *uuid, *err = NULL, *lock_err = NULL;
   int r;
 
   if (!(uuid = htsmsg_get_str(args, "uuid")))
@@ -376,15 +380,21 @@ api_mpegts_network_blindscan_live
   }
   r = linuxdvb_blindscan_live(mn, htsmsg_get_u32_or_default(args, "freq", 0),
                               htsmsg_get_u32_or_default(args, "span", 0),
-                              htsmsg_get_str(args, "pol"), &err);
+                              htsmsg_get_str(args, "pol"), &run, &err);
   if (r == 0 && htsmsg_get_str(args, "lock") != NULL)
-    r = linuxdvb_blindscan_live_lock(mn, htsmsg_get_u32_or_default(args, "lock_freq", 0),
-                                     htsmsg_get_u32_or_default(args, "lock_sr", 0), &err);
+    linuxdvb_blindscan_live_lock(mn, htsmsg_get_u32_or_default(args, "lock_freq", 0),
+                                 htsmsg_get_u32_or_default(args, "lock_sr", 0), &lock_err);
   tvh_mutex_unlock(&global_lock);
   *resp = htsmsg_create_map();
   htsmsg_add_bool(*resp, "started", r == 0);
+  if (r == 0)
+    htsmsg_add_u32(*resp, "run", run.id);
+  else if (r == EINPROGRESS)
+    htsmsg_add_bool(*resp, "ending", 1);
   if (err)
     htsmsg_add_str(*resp, "error", err);
+  if (lock_err)
+    htsmsg_add_str(*resp, "lock_error", lock_err);
   return 0;
 }
 

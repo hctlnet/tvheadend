@@ -789,6 +789,8 @@ export interface LiveLock {
  * cancelled, with why) */
 export interface LiveSweep {
   uuid: string
+  /* the run it is of (the answer to the start has it) */
+  run?: number
   state: string
   frontend?: string
   center?: number

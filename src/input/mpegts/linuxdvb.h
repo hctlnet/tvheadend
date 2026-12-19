@@ -39,7 +39,8 @@ void linuxdvb_satconf_network_delete ( struct mpegts_network *mn, int delconf );
 int linuxdvb_blindscan_start
   ( struct mpegts_network *mn, const char *pols, uint32_t start, uint32_t end,
     int lock_snr, const char **err );
-void linuxdvb_blindscan_stop ( struct mpegts_network *mn );
+/* run: only that live view (linuxdvb_live_run_t), 0 whatever runs */
+void linuxdvb_blindscan_stop ( struct mpegts_network *mn, uint32_t run );
 /* the live view of a DVB-S network (global_lock), to point a dish by hand:
  * the spectrum of one window (freq, span: kHz; pol "H" or "V") again and
  * again on a free Neumo tuner, each sweep a message "blindscan_live"; the
@@ -48,10 +49,14 @@ void linuxdvb_blindscan_stop ( struct mpegts_network *mn );
  * not asked for 15 s (linuxdvb_blindscan_stop ends it at once). _lock: a
  * second tuner of the RF input locks to the carrier at freq (symbol rate
  * sr) and tells C/N and level with each sweep; freq 0 no more. 0, or an
- * error (*err says why) */
+ * error (*err says why); EINPROGRESS: the one before was stopped and has
+ * not ended yet - ask again shortly */
+typedef struct linuxdvb_live_run {
+  uint32_t id;      /* of this live view ("run" of its messages) */
+} linuxdvb_live_run_t;
 int linuxdvb_blindscan_live
   ( struct mpegts_network *mn, uint32_t freq, uint32_t span, const char *pol,
-    const char **err );
+    linuxdvb_live_run_t *run, const char **err );
 int linuxdvb_blindscan_live_lock
   ( struct mpegts_network *mn, uint32_t freq, uint32_t sr, const char **err );
 /* the network is deleted: its blindscan ends, its result goes */

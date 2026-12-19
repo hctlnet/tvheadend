@@ -1296,7 +1296,7 @@ const header = computed(() => t('Blindscan: {0}', props.networkName))
       :freq-mhz="liveAt.freqMhz"
       :pol="liveAt.pol"
       :sr-hz="liveAt.srHz"
-      :reference="result?.pols?.[liveAt.pol] ?? null"
+      :references="result?.pols ?? null"
       @close="liveAt = null"
     />
 

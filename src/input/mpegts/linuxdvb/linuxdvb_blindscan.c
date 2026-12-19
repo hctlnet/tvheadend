@@ -174,6 +174,7 @@ lb_live_notify_end ( linuxdvb_blindscan_t *lb )
   htsmsg_t *m = htsmsg_create_map();
 
   htsmsg_add_str(m, "uuid", lb->lb_network);
+  htsmsg_add_u32(m, "run", lb->lb_id);
   htsmsg_add_str(m, "state", lb_state_str[lb->lb_state]);
   if (lb->lb_error[0])
     htsmsg_add_str(m, "error", lb->lb_error);
@@ -971,6 +972,7 @@ lb_live_send ( linuxdvb_blindscan_t *lb, uint32_t freq, uint32_t span, char pol,
     htsmsg_add_s32(ll, NULL, mx / 10);
   }
   htsmsg_add_str(m, "uuid", lb->lb_network);
+  htsmsg_add_u32(m, "run", lb->lb_id);
   htsmsg_add_str(m, "state", "running");
   htsmsg_add_str(m, "frontend", lb->lb_name);
   htsmsg_add_u32(m, "center", freq);
@@ -1315,23 +1317,32 @@ lb_in_the_way
  * in its way) used only for what weighs less than a user scan - an EPG
  * grab, a background scan, a mux kept warm - counts as free and is emptied
  * for it; a really free one is taken first. Without this the blindscan of
- * a tour found the tuners busy with the EPG grab of the very network */
+ * a tour found the tuners busy with the EPG grab of the very network.
+ *
+ * live: for the live view, which takes no element behind Unicable (its
+ * second tuner would need a user band of its own) */
 static linuxdvb_frontend_t *
-lb_frontend ( mpegts_network_t *mn, linuxdvb_satconf_ele_t **lsep, const char **err )
+lb_frontend
+  ( mpegts_network_t *mn, int live, linuxdvb_satconf_ele_t **lsep, const char **err )
 {
   tvh_hardware_t *th, *th2;
   linuxdvb_adapter_t *la, *la2;
   linuxdvb_frontend_t *lfe, *lfe2, *best = NULL;
   linuxdvb_satconf_ele_t *lse, *best_lse = NULL;
-  int found = 0, w, w2, best_w = 0;
+  int found = 0, unicable = 0, w, w2, best_w = 0;
 
   LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
     if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_neumo_supported || !lfe->mi_enabled ||
         lfe->lfe_satconf == NULL)
       continue;
     TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link)
-      if (lse->lse_enabled && idnode_set_exists(lse->lse_networks, &mn->mn_id))
+      if (lse->lse_enabled && idnode_set_exists(lse->lse_networks, &mn->mn_id)) {
+        if (live && lse->lse_en50494) {
+          unicable = 1;
+          continue;
+        }
         break;
+      }
     if (lse == NULL)
       continue;
     found = 1;
@@ -1366,6 +1377,7 @@ lb_frontend ( mpegts_network_t *mn, linuxdvb_satconf_ele_t **lsep, const char **
   }
   if (best == NULL) {
     *err = found ? "all tuners for this network are busy (or their RF input is)"
+                 : unicable ? "not through Unicable: the second tuner would need a user band of its own"
                  : "no Neumo DVB-S tuner has this network";
     return NULL;
   }
@@ -1387,6 +1399,26 @@ lb_frontend ( mpegts_network_t *mn, linuxdvb_satconf_ele_t **lsep, const char **
   }
   *lsep = best_lse;
   return best;
+}
+
+/* a blindscan or live view of the network with the tuner, through the
+ * element (not in the list yet) */
+static linuxdvb_blindscan_t *
+lb_create ( mpegts_network_t *mn, linuxdvb_frontend_t *lfe, linuxdvb_satconf_ele_t *lse )
+{
+  linuxdvb_blindscan_t *lb = calloc(1, sizeof(*lb));
+
+  lb->lb_id = ++linuxdvb_blindscan_id;
+  idnode_uuid_as_str(&mn->mn_id, lb->lb_network);
+  lfe->mi_display_name((mpegts_input_t *)lfe, lb->lb_name, sizeof(lb->lb_name));
+  lb->lb_lfe = lfe;
+  lb->lb_spectrum_wait = MINMAX((int)lfe->lfe_spectrum_wait, 5, 3600);
+  lb->lb_lse = lse;
+  idnode_uuid_as_str(&lse->lse_id, lb->lb_lse_uuid);
+  lb->lb_unicable = lse->lse_en50494 != NULL;
+  tvh_mutex_init(&lb->lb_lock, NULL);
+  lb->lb_state = LB_RUNNING;
+  return lb;
 }
 
 int
@@ -1420,21 +1452,13 @@ linuxdvb_blindscan_start
     *err = "the range (kHz) must be within 1 to 30 GHz, start below end, 3 GHz at most";
     return EINVAL;
   }
-  if ((lfe = lb_frontend(mn, &lse, err)) == NULL)
+  if ((lfe = lb_frontend(mn, 0, &lse, err)) == NULL)
     return EBUSY;
   if (linuxdvb_frontend_blindscan_open(lfe)) {
     *err = "the tuner's device does not open";
     return EIO;
   }
-  lb = calloc(1, sizeof(*lb));
-  lb->lb_id = ++linuxdvb_blindscan_id;
-  strlcpy(lb->lb_network, uuid, sizeof(lb->lb_network));
-  lfe->mi_display_name((mpegts_input_t *)lfe, lb->lb_name, sizeof(lb->lb_name));
-  lb->lb_lfe = lfe;
-  lb->lb_spectrum_wait = MINMAX((int)lfe->lfe_spectrum_wait, 5, 3600);
-  lb->lb_lse = lse;
-  idnode_uuid_as_str(&lse->lse_id, lb->lb_lse_uuid);
-  lb->lb_unicable = lse->lse_en50494 != NULL;
+  lb = lb_create(mn, lfe, lse);
   for (i = 0; pols && *pols && i < 2; pols++)
     if ((*pols == 'H' || *pols == 'V') && !strchr(lb->lb_pols, *pols))
       lb->lb_pols[i++] = *pols;
@@ -1443,8 +1467,6 @@ linuxdvb_blindscan_start
   lb->lb_lock_snr = lock_snr;
   lb->lb_start = start;
   lb->lb_end = end;
-  tvh_mutex_init(&lb->lb_lock, NULL);
-  lb->lb_state = LB_RUNNING;
   LIST_INSERT_HEAD(&linuxdvb_blindscans, lb, lb_link);
   /* reserved: no tuning, the device stays open; a DiSEqC path keeps the RF
    * input, idle tuners holding it give it up */
@@ -1497,7 +1519,7 @@ lb_lock_frontend ( linuxdvb_blindscan_t *lb, const char **err )
 int
 linuxdvb_blindscan_live
   ( mpegts_network_t *mn, uint32_t freq, uint32_t span, const char *pol,
-    const char **err )
+    linuxdvb_live_run_t *run, const char **err )
 {
   linuxdvb_blindscan_t *lb;
   linuxdvb_frontend_t *lfe;
@@ -1507,6 +1529,7 @@ linuxdvb_blindscan_live
 
   lock_assert(&global_lock);
   *err = NULL;
+  memset(run, 0, sizeof(*run));
   if (!idnode_is_instance(&mn->mn_id, &dvb_network_dvbs_class)) {
     *err = "not a DVB-S network";
     return EINVAL;
@@ -1524,6 +1547,13 @@ linuxdvb_blindscan_live
     }
     /* running: the window, and it goes on */
     tvh_mutex_lock(&lb->lb_lock);
+    if (lb->lb_lfe != NULL && lb->lb_state == LB_RUNNING && atomic_get(&lb->lb_cancel)) {
+      /* (stopped, the sweep it is in is not over: not this one again, and
+       * no waiting for it here, a wide sweep takes seconds) */
+      tvh_mutex_unlock(&lb->lb_lock);
+      *err = "the live view before has not ended yet";
+      return EINPROGRESS;
+    }
     if (lb->lb_lfe != NULL && lb->lb_state == LB_RUNNING) {
       if (lb->lb_live_freq != freq || lb->lb_live_span != span || lb->lb_live_pol != pol[0]) {
         lb->lb_live_freq = freq;
@@ -1535,29 +1565,20 @@ linuxdvb_blindscan_live
       running = 1;
     }
     tvh_mutex_unlock(&lb->lb_lock);
-    if (running)
+    if (running) {
+      run->id = lb->lb_id;
       return 0;
+    }
     /* (ended, its end has not come yet: it is the one waited for here) */
     lb_destroy(lb);
   }
-  if ((lfe = lb_frontend(mn, &lse, err)) == NULL)
+  if ((lfe = lb_frontend(mn, 1, &lse, err)) == NULL)
     return EBUSY;
-  if (lse->lse_en50494) {
-    *err = "not through Unicable: the second tuner would need a user band of its own";
-    return EINVAL;
-  }
   if (linuxdvb_frontend_blindscan_open(lfe)) {
     *err = "the tuner's device does not open";
     return EIO;
   }
-  lb = calloc(1, sizeof(*lb));
-  lb->lb_id = ++linuxdvb_blindscan_id;
-  strlcpy(lb->lb_network, uuid, sizeof(lb->lb_network));
-  lfe->mi_display_name((mpegts_input_t *)lfe, lb->lb_name, sizeof(lb->lb_name));
-  lb->lb_lfe = lfe;
-  lb->lb_spectrum_wait = MINMAX((int)lfe->lfe_spectrum_wait, 5, 3600);
-  lb->lb_lse = lse;
-  idnode_uuid_as_str(&lse->lse_id, lb->lb_lse_uuid);
+  lb = lb_create(mn, lfe, lse);
   lb->lb_live = 1;
   lb->lb_lock_snr = -1;
   lb->lb_pols[0] = pol[0];
@@ -1568,8 +1589,6 @@ linuxdvb_blindscan_live
   lb->lb_live_pol = pol[0];
   lb->lb_live_gen = 1;
   lb->lb_live_seen = mclk();
-  tvh_mutex_init(&lb->lb_lock, NULL);
-  lb->lb_state = LB_RUNNING;
   LIST_INSERT_HEAD(&linuxdvb_blindscans, lb, lb_link);
   /* reserved as for a blindscan (the RF input alone); the dish stays */
   lfe->lfe_blindscan = lb;
@@ -1584,6 +1603,7 @@ linuxdvb_blindscan_live
     *err = "the thread of the live view could not be started";
     return EAGAIN;
   }
+  run->id = lb->lb_id;
   return 0;
 }
 
@@ -1639,13 +1659,14 @@ linuxdvb_blindscan_live_lock
 }
 
 void
-linuxdvb_blindscan_stop ( mpegts_network_t *mn )
+linuxdvb_blindscan_stop ( mpegts_network_t *mn, uint32_t run )
 {
   linuxdvb_blindscan_t *lb;
   char uuid[UUID_HEX_SIZE];
 
   lock_assert(&global_lock);
-  if ((lb = lb_find(idnode_uuid_as_str(&mn->mn_id, uuid))) != NULL)
+  if ((lb = lb_find(idnode_uuid_as_str(&mn->mn_id, uuid))) != NULL &&
+      (run == 0 || run == lb->lb_id))
     atomic_set(&lb->lb_cancel, 1);
 }
 

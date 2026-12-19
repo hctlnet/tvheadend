@@ -11,8 +11,9 @@
  * stands is not known to the server afterwards (the next tune sends it to
  * its position). A second tuner of the RF input may lock to a carrier of
  * the window meanwhile and tell its C/N and level with each sweep. The
- * server ends the view when the page has not asked for it for 15 s: the
- * page asks every 5 s while it runs, and stops it when it closes.
+ * server ends the view when the page has not asked for it for 15 s
+ * (useBlindscanLive asks while it runs), and the page stops it when it
+ * closes.
  *
  * Levels are the driver's (dB, not calibrated); "above the floor" is above
  * the noise floor of the network's last blindscan at the window, else above
@@ -21,10 +22,7 @@
 
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import Button from 'primevue/button'
-import { apiCall } from '@/api/client'
-import { cometClient } from '@/api/comet'
 import { useI18n } from '@/composables/useI18n'
-import { apiErrorMessage } from '@/utils/apiErrorMessage'
 import {
   bandMean,
   esn0FromAbove,
@@ -39,6 +37,7 @@ import {
   type LiveSweep,
   type Pol,
 } from './blindscan'
+import { useBlindscanLive } from './useBlindscanLive'
 
 const { t } = useI18n()
 
@@ -49,15 +48,15 @@ interface Props {
   pol: Pol
   /* the symbol rate of the carrier there (symbols/s), 0 none known */
   srHz: number
-  /* the polarisation of the network's last blindscan (levels and floor in
-   * 0.01 dB of the driver), drawn grey for comparison */
-  reference: BlindscanPol | null
+  /* the polarisations of the network's last blindscan (levels and floor in
+   * 0.01 dB of the driver): the one of the window is drawn grey for
+   * comparison */
+  references: Partial<Record<Pol, BlindscanPol>> | null
 }
 const props = defineProps<Props>()
 const emit = defineEmits<{ close: [] }>()
 
 const SPANS = [10, 20, 40, 60, 100, 200]
-const PING_MS = 5000
 const BUCKETS = 500
 
 /* a window a bit wider than the carrier when the last blindscan tells the
@@ -69,11 +68,10 @@ function spanFor(srHz: number, floorKnown: boolean): number {
 }
 
 const centerMhz = ref(Number(props.freqMhz.toFixed(3)))
-const spanMhz = ref(props.srHz ? spanFor(props.srHz, !!props.reference?.floor?.length) : 20)
+const spanMhz = ref(
+  props.srHz ? spanFor(props.srHz, !!props.references?.[props.pol]?.floor?.length) : 20
+)
 const pol = ref<Pol>(props.pol)
-const running = ref(false)
-const status = ref('')
-const failed = ref(false)
 const sweep = shallowRef<LiveSweep | null>(null)
 const hold = shallowRef<number[] | null>(null)
 const showHold = ref(true)
@@ -83,21 +81,9 @@ const lock = shallowRef<LiveLock | null>(null)
 const lockSrK = ref(props.srHz ? Math.round(props.srHz / 1000) : 27500)
 const lockFreqMhz = ref(Number(props.freqMhz.toFixed(3)))
 const bestCnr = ref<number | null>(null)
-let pingTimer: number | undefined
-let askTimer: number | undefined
-let disposed = false
 
 const lo = computed(() => (centerMhz.value - spanMhz.value / 2) * 1000)
 const hi = computed(() => (centerMhz.value + spanMhz.value / 2) * 1000)
-
-function windowArgs() {
-  return {
-    uuid: props.networkUuid,
-    freq: Math.round(centerMhz.value * 1000),
-    span: Math.round(spanMhz.value * 1000),
-    pol: pol.value,
-  }
-}
 
 const windowProblem = computed(() => {
   const c = centerMhz.value as unknown
@@ -106,66 +92,32 @@ const windowProblem = computed(() => {
   return ''
 })
 
-async function ask(extra: Record<string, unknown> = {}): Promise<boolean> {
-  if (windowProblem.value) return false
-  try {
-    const r = await apiCall<{ started?: boolean; error?: string }>(
-      'mpegts/network/blindscan_live',
-      {
-        ...windowArgs(),
-        ...extra,
-      }
-    )
-    if (disposed) return false
-    if (!r.started) {
-      failed.value = true
-      status.value = r.error ?? t('The live view did not start')
-      stopTimers()
-      running.value = false
-      return false
-    }
-    return true
-  } catch (e) {
-    if (disposed) return false
-    failed.value = true
-    status.value = `${t('The live view failed')}: ${apiErrorMessage(e)}`
-    return false
-  }
-}
+const { running, status, failed, lockError, ...live } = useBlindscanLive({
+  networkUuid: props.networkUuid,
+  window: () => ({ centerMhz: centerMhz.value, spanMhz: spanMhz.value, pol: pol.value }),
+  valid: () => !windowProblem.value,
+  onLock: (l) => {
+    lock.value = l
+    if (l?.state === 'locked' && typeof l.cnr === 'number')
+      bestCnr.value = bestCnr.value === null ? l.cnr : Math.max(bestCnr.value, l.cnr)
+  },
+  onSweep: (s) => {
+    sweep.value = s
+    hold.value = holdMerge(hold.value, s.freq ?? [], s.level ?? [], lo.value, hi.value, BUCKETS)
+    const a = above.value
+    if (a !== null) best.value = best.value === null ? a : Math.max(best.value, a)
+  },
+})
 
-function stopTimers() {
-  window.clearInterval(pingTimer)
-  window.clearTimeout(askTimer)
-  pingTimer = undefined
-}
-
-async function start() {
-  failed.value = false
-  status.value = t('Starting…')
+function start() {
   resetHold()
-  running.value = true
-  if (!(await ask())) return
-  window.clearInterval(pingTimer)
-  pingTimer = window.setInterval(() => void ask(), PING_MS)
+  void live.start()
 }
 
-async function stop() {
-  stopTimers()
-  if (!running.value) return
-  running.value = false
-  try {
-    await apiCall('mpegts/network/blindscan_stop', { uuid: props.networkUuid })
-  } catch {
-    /* (it ends by itself after 15 s) */
-  }
-}
-
-/* another window: asked for at once (a little later while typing) */
+/* another window */
 watch([centerMhz, spanMhz, pol], () => {
   resetHold()
-  if (!running.value) return
-  window.clearTimeout(askTimer)
-  askTimer = window.setTimeout(() => void ask(), 300)
+  live.windowChanged()
 })
 
 function resetHold() {
@@ -174,55 +126,12 @@ function resetHold() {
   bestCnr.value = null
 }
 
-async function lockOn() {
-  const f = Math.round(lockFreqMhz.value * 1000)
-  const sr = Math.round(lockSrK.value * 1000)
+function lockOn() {
   bestCnr.value = null
-  await ask({ lock: 1, lock_freq: f, lock_sr: sr })
+  void live.lockOn(Math.round(lockFreqMhz.value * 1000), Math.round(lockSrK.value * 1000))
 }
 
-async function lockOff() {
-  await ask({ lock: 1, lock_freq: 0 })
-  lock.value = null
-}
-
-const cometOff = cometClient.on('blindscan_live', (m) => {
-  const msg = m as unknown as LiveSweep
-  if (disposed || msg.uuid !== props.networkUuid) return
-  if (msg.state !== 'running') {
-    stopTimers()
-    running.value = false
-    failed.value = msg.state === 'failed'
-    status.value =
-      msg.state === 'cancelled'
-        ? t('Stopped')
-        : `${msg.state === 'failed' ? t('Failed') : t('Ended')}${msg.error ? `: ${msg.error}` : ''}`
-    return
-  }
-  if (!running.value) return
-  lock.value = msg.lock ?? null
-  const c = msg.lock?.cnr
-  if (msg.lock?.state === 'locked' && typeof c === 'number')
-    bestCnr.value = bestCnr.value === null ? c : Math.max(bestCnr.value, c)
-  if (!msg.freq || !msg.level) return
-  /* (a sweep of the window asked for before: not mixed in) */
-  if (
-    msg.center !== Math.round(centerMhz.value * 1000) ||
-    msg.span !== Math.round(spanMhz.value * 1000)
-  )
-    return
-  sweep.value = msg
-  status.value = t('{0} ms a sweep, {1}', String(msg.ms ?? ''), msg.frontend ?? '')
-  hold.value = holdMerge(hold.value, msg.freq, msg.level, lo.value, hi.value, BUCKETS)
-  const a = above.value
-  if (a !== null) best.value = best.value === null ? a : Math.max(best.value, a)
-})
-
-onBeforeUnmount(() => {
-  disposed = true
-  cometOff()
-  void stop()
-})
+onBeforeUnmount(live.dispose)
 
 /* ---- what a sweep says ---- */
 
@@ -230,9 +139,11 @@ const peak = computed(() => {
   const s = sweep.value
   return s?.freq && s.level ? livePeak(s.freq, s.level) : null
 })
+/* what the last blindscan took of this polarisation */
+const reference = computed(() => props.references?.[pol.value] ?? null)
 /* the noise floor: the last blindscan's at the middle, else the window's */
 const floorRef = computed(() => {
-  const r = props.reference
+  const r = reference.value
   if (!r?.floor_freq?.length || !r.floor?.length) return null
   return interpolate(r.floor_freq, r.floor, centerMhz.value * 1000)
 })
@@ -320,8 +231,8 @@ const holdPoints = computed(() => {
   )
 })
 const refPoints = computed(() => {
-  const r = props.reference
-  return r && r.freq && r.level && pol.value === props.pol ? line(r.freq, r.level) : ''
+  const r = reference.value
+  return r?.freq && r.level ? line(r.freq, r.level) : ''
 })
 const xTicks = computed(() => ticks(lo.value / 1000, hi.value / 1000, 8))
 const yTicks = computed(() => {
@@ -402,7 +313,7 @@ function db(v: number | null | undefined, unit = 'dB'): string {
         :title="windowProblem || undefined"
         @click="start"
       />
-      <Button v-else size="small" severity="secondary" :label="t('Stop')" @click="stop" />
+      <Button v-else size="small" severity="secondary" :label="t('Stop')" @click="live.stop" />
       <label class="bsl-check">
         <input v-model="showHold" type="checkbox" />
         {{ t('Max hold') }}
@@ -489,7 +400,7 @@ function db(v: number | null | undefined, unit = 'dB'): string {
         size="small"
         text
         :label="t('Lock off')"
-        @click="lockOff"
+        @click="live.lockOff"
       />
       <Button
         size="small"
@@ -497,6 +408,7 @@ function db(v: number | null | undefined, unit = 'dB'): string {
         :label="t('Middle of the window')"
         @click="lockFreqMhz = centerMhz"
       />
+      <span v-if="lockError" class="bsl-status--err">{{ lockError }}</span>
     </div>
 
     <svg
