@@ -215,7 +215,9 @@ mpegts_mux_tsid_check(mpegts_mux_t *mm, mpegts_table_t *mt, uint16_t tsid)
   }
   tvhdebug(mt->mt_subsys, "%s: %p: tsid %04X (%d)", mt->mt_name, mm, tsid, tsid);
   if (mm->mm_tsid != MPEGTS_TSID_NONE) {
-    if (mm->mm_tsid && mm->mm_tsid != tsid) {
+    /* (a TSID of zero that the mux may have is one like any other: a
+     * stream that tells another one now is a change too) */
+    if ((mm->mm_tsid || mpegts_mux_tsid_zero_ok(mm)) && mm->mm_tsid != tsid) {
       if (++mm->mm_tsid_checks > 12) {
         tvhwarn(mt->mt_subsys, "%s: %s: TSID change detected - old %04x (%d), new %04x (%d)",
                 mt->mt_name, mm->mm_nicename, mm->mm_tsid, mm->mm_tsid, tsid, tsid);
