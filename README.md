@@ -50,6 +50,7 @@ The stages of tvh-decap find:
 | GSE streams (GSE-HEM too), and IP in the MPE sections of a PID | the IP streams in them, as below |
 | a TS in UDP multicast: plain, in RTP, or behind a header of the sender | a sub-mux |
 | MPEG audio or AAC in RTP, with RDS from UECP | a sub-mux with a radio service, named by the SAP announcements of the sender where it has them |
+| H.264 and Opus in RTP, video and audio on ports of one multicast group | a sub-mux with one service, the audio as AAC-LC |
 | DAB ensembles as EDI, ETI-NA or TS NI | a sub-mux per ensemble, with its radio services and their logos; the RDS stream of a service has its dynamic label, its slideshow and its traffic announcements |
 | DVB-NIP (HLS or MPEG-DASH over FLUTE) | a sub-mux per service, with its name, logo and EIT schedule; the carriers its network information file describes become muxes, as those of a NIT do |
 | T2-MI | a sub-mux per PLP |
