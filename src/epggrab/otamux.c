@@ -381,11 +381,14 @@ epggrab_ota_start ( epggrab_ota_mux_t *om, mpegts_mux_t *mm )
                  sec2mono(epggrab_ota_timeout_get() + grace));
   mtimer_arm_rel(&om->om_data_timer, epggrab_ota_data_timeout_cb, om,
                  sec2mono(30 + grace)); /* 30 seconds to receive any EPG info */
+  /* (the handlers have a timer of their own: on the one above they would
+   * take the place of the check for data, and a mux without any EPG would
+   * hold its tuner for the whole timeout) */
   if (strempty(modname)) {
-    mtimer_arm_rel(&om->om_data_timer, epggrab_ota_handlers_timeout_cb, om,
+    mtimer_arm_rel(&om->om_handlers_timer, epggrab_ota_handlers_timeout_cb, om,
                    sec2mono(5 + grace));
   } else {
-    mtimer_disarm(&om->om_data_timer);
+    mtimer_disarm(&om->om_handlers_timer);
   }
   if (modname) {
     LIST_FOREACH(m, &epggrab_modules, link)
@@ -652,6 +655,10 @@ epggrab_ota_handlers_timeout_cb ( void *p )
   } else {
     mtimer_arm_rel(&om->om_handlers_timer, epggrab_ota_handlers_timeout2_cb,
                    om, sec2mono(20));
+    /* (the check for data gives the tables the handlers open then their 30
+     * seconds too) */
+    mtimer_arm_rel(&om->om_data_timer, epggrab_ota_data_timeout_cb,
+                   om, sec2mono(20 + 30));
   }
 }
 
