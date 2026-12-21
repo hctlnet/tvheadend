@@ -20,6 +20,7 @@
 #include "settings.h"
 #include "access.h"
 #include "bouquet.h"
+#include "channel_variants.h"
 #include "service.h"
 #include "channels.h"
 #include "service_mapper.h"
@@ -314,7 +315,9 @@ bouquet_map_channel(bouquet_t *bq, service_t *t)
   LIST_FOREACH(ilm, &t->s_channels, ilm_in1_link)
     if (((channel_t *)ilm->ilm_in2)->ch_bouquet == bq)
       break;
-  if (!ilm) {
+  /* (a region of a channel put together from several gets no channel of its
+   * own again, whatever bouquet that one came from) */
+  if (!ilm && (ch = channel_variant_channel(t)) == NULL) {
     sm_conf.encrypted = bq->bq_mapencrypted;
     sm_conf.merge_same_name = bq->bq_mapmergename;
     sm_conf.merge_same_name_fuzzy = bq->bq_mapmergefuzzy;
@@ -323,7 +326,7 @@ bouquet_map_channel(bouquet_t *bq, service_t *t)
     sm_conf.provider_tags = bq->bq_chtag_provider_tags;
     sm_conf.network_tags = bq->bq_chtag_network_tags;
     ch = service_mapper_process(&sm_conf, t, bq);
-  } else
+  } else if (ilm)
     ch = (channel_t *)ilm->ilm_in2;
   if (ch && bq->bq_chtag)
     if (channel_tag_map(bouquet_tag(bq, 1), ch, ch))
@@ -543,7 +546,7 @@ static void
 bouquet_unmap_channel(bouquet_t *bq, service_t *t)
 {
   idnode_list_mapping_t *ilm, *ilm_next, *ilm2;
-  int delchannel;
+  int delchannel, regions;
   channel_t *ch;
   service_t *chsvc;
 
@@ -558,9 +561,12 @@ bouquet_unmap_channel(bouquet_t *bq, service_t *t)
               t->s_nicename, bq->bq_name ?: "<unknown>");
 
       // are any other (maybe merged) services from the same bouquet mapped to this channel
+      // (or other regions of it, from wherever)
+      regions = channel_variant_default(ch) != NULL;
       LIST_FOREACH(ilm2, &ch->ch_services, ilm_in2_link) {
         chsvc = (service_t *)ilm2->ilm_in1;
-        if (&chsvc->s_id != &t->s_id && idnode_set_exists(bq->bq_services, &chsvc->s_id)) {
+        if (&chsvc->s_id != &t->s_id &&
+            (regions || idnode_set_exists(bq->bq_services, &chsvc->s_id))) {
           tvhdebug(LS_BOUQUET, "Service: %s is also linked to %s and was mapped from the same bouquet: %s",
                    chsvc->s_nicename, channel_get_name(ch, channel_blank_name),
                    bq->bq_name ?: "<unknown>");
@@ -574,6 +580,7 @@ bouquet_unmap_channel(bouquet_t *bq, service_t *t)
         tvhinfo(LS_BOUQUET, "Skipped deleting %s as other services are mapped from the same bouquet: %s",
                 channel_get_name(ch, channel_blank_name), bq->bq_name ?: "<unknown>");
         idnode_list_unlink(ilm, ch);
+        channel_variant_services_changed(ch);
       }
     }
     ilm = ilm_next;

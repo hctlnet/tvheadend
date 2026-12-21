@@ -20,6 +20,8 @@
 
 #include "tvheadend.h"
 #include "channels.h"
+#include "channel_variants.h"
+#include "epg_variants.h"
 #include "service.h"
 #include "epg.h"
 #include "epggrab.h"
@@ -986,6 +988,40 @@ running:
   return 0;
 }
 
+/*
+ * The event of a service that sends one of the variants of the channel: what
+ * _eit_process_event_one() puts into the schedule of a channel, as far as the
+ * list of the variants has it
+ */
+static void _eit_process_event_variant
+  ( epggrab_module_t *mod, channel_t *ch, const char *variant,
+    const eit_event_t *ev, const uint8_t *ptr, int local )
+{
+  const int short_target = ((eit_module_t *)mod)->short_target;
+  epg_variant_event_t vev;
+  const epg_genre_t *genre = ev->genre ? LIST_FIRST(ev->genre) : NULL;
+
+  memset(&vev, 0, sizeof(vev));
+  vev.eid   = ptr[0] << 8 | ptr[1];
+  vev.start = dvb_convert_date(&ptr[2], local);
+  vev.stop  = vev.start + bcdtoint(ptr[7] & 0xff) * 3600 +
+                          bcdtoint(ptr[8] & 0xff) * 60 +
+                          bcdtoint(ptr[9] & 0xff);
+  vev.genre       = genre ? genre->code : 0;
+  vev.age_rating  = ev->parental;
+  vev.title       = ev->title;
+  vev.description = ev->desc;
+  if (ev->subtitle)
+    vev.subtitle = ev->subtitle;
+  else if (short_target == 0 || short_target == 2)
+    vev.subtitle = ev->summary;
+  if (ev->summary &&
+      (short_target != 0 ||
+       (ev->subtitle && lang_str_compare(ev->summary, ev->subtitle))))
+    vev.summary = ev->summary;
+  epg_variant_event_store(ch, variant, mod, &vev);
+}
+
 static int _eit_process_event
   ( epggrab_module_t *mod, eit_data_t *ed,
     const uint8_t *ptr0, int len0,
@@ -995,6 +1031,7 @@ static int _eit_process_event
   idnode_list_mapping_t *ilm = NULL;
   mpegts_service_t *svc;
   channel_t *ch;
+  const char *variant;
   eit_event_t ev;
   const int tableid = ed->tableid;
   const int sect = ed->sect;
@@ -1089,6 +1126,13 @@ static int _eit_process_event
     LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link) {
       ch = (channel_t *)ilm->ilm_in2;
       if (!ch->ch_enabled || ch->ch_epg_parent) continue;
+      /* one of the regional variants of the channel: its own schedule; the
+       * one of the channel is that of the default variant */
+      if ((variant = channel_variant_of(ch, (service_t *)svc)) != NULL) {
+        _eit_process_event_variant(mod, ch, variant, &ev, ptr0, local);
+        if (strcmp(variant, channel_variant_default(ch)))
+          continue;
+      }
       if (_eit_process_event_one(mod, tableid, sect, svc, ch,
                                  &ev, ptr0, len0, local, save) < 0)
         break;

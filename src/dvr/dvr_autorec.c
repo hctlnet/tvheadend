@@ -22,6 +22,8 @@
 #include "settings.h"
 #include "string_list.h"
 #include "dvr.h"
+#include "channel_variants.h"
+#include "epg_variants.h"
 #include "epg.h"
 #include "htsp_server.h"
 
@@ -58,6 +60,55 @@ uint32_t dvr_autorec_get_max_sched_count(dvr_autorec_entry_t *dae)
   return max_count;
 }
 
+static int dvr_autorec_cmp_variant
+  (const dvr_autorec_entry_t *dae, const epg_broadcast_t *e);
+static int dvr_autorec_cmp_variant_event
+  (dvr_autorec_entry_t *dae, channel_t *ch, const epg_variant_event_t *ev);
+
+/*
+ * The disabled entries of an autorec that are for an event of a regional
+ * variant: they have no event of the schedule to be remembered by. Kept
+ * from dvr_autorec_purge_spawns() to their recreation in dvr_autorec_changed()
+ */
+typedef struct dvr_autorec_off {
+  channel_t *ch;
+  char      *variant;
+  time_t     start;
+} dvr_autorec_off_t;
+
+static dvr_autorec_off_t *autorec_off;
+static int autorec_off_count;
+
+static void
+dvr_autorec_off_add(const dvr_entry_t *de)
+{
+  autorec_off = tvh_realloc(autorec_off, (autorec_off_count + 1) * sizeof(*autorec_off));
+  autorec_off[autorec_off_count].ch = de->de_channel;
+  autorec_off[autorec_off_count].variant = tvh_strdup(de->de_variant);
+  autorec_off[autorec_off_count++].start = de->de_start;
+}
+
+static int
+dvr_autorec_off_find(const channel_t *ch, const char *variant, time_t start)
+{
+  int i;
+
+  for (i = 0; i < autorec_off_count; i++)
+    if (autorec_off[i].ch == ch && autorec_off[i].start == start &&
+        !strcmp(autorec_off[i].variant, variant))
+      return 1;
+  return 0;
+}
+
+static void
+dvr_autorec_off_clear(void)
+{
+  while (autorec_off_count > 0)
+    free(autorec_off[--autorec_off_count].variant);
+  free(autorec_off);
+  autorec_off = NULL;
+}
+
 /**
  * Unlink - and remove any unstarted
  */
@@ -73,6 +124,9 @@ dvr_autorec_purge_spawns(dvr_autorec_entry_t *dae, int del, int disabled)
     de->de_autorec = NULL;
     if (!del) continue;
     if (de->de_sched_state == DVR_SCHEDULED) {
+      if (disabled && !de->de_enabled && !de->de_bcast &&
+          de->de_channel && !strempty(de->de_variant))
+        dvr_autorec_off_add(de);
       if (disabled && !de->de_enabled && de->de_bcast) {
         if (i >= size - 1) {
           nbcast = realloc(bcast, (size + 16) * sizeof(epg_broadcast_t *));
@@ -110,11 +164,16 @@ dvr_autorec_entry_can_be_purged(const dvr_entry_t *de)
   if (de->de_sched_state != DVR_SCHEDULED)
     return 0;
 
-  /* No broadcast matched when entry was reloaded from dvr/log */
-  if (!de->de_bcast)
-    return 1;
+  /* No broadcast matched when entry was reloaded from dvr/log; one for an
+   * event of a regional variant has that event in its place */
+  if (!de->de_bcast) {
+    const epg_variant_event_t *ev = dvr_entry_variant_event(de);
+    return ev == NULL ||
+           !dvr_autorec_cmp_variant_event(de->de_autorec, de->de_channel, ev);
+  }
 
-  /* Confirm autorec still matches the broadcast */
+  /* Confirm autorec still matches the broadcast (whether the variant of
+   * the entry shows it too: dvr_variant_check()) */
   return !dvr_autorec_cmp(de->de_autorec, de->de_bcast);
 }
 
@@ -548,6 +607,7 @@ autorec_entry_destroy(dvr_autorec_entry_t *dae, int delconf)
   free(dae->dae_owner);
   free(dae->dae_creator);
   free(dae->dae_comment);
+  free(dae->dae_variant);
   free(dae->dae_cat1);
   free(dae->dae_cat2);
   free(dae->dae_cat3);
@@ -647,6 +707,13 @@ dvr_autorec_entry_class_channel_set(void *o, const void *v)
     return 1;
   }
   return 0;
+}
+
+static htsmsg_t *
+dvr_autorec_entry_class_variant_list(void *o, const char *lang)
+{
+  const dvr_autorec_entry_t *dae = o;
+  return channel_variant_enum(dae ? dae->dae_channel : NULL, lang);
 }
 
 static const void *
@@ -1492,6 +1559,16 @@ const idclass_t dvr_autorec_entry_class = {
       .desc     = N_("Free-form text field, enter whatever you like here."),
       .off      = offsetof(dvr_autorec_entry_t, dae_comment),
     },
+    {
+      .type     = PT_STR,
+      .id       = "variant",
+      .name     = N_("Regional variant"),
+      .desc     = N_("The regional variant of the channel to record "
+                     "(e.g. Tirol), or the default one of the channel."),
+      .off      = offsetof(dvr_autorec_entry_t, dae_variant),
+      .list     = dvr_autorec_entry_class_variant_list,
+      .opts     = PO_ADVANCED,
+    },
     {}
   }
 };
@@ -1561,6 +1638,155 @@ dvr_autorec_async_reschedule(void)
                  sec2mono(60));
 }
 
+/* An event of the schedule for an autorec of a regional variant: not where
+ * the variant shows something else */
+static int
+dvr_autorec_cmp_variant(const dvr_autorec_entry_t *dae, const epg_broadcast_t *e)
+{
+  return strempty(dae->dae_variant) ||
+         !epg_variant_replaced(e->channel,
+                               channel_variant_resolve(e->channel, dae->dae_variant, NULL),
+                               e->start);
+}
+
+/* Does the autorec want this event of a regional variant? It is not one of
+ * the schedule: compared as one */
+static int
+dvr_autorec_variant_cmp_create
+  (dvr_autorec_entry_t *dae, channel_t *ch, const char *variant,
+   const epg_variant_event_t *ev, int create)
+{
+  epg_broadcast_t e;
+  epg_genre_t *genre;
+  int r;
+
+  memset(&e, 0, sizeof(e));
+  e.channel     = ch;
+  e.start       = ev->start;
+  e.stop        = ev->stop;
+  e.dvb_eid     = ev->eid;
+  e.title       = ev->title;
+  e.subtitle    = ev->subtitle;
+  e.summary     = ev->summary;
+  e.description = ev->description;
+  e.age_rating  = ev->age_rating;
+  if (ev->genre)
+    epg_genre_list_add_by_eit(&e.genre, ev->genre);
+  r = dvr_autorec_cmp(dae, &e);
+  if (r && create)
+    dvr_entry_create_by_autorec(!dvr_autorec_off_find(ch, variant, ev->start),
+                                &e, dae, variant);
+  while ((genre = LIST_FIRST(&e.genre)) != NULL) {
+    LIST_REMOVE(genre, link);
+    free(genre);
+  }
+  return r;
+}
+
+static int
+dvr_autorec_cmp_variant_event
+  (dvr_autorec_entry_t *dae, channel_t *ch, const epg_variant_event_t *ev)
+{
+  return dvr_autorec_variant_cmp_create(dae, ch, NULL, ev, 0);
+}
+
+/* An event of a variant that the schedule does not have */
+static void
+dvr_autorec_variant_event
+  (channel_t *ch, const char *variant, const epg_variant_event_t *ev, void *aux)
+{
+  dvr_autorec_entry_t *dae = aux;
+
+  if (strempty(dae->dae_variant) ||
+      strcmp(variant, channel_variant_resolve(ch, dae->dae_variant, NULL) ?: ""))
+    return;
+  dvr_autorec_variant_cmp_create(dae, ch, variant, ev, 1);
+}
+
+void
+dvr_autorec_check_variant_event
+  (channel_t *ch, const char *variant, const epg_variant_event_t *ev)
+{
+  dvr_autorec_entry_t *dae;
+
+  if (!ch->ch_enabled)
+    return;
+  TAILQ_FOREACH(dae, &autorec_entries, dae_link)
+    dvr_autorec_variant_event(ch, variant, ev, dae);
+}
+
+/**
+ * What the variants of the channel show was changed. An autorec for a
+ * variant passes an event of the schedule while its variant shows something
+ * else: when the variant follows (the default one got the change first) the
+ * event is not seen again by itself
+ */
+void
+dvr_autorec_check_variants(channel_t *ch)
+{
+  dvr_autorec_entry_t *dae;
+  epg_broadcast_t *e;
+
+  if (!ch->ch_enabled)
+    return;
+  TAILQ_FOREACH(dae, &autorec_entries, dae_link) {
+    if (strempty(dae->dae_variant) || (dae->dae_channel && dae->dae_channel != ch))
+      continue;
+    /* (an entry of the rule that is for this time without the event takes it) */
+    RB_FOREACH(e, &ch->ch_epg_schedule, sched_link)
+      if (dvr_autorec_cmp(dae, e) && dvr_autorec_cmp_variant(dae, e))
+        dvr_entry_create_by_autorec(1, e, dae, NULL);
+  }
+}
+
+/**
+ * Variants of the channel were renamed: the autorecs of this channel; one of
+ * all channels only if no other channel has a variant of the old name
+ */
+void
+dvr_autorec_variant_renamed
+  (channel_t *ch, const char **from, const char **to, int count)
+{
+  dvr_autorec_entry_t *dae;
+  const char *s;
+
+  TAILQ_FOREACH(dae, &autorec_entries, dae_link) {
+    if ((dae->dae_channel && dae->dae_channel != ch) ||
+        (s = channel_variant_renamed_to(dae->dae_variant, from, to, count)) == NULL)
+      continue;
+    if (dae->dae_channel == NULL && channel_variant_name_used(dae->dae_variant))
+      continue;
+    free(dae->dae_variant);
+    dae->dae_variant = tvh_strdup(s);
+    idnode_changed(&dae->dae_id);
+  }
+}
+
+/**
+ * The services of the channel are variants of another one now
+ */
+void
+dvr_autorec_channel_merged
+  (channel_t *from, channel_t *to, const char *variant,
+   const char **old, const char **new, int count)
+{
+  dvr_autorec_entry_t *dae, *next;
+  const char *s;
+
+  for (dae = LIST_FIRST(&from->ch_autorecs); dae; dae = next) {
+    next = LIST_NEXT(dae, dae_channel_link);
+    s = channel_variant_renamed_to(dae->dae_variant, old, new, count) ?: variant;
+    LIST_REMOVE(dae, dae_channel_link);
+    dae->dae_channel = to;
+    LIST_INSERT_HEAD(&to->ch_autorecs, dae, dae_channel_link);
+    if (strcmp(dae->dae_variant ?: "", s ?: "")) {
+      free(dae->dae_variant);
+      dae->dae_variant = strempty(s) ? NULL : tvh_strdup(s);
+    }
+    idnode_changed(&dae->dae_id);
+  }
+}
+
 /**
  *
  */
@@ -1572,8 +1798,8 @@ dvr_autorec_check_event(epg_broadcast_t *e)
   if (e->channel && !e->channel->ch_enabled)
     return;
   TAILQ_FOREACH(dae, &autorec_entries, dae_link)
-    if(dvr_autorec_cmp(dae, e))
-      dvr_entry_create_by_autorec(1, e, dae);
+    if(dvr_autorec_cmp(dae, e) && dvr_autorec_cmp_variant(dae, e))
+      dvr_entry_create_by_autorec(1, e, dae, NULL);
   // Note: no longer updating event here as it will be done from EPG
   //       anyway
 }
@@ -1594,18 +1820,23 @@ dvr_autorec_changed(dvr_autorec_entry_t *dae, int purge)
   CHANNEL_FOREACH(ch) {
     if (!ch->ch_enabled) continue;
     RB_FOREACH(e, &ch->ch_epg_schedule, sched_link) {
-      if(dvr_autorec_cmp(dae, e)) {
+      if(dvr_autorec_cmp(dae, e) && dvr_autorec_cmp_variant(dae, e)) {
         enabled = 1;
         if (disabled) {
           for (p = disabled; *p && *p != e; p++);
           enabled = *p == NULL;
         }
-        dvr_entry_create_by_autorec(enabled, e, dae);
+        if (enabled && !strempty(dae->dae_variant))
+          enabled = !dvr_autorec_off_find(ch, dae->dae_variant, e->start);
+        dvr_entry_create_by_autorec(enabled, e, dae, NULL);
       }
     }
+    if (!strempty(dae->dae_variant))
+      epg_variant_foreach(ch, dvr_autorec_variant_event, dae);
   }
 
   free(disabled);
+  dvr_autorec_off_clear();
 }
 
 

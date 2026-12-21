@@ -25,6 +25,8 @@
 #include "epg.h"
 #include "epggrab.h"
 #include "channels.h"
+#include "channel_variants.h"
+#include "epg_variants.h"
 #include "access.h"
 #include "notify.h"
 #include "dvr/dvr.h"
@@ -83,6 +85,9 @@ channel_class_changed ( idnode_t *self )
     goto end;
 
   tvhdebug(LS_CHANNEL, "channel '%s' changed", channel_get_name(ch, channel_blank_name));
+
+  /* the services may be others now, or the default variant */
+  channel_variant_refresh(ch);
 
   /* update the EPG channel <-> channel mapping here */
   if (ch->ch_enabled && ch->ch_epgauto)
@@ -324,6 +329,44 @@ channel_class_epggrab_list ( void *o, const char *lang )
   htsmsg_add_bool(e, "enum", 1);
   htsmsg_add_msg(m, "params", e);
   return m;
+}
+
+static const void *
+channel_class_variant_get ( void *o )
+{
+  channel_t *ch = o;
+  /* (as set, even if no service has it at the moment) */
+  prop_ptr = ch->ch_variant ?: "";
+  return &prop_ptr;
+}
+
+static int
+channel_class_variant_set ( void *o, const void *v )
+{
+  channel_t *ch = o;
+  if (strcmp(v ?: "", ch->ch_variant ?: "") == 0)
+    return 0;
+  free(ch->ch_variant);
+  ch->ch_variant = strempty(v) ? NULL : tvh_strdup(v);
+  return 1;
+}
+
+static htsmsg_t *
+channel_class_variant_list ( void *o, const char *lang )
+{
+  return channel_variant_enum(o, lang);
+}
+
+static const void *
+channel_class_variants_get ( void *o )
+{
+  channel_t *ch = o;
+  htsmsg_t *l = channel_variant_names(ch);
+  char *s = l ? htsmsg_list_2_csv(l, ',', 1) : NULL;
+  strlcpy(prop_sbuf, s ?: "", PROP_SBUF_LEN);
+  free(s);
+  htsmsg_destroy(l);
+  return &prop_sbuf_ptr;
 }
 
 static const void *
@@ -570,6 +613,29 @@ const idclass_t channel_class = {
       .set      = channel_class_services_set,
       .list     = channel_class_services_enum,
       .rend     = channel_class_services_rend,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "variant",
+      .name     = N_("Default variant"),
+      .desc     = N_("The regional variant that is played and recorded when "
+                     "none is asked for; the EPG of the channel is that of "
+                     "this variant. The services of the channel tell their "
+                     "variant (see the services), two or more names make "
+                     "them variants. If none is set, the first one by name."),
+      .get      = channel_class_variant_get,
+      .set      = channel_class_variant_set,
+      .list     = channel_class_variant_list,
+      .opts     = PO_ADVANCED,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "variants",
+      .name     = N_("Regional variants"),
+      .desc     = N_("The names of the regional variants the services of "
+                     "this channel have."),
+      .get      = channel_class_variants_get,
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_HIDDEN | PO_ADVANCED,
     },
     {
       .type     = PT_STR,
@@ -1284,6 +1350,7 @@ channel_create0
   }
 
   /* EPG */
+  channel_variant_refresh(ch);
   epggrab_channel_add(ch);
 
   /* HTSP */
@@ -1332,6 +1399,7 @@ channel_delete ( channel_t *ch, int delconf )
   /* EPG */
   epggrab_channel_rem(ch);
   epg_channel_unlink(ch);
+  epg_variant_free(ch);
   if (ch->ch_epg_parent) {
     LIST_SAFE_REMOVE(ch, ch_epg_slave_link);
     free(ch->ch_epg_parent);
@@ -1359,6 +1427,8 @@ channel_delete ( channel_t *ch, int delconf )
   channels_count--;
   idnode_unlink(&ch->ch_id);
   free(ch->ch_epg_parent);
+  free(ch->ch_variant);
+  free(ch->ch_variant_active);
   free(ch->ch_name);
   free(ch->ch_icon);
   free(ch);

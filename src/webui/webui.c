@@ -1586,6 +1586,7 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
   profile_chain_init(&prch, pro, ch, 1);
+  profile_chain_set_variant(&prch, ch, http_arg_get(&hc->hc_req_args, "variant"));
   if (!profile_chain_open(&prch, NULL, hints, 0, qsize)) {
 
     s = subscription_create_from_channel(&prch,
@@ -1685,6 +1686,7 @@ udp_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
  hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
   profile_chain_init(&ustream->us_prch, pro, ch, 1);
+  profile_chain_set_variant(&ustream->us_prch, ch, http_arg_get(&hc->hc_req_args, "variant"));
   if (!profile_chain_open(&ustream->us_prch, NULL, hints, 0, qsize)) {
 
     s = subscription_create_from_channel(&ustream->us_prch, NULL, weight ?: 100, "UDP",

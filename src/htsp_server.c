@@ -53,6 +53,8 @@
 #include "input.h"
 #include "epggrab.h"  //Needed to be able to test for epggrab_conf.epgdb_processparentallabels
 #include "dvbbuffer/tvh_dvbbuffer.h"
+#include "channel_variants.h"
+#include "epg_variants.h"
 
 /* **************************************************************************
  * Datatypes and variables
@@ -698,6 +700,8 @@ htsp_serierec_convert(htsp_connection_t *htsp, htsmsg_t *in, channel_t *ch, int 
     htsmsg_add_str(conf, "directory", str ?: "");
   if((str = htsmsg_get_str(in, "title")) || add)
     htsmsg_add_str(conf, "title", str ?: "");
+  if((str = htsmsg_get_str(in, "variant")) || add)
+    htsmsg_add_str(conf, "variant", str ?: "");
 
   /* Only on creation */
   if (add) {
@@ -931,6 +935,7 @@ htsp_build_channel(channel_t *ch, const char *method, htsp_connection_t *htsp)
   htsmsg_t *out = htsmsg_create_map();
   htsmsg_t *tags = htsmsg_create_list();
   htsmsg_t *services = htsmsg_create_list();
+  htsmsg_t *variants;
 
   htsmsg_add_u32(out, "channelId", channel_get_id(ch));
   htsmsg_add_str(out, "channelIdStr", idnode_uuid_as_str(&ch->ch_id, buf));
@@ -952,6 +957,15 @@ htsp_build_channel(channel_t *ch, const char *method, htsp_connection_t *htsp)
     ct = (channel_tag_t *)ilm->ilm_in1;
     if(htsp_tag_visible(htsp, ct))
       htsmsg_add_u32(tags, NULL, htsp_channel_tag_get_identifier(ct));
+  }
+
+  /* The regional variants of the channel (its services send the same
+   * programme but for some windows): the names for 'variant' in subscribe,
+   * the one it gets without, and when the list of getVariantEvents changed */
+  if ((variants = channel_variant_names(ch)) != NULL) {
+    htsmsg_add_msg(out, "variants", variants);
+    htsmsg_add_str2(out, "variant", channel_variant_default(ch));
+    htsmsg_add_s64(out, "variantEventsUpdated", epg_variant_updated(ch));
   }
 
   LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
@@ -982,6 +996,10 @@ htsp_build_channel(channel_t *ch, const char *method, htsp_connection_t *htsp)
      * that RDS names (EON: a traffic announcement there) */
     if (idnode_is_instance(&t->s_id, &mpegts_service_class))
       htsmsg_add_u32(svcmsg, "sid", service_id16(t));
+
+    /* the regional variant of the channel it sends */
+    if (variants)
+      htsmsg_add_str2(svcmsg, "variant", channel_variant_of(ch, t));
 
     htsmsg_add_msg(services, NULL, svcmsg);
   }
@@ -1054,6 +1072,7 @@ htsp_build_dvrentry(htsp_connection_t *htsp, dvr_entry_t *de, const char *method
       htsmsg_add_u32(out, "channel", channel_get_id(de->de_channel));
     if (de->de_channel_name) /* stays valid after channel deletion */
       htsmsg_add_str(out, "channelName", de->de_channel_name);
+    htsmsg_add_str2(out, "variant", de->de_variant);
 
     if (de->de_bcast)
       htsmsg_add_u32(out, "eventId",  de->de_bcast->id);
@@ -1326,6 +1345,7 @@ htsp_build_autorecentry(htsp_connection_t *htsp, dvr_autorec_entry_t *dae, const
   htsmsg_add_u32(out, "maxCount",    dae->dae_max_count);
   htsmsg_add_u32(out, "broadcastType", dae->dae_btype);
   htsmsg_add_str2(out, "comment",    dae->dae_comment);
+  htsmsg_add_str2(out, "variant",    dae->dae_variant);
 
   if(dae->dae_title) {
     htsmsg_add_str(out, "title",     dae->dae_title);
@@ -1373,6 +1393,7 @@ htsp_build_timerecentry(htsp_connection_t *htsp, dvr_timerec_entry_t *dte, const
   htsmsg_add_s32(out, "start",       dte->dte_start);
   htsmsg_add_s32(out, "stop",        dte->dte_stop);
   htsmsg_add_str2(out, "comment",    dte->dte_comment);
+  htsmsg_add_str2(out, "variant",    dte->dte_variant);
 
   if(dte->dte_title)
     htsmsg_add_str(out, "title",     dte->dte_title);
@@ -1963,6 +1984,45 @@ htsp_method_getEvents(htsp_connection_t *htsp, htsmsg_t *in)
 }
 
 /**
+ * The events of the regional variants that the default variant of their
+ * channel does not have: those of one channel, or of all. A client shows
+ * them in place of the ones of the channel at that time, or marks these as
+ * regional
+ */
+static void
+htsp_variant_event_channel(channel_t *ch, htsmsg_t *m)
+{
+  htsmsg_add_u32(m, "channelId", channel_get_id(ch));
+}
+
+static htsmsg_t *
+htsp_method_getVariantEvents(htsp_connection_t *htsp, htsmsg_t *in)
+{
+  uint32_t u32;
+  channel_t *ch;
+  const char *lang = htsmsg_get_str(in, "language") ?: htsp->htsp_language;
+  htsmsg_t *out, *events;
+
+  if (!htsmsg_get_u32(in, "channelId", &u32)) {
+    if (!(ch = channel_find_by_id(u32)))
+      return htsp_error(htsp, N_("Channel does not exist"));
+    if (!htsp_user_access_channel(htsp, ch))
+      return htsp_error(htsp, N_("User does not have access"));
+    events = htsmsg_create_list();
+    epg_variant_events(ch, lang, events, htsp_variant_event_channel);
+  } else {
+    events = htsmsg_create_list();
+    CHANNEL_FOREACH(ch)
+      if (htsp_user_access_channel(htsp, ch))
+        epg_variant_events(ch, lang, events, htsp_variant_event_channel);
+  }
+
+  out = htsmsg_create_map();
+  htsmsg_add_msg(out, "events", events);
+  return out;
+}
+
+/**
  *
  * do an epg query
  */
@@ -2175,6 +2235,7 @@ htsp_method_addDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   htsmsg_copy_field(conf, "retention", in, NULL);
   htsmsg_copy_field(conf, "removal", in, NULL);
   htsmsg_copy_field(conf, "comment", in, NULL);
+  htsmsg_copy_field(conf, "variant", in, NULL);
 
   if (!(lang  = htsmsg_get_str(in, "language")))
     lang = htsp->htsp_language;
@@ -2215,6 +2276,9 @@ htsp_method_addDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
     u32 = htsmsg_get_u32_or_default(in, "ageRating", 0);
     if(u32)
       htsmsg_add_u32(conf, "age_rating", u32);
+
+    /* it may be an event of getVariantEvents */
+    epg_variant_dvr_conf(ch, conf);
   }
 
   /* Create the dvr entry */
@@ -2282,6 +2346,7 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   dvr_entry_t *de;
   time_t start, stop, start_extra, stop_extra, priority;
   const char *dvr_config_name, *title, *subtitle, *summary, *desc, *lang, *comment;
+  const char *variant;
   channel_t *channel = NULL;
   int enabled, retention, removal, playcount = -1, playposition = -1;
   int age_rating;
@@ -2341,6 +2406,9 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   }
   if(!htsmsg_get_u32(in, "playposition", &u32))
     playposition = u32 > INT_MAX ? INT_MAX : u32;
+
+  if ((variant = htsmsg_get_str(in, "variant")) != NULL)
+    dvr_entry_set_variant(de, variant);
 
   de = dvr_entry_update(de, enabled, dvr_config_name, channel, title, subtitle,
                         summary, desc, lang, start, stop, start_extra, stop_extra,
@@ -2822,6 +2890,8 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
   pro = profile_find_by_list(htsp->htsp_granted_access->aa_profiles, profile_id,
                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
   profile_chain_init(&hs->hs_prch, pro, svc ? (void *)svc : (void *)ch, 1);
+  if (ch)
+    profile_chain_set_variant(&hs->hs_prch, ch, htsmsg_get_str(in, "variant"));
   if (profile_chain_work(&hs->hs_prch, &hs->hs_input, timeshiftPeriod)) {
     tvherror(LS_HTSP, "unable to create profile chain '%s'", profile_get_name(pro));
     profile_chain_close(&hs->hs_prch);
@@ -3850,6 +3920,7 @@ struct {
   { "getChannel",               htsp_method_getChannel,         ACCESS_HTSP_STREAMING},
   { "getEvent",                 htsp_method_getEvent,           ACCESS_HTSP_STREAMING},
   { "getEvents",                htsp_method_getEvents,          ACCESS_HTSP_STREAMING},
+  { "getVariantEvents",         htsp_method_getVariantEvents,   ACCESS_HTSP_STREAMING},
   { "epgQuery",                 htsp_method_epgQuery,           ACCESS_HTSP_STREAMING},
   { "getEpgObject",             htsp_method_getEpgObject,       ACCESS_HTSP_STREAMING},
   { "getDvrConfigs",            htsp_method_getDvrConfigs,      ACCESS_HTSP_RECORDER},
@@ -5193,6 +5264,8 @@ htsp_subscription_start(htsp_subscription_t *hs, const streaming_start_t *ss)
   htsmsg_add_msg(m, "streams", streams);
 
   si = &ss->ss_si;
+  /* (which may be another one than the client asked for) */
+  htsmsg_add_str2(sourceinfo, "variant", si->si_variant);
   if(!uuid_empty(&si->si_adapter_uuid))
     htsmsg_add_str(sourceinfo, "adapter_uuid",
                    uuid_get_hex(&si->si_adapter_uuid, ubuf));

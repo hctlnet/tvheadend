@@ -25,6 +25,7 @@
 #include "access.h"
 #include "api.h"
 #include "string_list.h"
+#include "channel_variants.h"
 
 static int
 api_channel_is_all(access_t *perm, htsmsg_t *args)
@@ -120,6 +121,79 @@ api_channel_rename
   tvh_mutex_unlock(&global_lock);
 
   return num_match > 0 ? 0 : ENOENT;
+}
+
+/* The groups of services that may be regional variants of one channel */
+static int
+api_channel_variants_proposals
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_t *l;
+
+  tvh_mutex_lock(&global_lock);
+  l = channel_variant_proposals();
+  tvh_mutex_unlock(&global_lock);
+  *resp = htsmsg_create_map();
+  htsmsg_add_msg(*resp, "entries", l);
+  return 0;
+}
+
+/* Such groups as channels: conf is a list of them. The answer has the
+ * channels made (uuid) and which of the list were not applied (failed, by
+ * index) */
+/* Services by a part of their name, to put into a group by hand */
+static int
+api_channel_variants_services
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *text = htsmsg_get_str(args, "text");
+  htsmsg_t *l;
+  int more = 0;
+
+  if (strempty(text))
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  l = channel_variant_services(text, htsmsg_get_str(args, "name"), &more);
+  tvh_mutex_unlock(&global_lock);
+  *resp = htsmsg_create_map();
+  htsmsg_add_msg(*resp, "entries", l);
+  htsmsg_add_bool(*resp, "more", more);
+  return 0;
+}
+
+static int
+api_channel_variants_apply
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_t *conf, *l, *failed, *m;
+  htsmsg_field_t *f;
+  channel_t *ch;
+  int i = 0;
+
+  if ((conf = htsmsg_get_list(args, "conf")) == NULL)
+    return EINVAL;
+  l = htsmsg_create_list();
+  failed = htsmsg_create_list();
+  tvh_mutex_lock(&global_lock);
+  HTSMSG_FOREACH(f, conf) {
+    m = htsmsg_get_map_by_field(f);
+    ch = m ? channel_variant_apply(m) : NULL;
+    if (ch)
+      htsmsg_add_uuid(l, NULL, &ch->ch_id.in_uuid);
+    else
+      htsmsg_add_u32(failed, NULL, i);
+    i++;
+  }
+  tvh_mutex_unlock(&global_lock);
+  if (htsmsg_is_empty(l)) {
+    htsmsg_destroy(l);
+    htsmsg_destroy(failed);
+    return EINVAL;
+  }
+  *resp = htsmsg_create_map();
+  htsmsg_add_msg(*resp, "uuid", l);
+  htsmsg_add_msg(*resp, "failed", failed);
+  return 0;
 }
 
 static int
@@ -233,6 +307,10 @@ void api_channel_init ( void )
     { "channel/list",    ACCESS_ANONYMOUS, api_channel_list, NULL },
     { "channel/create",  ACCESS_ADMIN,     api_channel_create, NULL },
     { "channel/rename",  ACCESS_ADMIN,     api_channel_rename, NULL }, /* User convenience function */
+
+    { "channel/variants/proposals", ACCESS_ADMIN, api_channel_variants_proposals, NULL },
+    { "channel/variants/services",  ACCESS_ADMIN, api_channel_variants_services, NULL },
+    { "channel/variants/apply",     ACCESS_ADMIN, api_channel_variants_apply, NULL },
 
     { "channeltag/class",ACCESS_ANONYMOUS, api_idnode_class, (void*)&channel_tag_class },
     { "channeltag/grid", ACCESS_ANONYMOUS, api_idnode_grid,  api_channel_tag_grid },

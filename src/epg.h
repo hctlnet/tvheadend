@@ -508,6 +508,9 @@ void epg_broadcast_images_register ( void );
 int epg_channel_ignore_broadcast( struct channel *ch, time_t start );
 /* Unlink */
 void epg_channel_unlink ( struct channel *ch );
+
+/* Remove one event of the schedule */
+void epg_channel_remove_broadcast ( struct channel *ch, epg_broadcast_t *ebc );
 /* Match now / next events */
 epg_broadcast_t *epg_match_now_next ( struct channel *ch, epg_broadcast_t *ebc );
 

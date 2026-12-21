@@ -203,6 +203,8 @@ typedef struct dvr_entry {
   LIST_ENTRY(dvr_entry) de_channel_link;
 
   char *de_channel_name;
+  char *de_variant;             /* Regional variant of the channel, empty = its default */
+  char *de_variant_recorded;    /* The one that was recorded, where the channel has variants */
 
   gtimer_t de_timer;
   gtimer_t de_watched_timer;
@@ -390,6 +392,7 @@ typedef struct dvr_autorec_entry {
   char *dae_owner;
   char *dae_creator;
   char *dae_comment;
+  char *dae_variant;
 
   char *dae_title;
   tvh_regex_t dae_title_regex;
@@ -462,6 +465,7 @@ typedef struct dvr_timerec_entry {
   char *dte_owner;
   char *dte_creator;
   char *dte_comment;
+  char *dte_variant;
 
   char *dte_title;
 
@@ -592,7 +596,9 @@ const char *dvr_entry_status(dvr_entry_t *de);
 
 const char *dvr_entry_schedstatus(dvr_entry_t *de);
 
-void dvr_entry_create_by_autorec(int enabled, epg_broadcast_t *e, dvr_autorec_entry_t *dae);
+/* variant: e is an event of this regional variant and not of the schedule, NULL: of the schedule */
+void dvr_entry_create_by_autorec(int enabled, epg_broadcast_t *e, dvr_autorec_entry_t *dae,
+                                 const char *variant);
 
 void dvr_entry_created(dvr_entry_t *de);
 
@@ -633,6 +639,41 @@ void dvr_event_replaced(epg_broadcast_t *e, epg_broadcast_t *new_e);
 void dvr_event_removed(epg_broadcast_t *e);
 
 void dvr_event_updated(epg_broadcast_t *e);
+
+struct epg_variant_event;
+void dvr_variant_event_updated
+  (channel_t *ch, const char *variant, const struct epg_variant_event *ev);
+
+void dvr_entry_set_variant(dvr_entry_t *de, const char *variant);
+
+/* The event of a regional variant the entry is for (it has none of the
+ * schedule then), NULL: none */
+const struct epg_variant_event *dvr_entry_variant_event(const dvr_entry_t *de);
+
+/* Variants of the channel have other names now: what is to be recorded of
+ * them (entries, autorecs, time recordings) has them too */
+void dvr_variant_renamed
+  (channel_t *ch, const char **from, const char **to, int count);
+void dvr_autorec_variant_renamed
+  (channel_t *ch, const char **from, const char **to, int count);
+void dvr_timerec_variant_renamed
+  (channel_t *ch, const char **from, const char **to, int count);
+
+/* The services of a channel went to another one, as its variant (old/new:
+ * the names they had and have): what was to be recorded from the channel
+ * is recorded from that one */
+void dvr_channel_merged
+  (channel_t *from, channel_t *to, const char *variant,
+   const char **old, const char **new, int count);
+void dvr_autorec_channel_merged
+  (channel_t *from, channel_t *to, const char *variant,
+   const char **old, const char **new, int count);
+void dvr_timerec_channel_merged
+  (channel_t *from, channel_t *to, const char *variant,
+   const char **old, const char **new, int count);
+
+/* Is something being recorded from the channel? */
+int dvr_channel_in_use(channel_t *ch);
 
 void dvr_event_running(epg_broadcast_t *e, epg_running_t running);
 int dvr_entry_assign_broadcast(dvr_entry_t *de, epg_broadcast_t *bcast);
@@ -738,6 +779,19 @@ const char *dvr_entry_get_typed_image(const dvr_entry_t *o, epg_image_type_t typ
 const char *dvr_entry_get_fanart_image(const dvr_entry_t *o);
 
 void dvr_autorec_check_event(epg_broadcast_t *e);
+
+/* An event of a regional variant that the schedule does not have */
+void dvr_autorec_check_variant_event
+  (channel_t *ch, const char *variant, const struct epg_variant_event *ev);
+
+/* What the variants of the channel show changed: an event of the schedule
+ * that a variant did not show before may be one of it now */
+void dvr_autorec_check_variants(channel_t *ch);
+
+/* The same, for the scheduled entries of the channel that are for another
+ * variant than the default one: each follows the event of the schedule
+ * where its variant shows the same, and what its variant shows else */
+void dvr_variant_check(channel_t *ch);
 
 void autorec_destroy_by_config(dvr_config_t *cfg, int delconf);
 

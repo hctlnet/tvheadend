@@ -18,6 +18,9 @@ vi.mock('@/components/ActionMenu.vue', () => stubs.actionMenu)
 vi.mock('@/components/ServiceMapperDialog.vue', () => stubs.serviceMapperDialog)
 vi.mock('@/components/IdnodeEditor.vue', () => stubs.emptyComponent)
 vi.mock('@/views/configuration/ChannelManageDrawer.vue', () => stubs.emptyComponent)
+vi.mock('@/views/configuration/ChannelVariantsDialog.vue', () => ({
+  default: { name: 'ChannelVariantsDialog', props: ['visible'], template: '<i class="variants">{{ visible }}</i>' },
+}))
 vi.mock('vue-router', () => stubs.vueRouter)
 vi.mock('@/composables/useConfirmDialog', () => stubs.confirmDialog)
 vi.mock('@/composables/useToastNotify', () => stubs.toastNotify)
@@ -52,6 +55,14 @@ describe('ChannelsView Map services menu', () => {
     await nextTick()
     expect(captured.mapper.visible).toBe(true)
     expect(captured.mapper.mapAll).toBe(false)
+  })
+
+  it('opens the regional variants', async () => {
+    const w = mount(ChannelsView)
+    expect(w.find('.variants').text()).toBe('false')
+    await mapChild('map-services-variants').onClick?.()
+    await nextTick()
+    expect(w.find('.variants').text()).toBe('true')
   })
 }, 30_000)
 

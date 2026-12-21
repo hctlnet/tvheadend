@@ -21,6 +21,7 @@
 #include "tvheadend.h"
 #include "settings.h"
 #include "dvr.h"
+#include "channel_variants.h"
 #include "epg.h"
 #include "htsp_server.h"
 
@@ -156,6 +157,7 @@ dvr_timerec_check(dvr_timerec_entry_t *dte)
   htsmsg_add_str2(conf, "creator", dte->dte_creator);
   htsmsg_add_str(conf, "comment", buf);
   htsmsg_add_uuid(conf, "timerec", &dte->dte_id.in_uuid);
+  htsmsg_add_str2(conf, "variant", dte->dte_variant);
   htsmsg_add_str2(conf, "directory", dte->dte_directory);
   dvr_entry_create_from_htsmsg(conf, NULL);
   htsmsg_destroy(conf);
@@ -252,6 +254,7 @@ timerec_entry_destroy(dvr_timerec_entry_t *dte, int delconf)
   free(dte->dte_owner);
   free(dte->dte_creator);
   free(dte->dte_comment);
+  free(dte->dte_variant);
 
   if(dte->dte_channel != NULL)
     LIST_REMOVE(dte, dte_channel_link);
@@ -339,6 +342,59 @@ dvr_timerec_entry_class_channel_set(void *o, const void *v)
     return 1;
   }
   return 0;
+}
+
+/**
+ * Variants of the channel were renamed
+ */
+void
+dvr_timerec_variant_renamed
+  (channel_t *ch, const char **from, const char **to, int count)
+{
+  dvr_timerec_entry_t *dte;
+  const char *s;
+
+  LIST_FOREACH(dte, &ch->ch_timerecs, dte_channel_link) {
+    if ((s = channel_variant_renamed_to(dte->dte_variant, from, to, count)) == NULL)
+      continue;
+    free(dte->dte_variant);
+    dte->dte_variant = tvh_strdup(s);
+    idnode_changed(&dte->dte_id);
+  }
+}
+
+/**
+ * The services of the channel are variants of another one now
+ */
+void
+dvr_timerec_channel_merged
+  (channel_t *from, channel_t *to, const char *variant,
+   const char **old, const char **new, int count)
+{
+  dvr_timerec_entry_t *dte, *next;
+  const char *s;
+
+  for (dte = LIST_FIRST(&from->ch_timerecs); dte; dte = next) {
+    next = LIST_NEXT(dte, dte_channel_link);
+    s = channel_variant_renamed_to(dte->dte_variant, old, new, count) ?: variant;
+    LIST_REMOVE(dte, dte_channel_link);
+    dte->dte_channel = to;
+    LIST_INSERT_HEAD(&to->ch_timerecs, dte, dte_channel_link);
+    if (strcmp(dte->dte_variant ?: "", s ?: "")) {
+      free(dte->dte_variant);
+      dte->dte_variant = strempty(s) ? NULL : tvh_strdup(s);
+    }
+    /* (its entry is of the old channel: a new one) */
+    dvr_timerec_purge_spawn(dte, 1);
+    idnode_changed(&dte->dte_id);
+  }
+}
+
+static htsmsg_t *
+dvr_timerec_entry_class_variant_list(void *o, const char *lang)
+{
+  const dvr_timerec_entry_t *dte = o;
+  return channel_variant_enum(dte ? dte->dte_channel : NULL, lang);
 }
 
 static const void *
@@ -679,6 +735,16 @@ const idclass_t dvr_timerec_entry_class = {
       .name     = N_("Comment"),
       .desc     = N_("Free-form text field, enter whatever you like here."),
       .off      = offsetof(dvr_timerec_entry_t, dte_comment),
+    },
+    {
+      .type     = PT_STR,
+      .id       = "variant",
+      .name     = N_("Regional variant"),
+      .desc     = N_("The regional variant of the channel to record "
+                     "(e.g. Tirol), or the default one of the channel."),
+      .off      = offsetof(dvr_timerec_entry_t, dte_variant),
+      .list     = dvr_timerec_entry_class_variant_list,
+      .opts     = PO_ADVANCED,
     },
     {}
   }

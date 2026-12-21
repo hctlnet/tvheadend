@@ -21,6 +21,7 @@
 #include "profile.h"
 #include "streaming.h"
 #include "access.h"
+#include "channel_variants.h"
 #include "plumbing/tsfix.h"
 #include "dvbbuffer/tvh_dvbbuffer.h"
 #include "plumbing/globalheaders.h"
@@ -890,7 +891,8 @@ profile_sharer_find(profile_chain_t *prch)
   int do_queue = prch->prch_can_share != NULL;
 
   LIST_FOREACH(prch2, &profile_chains, prch_link) {
-    if (prch2->prch_id != prch->prch_id)
+    if (prch2->prch_id != prch->prch_id ||
+        strcmp(prch2->prch_variant ?: "", prch->prch_variant ?: ""))
       continue;
     if (prch2 == prch)
       continue;
@@ -1076,6 +1078,21 @@ profile_chain_init(profile_chain_t *prch, profile_t *pro, void *id, int queue)
 }
 
 /*
+ * The regional variant the chain is for (NULL: the default one of the
+ * channel). Between profile_chain_init() and _work() / _open(): chains of
+ * different variants share no transcoder
+ */
+void
+profile_chain_set_variant
+  (profile_chain_t *prch, const channel_t *ch, const char *variant)
+{
+  const char *s = channel_variant_resolve(ch, variant, NULL);
+
+  free(prch->prch_variant);
+  prch->prch_variant = s ? tvh_strdup(s) : NULL;
+}
+
+/*
  *
  */
 int
@@ -1232,6 +1249,8 @@ profile_chain_close(profile_chain_t *prch)
     prch->prch_pro = NULL;
   }
 
+  free(prch->prch_variant);
+  prch->prch_variant = NULL;
   prch->prch_id = NULL;
 }
 

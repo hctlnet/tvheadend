@@ -19,6 +19,7 @@
 
 #include "tvheadend.h"
 #include "dvr/dvr.h"
+#include "epg_variants.h"
 #include "lang_codes.h"
 #include "epg.h"
 #include "api.h"
@@ -171,6 +172,7 @@ api_dvr_entry_create
       htsmsg_add_str(m, lang, s1);
       htsmsg_add_msg(conf, "subtitle", m);
     }
+    epg_variant_dvr_conf(channel_find(htsmsg_get_str(conf, "channel") ?: ""), conf);
     if ((de = dvr_entry_create(NULL, conf, 0)))
       api_idnode_create(resp, &de->de_id);
 
@@ -199,6 +201,7 @@ api_dvr_entry_create_from_single(htsmsg_t *args)
   htsmsg_add_str(m, "event_id", s2);
   if (s3)
     htsmsg_add_str(m, "comment", s3);
+  htsmsg_copy_field(m, "variant", args, NULL);
   htsmsg_add_msg(entries, NULL, m);
   return entries;
 }
@@ -229,6 +232,7 @@ api_dvr_entry_create_by_event
     conf = htsmsg_create_map();
     htsmsg_copy_field(conf, "enabled", m, NULL);
     htsmsg_copy_field(conf, "comment", m, NULL);
+    htsmsg_copy_field(conf, "variant", m, NULL);
     htsmsg_add_str2(conf, "owner", perm->aa_username);
     htsmsg_add_str2(conf, "creator", perm->aa_representative);
     config_uuid = htsmsg_get_str(m, "config_uuid");
