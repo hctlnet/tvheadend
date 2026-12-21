@@ -113,7 +113,17 @@ static const void *
 service_class_kind_get ( void *obj )
 {
   static const char *s;
-  service_t *svc = obj;
+
+  s = service_kind_txt(obj);
+  return &s;
+}
+
+/* what the service is, as the column "Type" tells it: Unknown (its streams were
+ * never looked into), TV, HD TV, Radio, HbbTV, Other ... */
+const char *
+service_kind_txt ( service_t *svc )
+{
+  const char *s;
 
   tvh_mutex_lock(&svc->s_stream_mutex);
   /* (what was never looked into is not known, whatever it is taken as) */
@@ -132,7 +142,7 @@ service_class_kind_get ( void *obj )
     s = "HbbTV";
 #endif
   tvh_mutex_unlock(&svc->s_stream_mutex);
-  return &s;
+  return s;
 }
 
 static const void *

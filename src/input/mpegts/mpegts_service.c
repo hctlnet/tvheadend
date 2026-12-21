@@ -402,21 +402,16 @@ mpegts_service_hbbtv_app ( const mpegts_service_t *ms, char *buf, size_t len )
     }
 }
 
-/* whether a service is an HbbTV application and nothing else: its PMT has
- * neither sound nor picture, and a stream that signals HbbTV applications.
- * With s_stream_mutex */
+/* whether a service signals HbbTV applications: a stream of its last PMT
+ * does (an AIT that lists them). With s_stream_mutex */
 int
-mpegts_service_hbbtv_only ( const mpegts_service_t *ms )
+mpegts_service_hbbtv ( const mpegts_service_t *ms )
 {
-  const elementary_stream_t *es;
   const char *p, *next;
   char *end;
   char note[64];
   int hbbtv = 0;
 
-  TAILQ_FOREACH(es, &ms->s_components.set_all, es_link)
-    if (SCT_ISAUDIO(es->es_type) || SCT_ISVIDEO(es->es_type))
-      return 0;
   for (p = ms->s_pmt_streams; p && *p && !hbbtv; p = *next == ',' ? next + 1 : next) {
     next = p + strlen(p);
     strtoul(p, &end, 10);
@@ -429,6 +424,20 @@ mpegts_service_hbbtv_only ( const mpegts_service_t *ms )
     mpegts_service_stream_note(end, &next, note, sizeof(note), NULL, &hbbtv);
   }
   return hbbtv;
+}
+
+/* whether a service is an HbbTV application and nothing else: its PMT has
+ * neither sound nor picture, and a stream that signals HbbTV applications.
+ * With s_stream_mutex */
+int
+mpegts_service_hbbtv_only ( const mpegts_service_t *ms )
+{
+  const elementary_stream_t *es;
+
+  TAILQ_FOREACH(es, &ms->s_components.set_all, es_link)
+    if (SCT_ISAUDIO(es->es_type) || SCT_ISVIDEO(es->es_type))
+      return 0;
+  return mpegts_service_hbbtv(ms);
 }
 
 /* What a service without sound and picture carries for receivers, by the

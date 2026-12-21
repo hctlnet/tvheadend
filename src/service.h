@@ -537,6 +537,8 @@ void service_remove_unseen(const char *type, int days);
 void sort_elementary_streams(service_t *t);
 
 const char *service_get_channel_name (service_t *s);
+
+const char *service_kind_txt ( service_t *svc );
 const char *service_get_full_channel_name (service_t *s);
 int64_t     service_get_channel_number (service_t *s);
 const char *service_get_source (service_t *s);

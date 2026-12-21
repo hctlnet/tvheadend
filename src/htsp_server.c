@@ -16,6 +16,7 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 
@@ -47,6 +48,9 @@
 #endif
 
 #include "settings.h"
+#include "bouquet.h"
+#include "service_mapper.h"
+#include "input.h"
 #include "epggrab.h"  //Needed to be able to test for epggrab_conf.epgdb_processparentallabels
 #include "dvbbuffer/tvh_dvbbuffer.h"
 
@@ -2738,7 +2742,8 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
 {
   uint32_t chid, sid, weight, req90khz, timeshiftPeriod = 0, qdepth;
   const char *str, *profile_id;
-  channel_t *ch;
+  channel_t *ch = NULL;
+  service_t *svc = NULL;
   htsp_subscription_t *hs;
   profile_t *pro;
 
@@ -2751,10 +2756,16 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
   } else if((str = htsmsg_get_str(in, "channelName")) != NULL) {
     if((ch = channel_find_by_name(str)) == NULL)
       return htsp_error(htsp, N_("Channel does not exist"));
+  } else if((str = htsmsg_get_str(in, "serviceId")) != NULL) {
+    /* a service of no channel (or of one): the right /stream/service needs */
+    if(!(htsp->htsp_granted_access->aa_rights & ACCESS_ADVANCED_STREAMING))
+      return htsp_error(htsp, N_("User does not have access"));
+    if((svc = service_find_by_uuid(str)) == NULL)
+      return htsp_error(htsp, N_("Service does not exist"));
   } else {
     return htsp_error(htsp, N_("Invalid arguments"));
   }
-  if (!htsp_user_access_channel(htsp, ch))
+  if (ch && !htsp_user_access_channel(htsp, ch))
     return htsp_error(htsp, N_("User does not have access"));
 
   weight = htsmsg_get_u32_or_default(in, "weight", 0);
@@ -2768,6 +2779,9 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
     if (!timeshift_conf.unlimited_period)
       timeshiftPeriod = MIN(timeshiftPeriod, timeshift_conf.max_period * 60);
   }
+  /* (a service: live only) */
+  if (svc)
+    timeshiftPeriod = 0;
 #endif
 
   /* Initialize the HTSP subscription structure */
@@ -2807,7 +2821,7 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
 
   pro = profile_find_by_list(htsp->htsp_granted_access->aa_profiles, profile_id,
                              "htsp", SUBSCRIPTION_PACKET | SUBSCRIPTION_HTSP);
-  profile_chain_init(&hs->hs_prch, pro, ch, 1);
+  profile_chain_init(&hs->hs_prch, pro, svc ? (void *)svc : (void *)ch, 1);
   if (profile_chain_work(&hs->hs_prch, &hs->hs_input, timeshiftPeriod)) {
     tvherror(LS_HTSP, "unable to create profile chain '%s'", profile_get_name(pro));
     profile_chain_close(&hs->hs_prch);
@@ -2859,17 +2873,28 @@ htsp_method_subscribe(htsp_connection_t *htsp, htsmsg_t *in)
    */
   LIST_INSERT_HEAD(&htsp->htsp_subscriptions, hs, hs_link);
 
-  tvhdebug(LS_HTSP, "%s - subscribe to %s using profile %s",
-           htsp->htsp_logname, channel_get_name(ch, channel_blank_name),
+  tvhdebug(LS_HTSP, "%s - subscribe to %s%s using profile %s",
+           htsp->htsp_logname, svc ? "service " : "",
+           svc ? svc->s_nicename : channel_get_name(ch, channel_blank_name),
            profile_get_name(pro));
-  hs->hs_s = subscription_create_from_channel(&hs->hs_prch, NULL, weight,
-					      htsp->htsp_logname,
-					      SUBSCRIPTION_PACKET |
-					      SUBSCRIPTION_STREAMING,
-					      htsp->htsp_peername,
-					      htsp->htsp_granted_access->aa_representative,
-					      htsp->htsp_clientname,
-					      NULL);
+  if (svc)
+    hs->hs_s = subscription_create_from_service(&hs->hs_prch, NULL, weight,
+                                                htsp->htsp_logname,
+                                                SUBSCRIPTION_PACKET |
+                                                SUBSCRIPTION_STREAMING,
+                                                htsp->htsp_peername,
+                                                htsp->htsp_granted_access->aa_representative,
+                                                htsp->htsp_clientname,
+                                                NULL);
+  else
+    hs->hs_s = subscription_create_from_channel(&hs->hs_prch, NULL, weight,
+                                                htsp->htsp_logname,
+                                                SUBSCRIPTION_PACKET |
+                                                SUBSCRIPTION_STREAMING,
+                                                htsp->htsp_peername,
+                                                htsp->htsp_granted_access->aa_representative,
+                                                htsp->htsp_clientname,
+                                                NULL);
   if (hs->hs_s)
     mtimer_arm_rel(&hs->hs_s_bytes_out_timer, _bytes_out_cb, hs, ms2mono(200));
   return NULL;
@@ -3305,6 +3330,503 @@ htsp_method_getProfiles(htsp_connection_t *htsp, htsmsg_t *in)
   return out;
 }
 
+/* ------------------------------------------------------------------------
+ * All services, not only the channels: their list, the bouquets with the
+ * services they collected, a channel made of a service. The lists need the
+ * right to stream services ("Advanced streaming", as /stream/service), a
+ * channel the admin right.
+ * --------------------------------------------------------------------- */
+
+#if ENABLE_MPEGTS
+/* the mux a service is received with: its own, or the one its sub-mux is
+ * unpacked from */
+static mpegts_mux_t *
+htsp_service_root_mux ( service_t *t )
+{
+  mpegts_mux_t *mm;
+  int i;
+
+  if (!idnode_is_instance(&t->s_id, &mpegts_service_class))
+    return NULL;
+  mm = ((mpegts_service_t *)t)->s_dvb_mux;
+  for (i = 0; mm && mpegts_mux_is_submux(mm) && i < 8; i++)
+    mm = mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
+  return mm;
+}
+#endif
+
+/* the orbital position of the mux of a service (of the mux its sub-mux is
+ * unpacked from), INT_MAX where there is none */
+static int
+htsp_service_orbital ( service_t *t )
+{
+#if ENABLE_MPEGTS_DVB
+  mpegts_mux_t *mm = htsp_service_root_mux(t);
+
+  if (mm && idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return ((dvb_mux_t *)mm)->lm_tuning.u.dmc_fe_qpsk.orbital_pos;
+#endif
+  return INT_MAX;
+}
+
+/* where a service is: network, mux, SID, orbital position ("19.2E") */
+static void
+htsp_service_where ( service_t *t, const char **network, const char **orbital,
+                     char *obuf, size_t olen )
+{
+  int pos;
+
+  *network = NULL;
+  *orbital = NULL;
+#if ENABLE_MPEGTS
+  if (idnode_is_instance(&t->s_id, &mpegts_service_class)) {
+    mpegts_mux_t *mm = ((mpegts_service_t *)t)->s_dvb_mux;
+    if (mm && mm->mm_network)
+      *network = mm->mm_network->mn_network_name;
+  }
+#endif
+#if ENABLE_MPEGTS_DVB
+  if ((pos = htsp_service_orbital(t)) != INT_MAX &&
+      dvb_sat_position_to_str(pos, obuf, olen))
+    *orbital = obuf;
+#else
+  (void)pos;
+#endif
+}
+
+static int
+htsp_list_has_str ( htsmsg_t *l, const char *s )
+{
+  htsmsg_field_t *f;
+  const char *v;
+
+  HTSMSG_FOREACH(f, l)
+    if ((v = htsmsg_field_get_str(f)) != NULL && !strcmp(v, s))
+      return 1;
+  return 0;
+}
+
+/* the languages of the sound and of the subtitles of a service, each once,
+ * as ISO 639-2/B ("deu" is "ger"; a stream without one is "und"; none known
+ * where its PMT was never read), its CA systems, whether it is encrypted,
+ * whether it signals HbbTV applications (as its last PMT read did) */
+static void
+htsp_service_streams ( service_t *t, htsmsg_t *m )
+{
+  elementary_stream_t *st;
+  caid_t *c;
+  htsmsg_t *audio = NULL, *subs = NULL, *cas = NULL, *e, **l;
+  uint16_t seen[32];
+  int nseen = 0, i, enc, hbbtv = 0;
+  const char *lang;
+
+  tvh_mutex_lock(&t->s_stream_mutex);
+#if ENABLE_MPEGTS
+  if (t->s_source_type == S_MPEG_TS)
+    hbbtv = mpegts_service_hbbtv((mpegts_service_t *)t);
+#endif
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {
+    if (SCT_ISAUDIO(st->es_type) || SCT_ISSUBTITLE(st->es_type)) {
+      l = SCT_ISAUDIO(st->es_type) ? &audio : &subs;
+      lang = st->es_lang[0] ? lang_code_get(st->es_lang) : "und";
+      if (*l == NULL)
+        *l = htsmsg_create_list();
+      if (!htsp_list_has_str(*l, lang))
+        htsmsg_add_str(*l, NULL, lang);
+    } else if (st->es_type == SCT_CA) {
+      LIST_FOREACH(c, &st->es_caids, link) {
+        for (i = 0; i < nseen && seen[i] != c->caid; i++);
+        if (i < nseen || nseen == ARRAY_SIZE(seen))
+          continue;
+        seen[nseen++] = c->caid;
+        if (cas == NULL)
+          cas = htsmsg_create_list();
+        e = htsmsg_create_map();
+        htsmsg_add_u32(e, "caid", c->caid);
+        htsmsg_add_str(e, "name", caid2name(c->caid) ?: "");
+        htsmsg_add_msg(cas, NULL, e);
+      }
+    }
+  }
+  enc = service_is_encrypted(t);
+  tvh_mutex_unlock(&t->s_stream_mutex);
+  if (audio)
+    htsmsg_add_msg(m, "audio", audio);
+  if (subs)
+    htsmsg_add_msg(m, "subtitles", subs);
+  if (cas)
+    htsmsg_add_msg(m, "ca", cas);
+  if (enc)
+    htsmsg_add_u32(m, "encrypted", 1);
+  if (hbbtv)
+    htsmsg_add_u32(m, "hbbtv", 1);
+}
+
+/* where: with its place (network, mux, position) and provider - not for a
+ * client whose access is anonymized (htsp_anonymize) */
+static htsmsg_t *
+htsp_build_service ( service_t *t, const char *network, const char *orbital,
+                     int where )
+{
+  htsmsg_t *m = htsmsg_create_map();
+  idnode_list_mapping_t *ilm;
+  const char *str;
+  char ubuf[UUID_HEX_SIZE];
+
+  htsmsg_add_str(m, "serviceId", idnode_uuid_as_str(&t->s_id, ubuf));
+  /* the name the service has (SDT), none where it has none (not tvh's
+   * stand-in "network/mux/{PMT:...}") */
+  if (t->s_channel_name && (str = t->s_channel_name(t)) != NULL && *str)
+    htsmsg_add_str(m, "name", str);
+  if (where && t->s_provider_name && (str = t->s_provider_name(t)) != NULL && *str)
+    htsmsg_add_str(m, "provider", str);
+  htsmsg_add_str(m, "kind", service_kind_txt(t));
+  if (network)
+    htsmsg_add_str(m, "network", network);
+  if (orbital)
+    htsmsg_add_str(m, "orbital", orbital);
+#if ENABLE_MPEGTS
+  if (idnode_is_instance(&t->s_id, &mpegts_service_class)) {
+    mpegts_mux_t *mm = ((mpegts_service_t *)t)->s_dvb_mux;
+    char buf[128];
+    if (mm && where) {
+      mpegts_mux_nice_name(mm, buf, sizeof(buf));
+      htsmsg_add_str(m, "mux", buf);
+    }
+    htsmsg_add_u32(m, "sid", service_id16(t));
+  }
+#endif
+  htsp_service_streams(t, m);
+  if (!t->s_enabled)
+    htsmsg_add_u32(m, "disabled", 1);
+  if ((ilm = LIST_FIRST(&t->s_channels)) != NULL)
+    htsmsg_add_u32(m, "channelId", channel_get_id((channel_t *)ilm->ilm_in2));
+  return m;
+}
+
+/* whether a service has sound in a language: or no sound known, or sound of
+ * no (or of an unknown) language - such a service is never left out */
+static int
+htsp_service_has_lang ( service_t *t, const char *lang )
+{
+  elementary_stream_t *st;
+  const char *l;
+  int found = 0, sound = 0;
+
+  tvh_mutex_lock(&t->s_stream_mutex);
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {
+    if (!SCT_ISAUDIO(st->es_type))
+      continue;
+    sound = 1;
+    l = st->es_lang[0] ? lang_code_get(st->es_lang) : "und";
+    if ((found = !strcmp(l, lang) || !strcmp(l, "und")) != 0)
+      break;
+  }
+  tvh_mutex_unlock(&t->s_stream_mutex);
+  return found || !sound;
+}
+
+/**
+ * The services (not only those of a channel). Arguments, all optional:
+ * orbital ("19.2E"), network (its name), language (of the sound, ISO 639-2),
+ * all (1: disabled services too), offset/limit (a page, limit at most 5000),
+ * summary (1: only how many services each network has).
+ */
+static htsmsg_t *
+htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
+{
+  const char *orbital = htsmsg_get_str(in, "orbital");
+  const char *network = htsmsg_get_str(in, "network");
+  const char *lang = htsmsg_get_str(in, "language");
+  uint32_t offset = htsmsg_get_u32_or_default(in, "offset", 0);
+  uint32_t limit = MIN(htsmsg_get_u32_or_default(in, "limit", 1000), 5000);
+  int all = htsmsg_get_u32_or_default(in, "all", 0);
+  int summary = htsmsg_get_u32_or_default(in, "summary", 0);
+  const int where = !htsp_anonymize(htsp);
+  htsmsg_t *out = htsmsg_create_map(), *l, *nets = NULL, *e;
+  const char *net, *orb;
+  char obuf[16];
+  uint32_t total = 0;
+  service_t *t;
+
+  if (lang)
+    lang = lang_code_get(lang);
+  if (summary)
+    nets = htsmsg_create_map();
+  l = htsmsg_create_list();
+  TAILQ_FOREACH(t, &service_all, s_all_link) {
+    if (t->s_status == SERVICE_ZOMBIE || (!all && !t->s_enabled))
+      continue;
+    if (where)
+      htsp_service_where(t, &net, &orb, obuf, sizeof(obuf));
+    else
+      net = orb = NULL;
+    if (orbital && (orb == NULL || strcasecmp(orbital, orb)))
+      continue;
+    if (network && (net == NULL || strcmp(network, net)))
+      continue;
+    if (summary) {
+      if ((e = htsmsg_get_map(nets, net ?: "")) == NULL) {
+        e = htsmsg_create_map();
+        if (net)
+          htsmsg_add_str(e, "network", net);
+        if (orb)
+          htsmsg_add_str(e, "orbital", orb);
+        htsmsg_add_u32(e, "services", 0);
+        htsmsg_add_msg(nets, net ?: "", e);
+        e = htsmsg_get_map(nets, net ?: "");
+      }
+      htsmsg_set_u32(e, "services", htsmsg_get_u32_or_default(e, "services", 0) + 1);
+      total++;
+      continue;
+    }
+    if (lang && !htsp_service_has_lang(t, lang))
+      continue;
+    /* (the page: the services offset .. offset + limit - 1 of those that match) */
+    if (total >= offset && total - offset < limit)
+      htsmsg_add_msg(l, NULL, htsp_build_service(t, net, orb, where));
+    total++;
+  }
+  if (summary) {
+    htsmsg_field_t *f;
+    HTSMSG_FOREACH(f, nets)
+      if ((e = htsmsg_field_get_map(f)) != NULL)
+        htsmsg_add_msg(l, NULL, htsmsg_copy(e));
+    htsmsg_destroy(nets);
+    htsmsg_add_msg(out, "networks", l);
+  } else {
+    htsmsg_add_msg(out, "services", l);
+    htsmsg_add_u32(out, "offset", offset);
+  }
+  htsmsg_add_u32(out, "total", total);
+  return out;
+}
+
+/* the orbital position a bouquet's source names: its second field when the
+ * first is the kind of a satellite network ("dvb-bouquet://dvbs,19.2E,...",
+ * "dvb-fastscan://DVB-S,19.2E,..."; behind another one a field may look
+ * like a position: "dvb-bouquet://dvbt,103E,...", an id) */
+static const char *
+htsp_bouquet_orbital ( const char *src, char *buf, size_t len )
+{
+  const char *p = src ? strstr(src, "://") : NULL;
+  size_t n;
+
+  if (p == NULL)
+    return NULL;
+  p += 3;
+  n = strcspn(p, ",");
+  if (p[n] != ',' ||
+      !((n == 4 && !strncmp(p, "dvbs", 4)) || (n == 5 && !strncmp(p, "DVB-S", 5)) ||
+        (n == 6 && !strncmp(p, "DVB-S2", 6))))
+    return NULL;
+  p += n + 1;
+  n = strcspn(p, ",");
+  if (n < 2 || n >= len || (p[n - 1] != 'E' && p[n - 1] != 'W') ||
+      !isdigit((unsigned char)p[0]) || strspn(p, "0123456789.") != n - 1)
+    return NULL;
+  memcpy(buf, p, n);
+  buf[n] = '\0';
+  return buf;
+}
+
+/* the source of a bouquet of a BAT without the transponder it came on (its
+ * second-to-last field): "dvb-bouquet://dvbs,19.2E,03FB,1040" ->
+ * "dvb-bouquet://dvbs,19.2E,1040"; 0: not one of those */
+static int
+htsp_bouquet_key ( const char *src, char *buf, size_t len )
+{
+  const char *last, *prev;
+  size_t head, tail;
+
+  if (src == NULL || strncmp(src, "dvb-bouquet://", 14) ||
+      (last = strrchr(src, ',')) == NULL)
+    return 0;
+  for (prev = last - 1; prev > src + 14 && *prev != ','; prev--);
+  if (*prev != ',')
+    return 0;
+  head = prev - src;
+  tail = strlen(last);
+  if (head + tail >= len)
+    return 0;
+  memcpy(buf, src, head);
+  memcpy(buf + head, last, tail + 1);
+  return 1;
+}
+
+/* a bouquet as its services with their numbers, sorted */
+typedef struct htsp_bq_entry {
+  service_t *t;
+  uint64_t lcn;
+} htsp_bq_entry_t;
+
+static int
+htsp_bq_entry_cmp ( const void *a, const void *b )
+{
+  const htsp_bq_entry_t *x = a, *y = b;
+
+  if (x->t != y->t) return (uintptr_t)x->t < (uintptr_t)y->t ? -1 : 1;
+  if (x->lcn != y->lcn) return x->lcn < y->lcn ? -1 : 1;
+  return 0;
+}
+
+static htsp_bq_entry_t *
+htsp_bouquet_entries ( bouquet_t *bq, size_t *n )
+{
+  htsp_bq_entry_t *v = malloc(sizeof(*v) * (bq->bq_services->is_count + 1));
+  service_t *t;
+  size_t z;
+
+  for (z = 0; z < bq->bq_services->is_count; z++) {
+    t = (service_t *)bq->bq_services->is_array[z];
+    v[z].t = t;
+    v[z].lcn = bouquet_get_channel_number(bq, t);
+  }
+  qsort(v, z, sizeof(*v), htsp_bq_entry_cmp);
+  *n = z;
+  return v;
+}
+
+/* the bouquets listed so far (unique) */
+typedef struct htsp_bq_seen {
+  char key[64];
+  htsp_bq_entry_t *e;
+  size_t n;
+} htsp_bq_seen_t;
+
+/* the same as one listed already: a BAT sent on several transponders */
+static int
+htsp_bouquet_seen ( htsp_bq_seen_t *seen, size_t nseen, const char *key,
+                    htsp_bq_entry_t *v, size_t n )
+{
+  size_t k, z;
+
+  for (k = 0; k < nseen; k++) {
+    if (strcmp(seen[k].key, key) || seen[k].n != n)
+      continue;
+    for (z = 0; z < n && !htsp_bq_entry_cmp(&seen[k].e[z], &v[z]); z++);
+    if (z == n)
+      return 1;
+  }
+  return 0;
+}
+
+/**
+ * The bouquets that collected services (whether enabled for channels or
+ * not); with bouquetId: the services of that bouquet with their numbers.
+ * The list with unique (1): a bouquet sent on
+ * several transponders once (a BAT that has the same services with the same
+ * numbers on each - tvh keeps a bouquet for each transponder).
+ */
+static htsmsg_t *
+htsp_method_getBouquets(htsp_connection_t *htsp, htsmsg_t *in)
+{
+  const char *id = htsmsg_get_str(in, "bouquetId"), *orb;
+  htsmsg_t *out, *l, *e;
+  bouquet_t *bq;
+  service_t *t;
+  uint64_t lcn;
+  char ubuf[UUID_HEX_SIZE], obuf[16];
+  size_t z;
+
+  if (id) {
+    if ((bq = bouquet_find_by_uuid(id)) == NULL)
+      return htsp_error(htsp, N_("Bouquet does not exist"));
+    l = htsmsg_create_list();
+    for (z = 0; z < bq->bq_services->is_count; z++) {
+      t = (service_t *)bq->bq_services->is_array[z];
+      e = htsmsg_create_map();
+      htsmsg_add_str(e, "serviceId", idnode_uuid_as_str(&t->s_id, ubuf));
+      if ((lcn = bouquet_get_channel_number(bq, t)) != 0) {
+        htsmsg_add_u32(e, "lcn", channel_get_major(lcn));
+        if (channel_get_minor(lcn))
+          htsmsg_add_u32(e, "lcnMinor", channel_get_minor(lcn));
+      }
+      htsmsg_add_msg(l, NULL, e);
+    }
+    out = htsmsg_create_map();
+    htsmsg_add_str(out, "bouquetId", id);
+    htsmsg_add_msg(out, "services", l);
+    return out;
+  }
+  int unique = htsmsg_get_u32_or_default(in, "unique", 0);
+  htsp_bq_seen_t *seen = NULL;
+  size_t nseen = 0, n;
+  htsp_bq_entry_t *v;
+  char key[64];
+
+  l = htsmsg_create_list();
+  RB_FOREACH(bq, &bouquets, bq_link) {
+    if (bq->bq_services->is_count == 0)
+      continue;
+    if (unique && htsp_bouquet_key(bq->bq_src, key, sizeof(key))) {
+      v = htsp_bouquet_entries(bq, &n);
+      if (htsp_bouquet_seen(seen, nseen, key, v, n)) {
+        free(v);
+        continue;
+      }
+      seen = realloc(seen, (nseen + 1) * sizeof(*seen));
+      memcpy(seen[nseen].key, key, strlen(key) + 1);
+      seen[nseen].e = v;
+      seen[nseen].n = n;
+      nseen++;
+    }
+    e = htsmsg_create_map();
+    htsmsg_add_str(e, "bouquetId", idnode_uuid_as_str(&bq->bq_id, ubuf));
+    htsmsg_add_str(e, "name", bq->bq_name ?: "");
+    if (bq->bq_src && !htsp_anonymize(htsp)) {
+      htsmsg_add_str(e, "source", bq->bq_src);
+      if ((orb = htsp_bouquet_orbital(bq->bq_src, obuf, sizeof(obuf))) != NULL)
+        htsmsg_add_str(e, "orbital", orb);
+    }
+    if (bq->bq_comment && *bq->bq_comment)
+      htsmsg_add_str(e, "comment", bq->bq_comment);
+    htsmsg_add_u32(e, "services", bq->bq_services->is_count);
+    if (bq->bq_enabled)
+      htsmsg_add_u32(e, "enabled", 1);
+    htsmsg_add_msg(l, NULL, e);
+  }
+  if (unique) {
+    while (nseen)
+      free(seen[--nseen].e);
+    free(seen);
+  }
+  out = htsmsg_create_map();
+  htsmsg_add_msg(out, "bouquets", l);
+  return out;
+}
+
+/**
+ * A channel made of a service (as the service mapper makes it, with its
+ * settings); a service that has a channel keeps it.
+ */
+static htsmsg_t *
+htsp_method_addChannel(htsp_connection_t *htsp, htsmsg_t *in)
+{
+  const char *id = htsmsg_get_str(in, "serviceId");
+  idnode_list_mapping_t *ilm;
+  service_t *t;
+  channel_t *ch;
+  htsmsg_t *out;
+
+  if (id == NULL || (t = service_find_by_uuid(id)) == NULL)
+    return htsp_error(htsp, N_("Service does not exist"));
+  out = htsmsg_create_map();
+  if ((ilm = LIST_FIRST(&t->s_channels)) != NULL) {
+    htsmsg_add_u32(out, "channelId", channel_get_id((channel_t *)ilm->ilm_in2));
+    htsmsg_add_u32(out, "existing", 1);
+    return out;
+  }
+  if ((ch = service_mapper_process(&service_mapper_conf.d, t, NULL)) == NULL) {
+    htsmsg_destroy(out);
+    return htsp_error(htsp, N_("Channel could not be created"));
+  }
+  tvhinfo(LS_HTSP, "%s - channel %s made of service %s", htsp->htsp_logname,
+          channel_get_name(ch, channel_blank_name), t->s_nicename);
+  htsmsg_add_u32(out, "channelId", channel_get_id(ch));
+  return out;
+}
+
 /**
  * HTSP methods
  */
@@ -3340,6 +3862,9 @@ struct {
   { "deleteTimerecEntry",       htsp_method_deleteTimerecEntry, ACCESS_HTSP_RECORDER},
   { "getDvrCutpoints",          htsp_method_getDvrCutpoints,    ACCESS_HTSP_RECORDER},
   { "getTicket",                htsp_method_getTicket,          ACCESS_HTSP_STREAMING},
+  { "getServices",              htsp_method_getServices,        ACCESS_HTSP_STREAMING | ACCESS_ADVANCED_STREAMING},
+  { "getBouquets",              htsp_method_getBouquets,        ACCESS_HTSP_STREAMING | ACCESS_ADVANCED_STREAMING},
+  { "addChannel",               htsp_method_addChannel,         ACCESS_HTSP_STREAMING | ACCESS_ADMIN},
   { "subscribe",                htsp_method_subscribe,          ACCESS_HTSP_STREAMING},
   { "unsubscribe",              htsp_method_unsubscribe,        ACCESS_HTSP_STREAMING},
   { "subscriptionChangeWeight", htsp_method_change_weight,      ACCESS_HTSP_STREAMING},
