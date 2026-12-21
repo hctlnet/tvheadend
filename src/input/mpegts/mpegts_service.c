@@ -72,6 +72,47 @@ mpegts_service_class_get_network ( void *ptr )
   return &s;
 }
 
+/* the programme types of RDS: the European table (IEC 62106-2 annex D) */
+static htsmsg_t *
+mpegts_service_rds_pty_list ( void *o, const char *lang )
+{
+  static const struct strtab tab[] = {
+    { N_("None"),                   0 },
+    { N_("News"),                   1 },
+    { N_("Current affairs"),        2 },
+    { N_("Information"),            3 },
+    { N_("Sport"),                  4 },
+    { N_("Education"),              5 },
+    { N_("Drama"),                  6 },
+    { N_("Culture"),                7 },
+    { N_("Science"),                8 },
+    { N_("Varied"),                 9 },
+    { N_("Pop music"),             10 },
+    { N_("Rock music"),            11 },
+    { N_("Easy listening"),        12 },
+    { N_("Light classical"),       13 },
+    { N_("Serious classical"),     14 },
+    { N_("Other music"),           15 },
+    { N_("Weather"),               16 },
+    { N_("Finance"),               17 },
+    { N_("Children's programmes"), 18 },
+    { N_("Social affairs"),        19 },
+    { N_("Religion"),              20 },
+    { N_("Phone-in"),              21 },
+    { N_("Travel"),                22 },
+    { N_("Leisure"),               23 },
+    { N_("Jazz music"),            24 },
+    { N_("Country music"),         25 },
+    { N_("National music"),        26 },
+    { N_("Oldies music"),          27 },
+    { N_("Folk music"),            28 },
+    { N_("Documentary"),           29 },
+    { N_("Alarm test"),            30 },
+    { N_("Alarm"),                 31 },
+  };
+  return strtab2htsmsg(tab, 1, lang);
+}
+
 static htsmsg_t *
 mpegts_service_pref_capid_lock_list ( void *o, const char *lang )
 {
@@ -252,11 +293,34 @@ mpegts_service_oui_maker ( uint32_t oui )
   return ret;
 }
 
+/* the data an audio stream carries in its frames, by the bits of the
+ * ancillary_data_identifier of its ancillary data descriptor (EN 300 468
+ * table 16), as a text: "DAB, RDS (UECP)" */
+static size_t
+mpegts_service_ancillary_text ( unsigned id, char *buf, size_t len )
+{
+  static const char *names[8] = {
+    "DVD-Video", "extended", "announcement switching", "DAB",
+    "ScF-CRC", "MPEG-4", "RDS (UECP)", "reserved bit 7"
+  };
+  size_t o = 0;
+  int i;
+
+  buf[0] = '\0';
+  for (i = 0; i < 8; i++)
+    if ((id & (1u << i)) && o + 32 < len)
+      o += snprintf(buf + o, len - o, "%s%s", o ? ", " : "", names[i]);
+  if (!o && len > 8)
+    o = snprintf(buf, len, "none");
+  return o;
+}
+
 /* the note of a stream of the list (s_pmt_streams: "pid:type" and then,
  * for a stream with a data broadcast id, ":b<id>" and a ".<OUI>" for each
  * maker a software update is for; ":h" for one that signals HbbTV
- * applications) as a text; 0 if it has none. *end: where the entry ends;
- * *ssu, *hbbtv (may be NULL): set when it is that */
+ * applications; ":a<id>" for one with an ancillary data descriptor) as a
+ * text; 0 if it has none. *end: where the entry ends; *ssu, *hbbtv (may be
+ * NULL): set when it is that */
 static size_t
 mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t len,
                              int *ssu, int *hbbtv )
@@ -294,6 +358,14 @@ mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t 
     if (hbbtv)
       *hbbtv = 1;
     o += snprintf(buf + o, len - o, "%sHbbTV applications", o ? ", " : "");
+    p += 2;
+  }
+  if (p[0] == ':' && p[1] == 'a' && o + 64 < len) {
+    id = strtoul(p + 2, &e, 16);
+    if (e != p + 2) {
+      o += snprintf(buf + o, len - o, "%sancillary data ", o ? ", " : "");
+      o += mpegts_service_ancillary_text(id, buf + o, len - o);
+    }
   }
   return o;
 }
@@ -424,6 +496,105 @@ mpegts_service_hbbtv ( const mpegts_service_t *ms )
     mpegts_service_stream_note(end, &next, note, sizeof(note), NULL, &hbbtv);
   }
   return hbbtv;
+}
+
+/* the name the RDS of a radio service sends: for a service without one (a
+ * feed of radio stations has no SDT), whatever part of the station name
+ * comes first - a PS that runs through words names it by one of them */
+typedef struct mpegts_service_rds_name {
+  char uuid[UUID_HEX_SIZE];
+  char name[64];
+} mpegts_service_rds_name_t;
+
+static void
+mpegts_service_rds_name_cb ( void *opaque, int disarmed )
+{
+  mpegts_service_rds_name_t *n = opaque;
+  const elementary_stream_t *es;
+  mpegts_service_t *ms;
+  service_t *s;
+  int video = 0;
+
+  if (!disarmed) {
+    tvh_mutex_lock(&global_lock);
+    s = service_find_by_uuid(n->uuid);
+    if (s && idnode_is_instance(&s->s_id, &mpegts_service_class)) {
+      ms = (mpegts_service_t *)s;
+      tvh_mutex_lock(&s->s_stream_mutex);
+      TAILQ_FOREACH(es, &s->s_components.set_all, es_link)
+        if (SCT_ISVIDEO(es->es_type))
+          video = 1;
+      tvh_mutex_unlock(&s->s_stream_mutex);
+      if (!video && (ms->s_dvb_svcname == NULL || ms->s_dvb_svcname[0] == '\0')) {
+        tvh_str_update(&ms->s_dvb_svcname, n->name);
+        tvh_mutex_lock(&s->s_stream_mutex);
+        service_make_nicename(s);
+        tvh_mutex_unlock(&s->s_stream_mutex);
+        tvhinfo(LS_MPEGTS, "%s - named by its RDS: \"%s\"", s->s_nicename, n->name);
+        idnode_changed(&s->s_id);
+        service_refresh_channel(s);
+      }
+    }
+    tvh_mutex_unlock(&global_lock);
+  }
+  free(n);
+}
+
+void
+mpegts_service_rds_name ( const char *service_uuid, const char *name )
+{
+  mpegts_service_rds_name_t *n;
+
+  if (service_uuid == NULL || name == NULL || name[0] == '\0' ||
+      (n = calloc(1, sizeof(*n))) == NULL)
+    return;
+  strlcpy(n->uuid, service_uuid, sizeof(n->uuid));
+  strlcpy(n->name, name, sizeof(n->name));
+  tasklet_arm_alloc(mpegts_service_rds_name_cb, n);
+}
+
+typedef struct mpegts_service_rds_pty {
+  char uuid[UUID_HEX_SIZE];
+  int  pty;
+} mpegts_service_rds_pty_t;
+
+static void
+mpegts_service_rds_pty_cb ( void *opaque, int disarmed )
+{
+  mpegts_service_rds_pty_t *p = opaque;
+  mpegts_service_t *ms;
+  service_t *s;
+
+  if (!disarmed) {
+    tvh_mutex_lock(&global_lock);
+    s = service_find_by_uuid(p->uuid);
+    if (s && idnode_is_instance(&s->s_id, &mpegts_service_class)) {
+      ms = (mpegts_service_t *)s;
+      if (ms->s_rds_pty != p->pty) {
+        tvhdebug(LS_MPEGTS, "%s - programme type by its RDS: %d (was %d)",
+                 s->s_nicename, p->pty, ms->s_rds_pty);
+        ms->s_rds_pty = p->pty;
+        idnode_changed(&s->s_id);
+      }
+    }
+    tvh_mutex_unlock(&global_lock);
+  }
+  free(p);
+}
+
+/* the programme type the RDS of a service tells (PTY 0-31): kept as the
+ * last one it told - from a parser thread, a tasklet sets it */
+void
+mpegts_service_rds_pty ( const char *service_uuid, int pty )
+{
+  mpegts_service_rds_pty_t *p;
+
+  if (service_uuid == NULL || pty < 0 || pty > 31 ||
+      (p = calloc(1, sizeof(*p))) == NULL)
+    return;
+  strlcpy(p->uuid, service_uuid, sizeof(p->uuid));
+  p->pty = pty;
+  tasklet_arm_alloc(mpegts_service_rds_pty_cb, p);
 }
 
 /* whether a service is an HbbTV application and nothing else: its PMT has
@@ -643,9 +814,25 @@ const idclass_t mpegts_service_class =
                      "stream type, a comma between; behind a stream with "
                      "a data broadcast id that id and, for a software "
                      "update, the OUIs it tells; \":h\" behind one that "
-                     "signals HbbTV applications. The last PMT sets it."),
+                     "signals HbbTV applications; \":a\" and the "
+                     "ancillary_data_identifier (hex) behind an audio "
+                     "stream with an ancillary data descriptor, 40 for "
+                     "RDS. The last PMT sets it."),
       .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
       .off      = offsetof(mpegts_service_t, s_pmt_streams),
+    },
+    {
+      .type     = PT_INT,
+      .id       = "rds_pty",
+      .name     = N_("RDS programme type"),
+      .desc     = N_("The programme type the RDS of the service told "
+                     "last (PTY: news, pop music, oldies ...). A station "
+                     "may change it with what is on; DAB services have it "
+                     "from their FIG 0/17 (libdvbdab 2.13 on). None "
+                     "when its RDS told none."),
+      .opts     = PO_RDONLY | PO_EXPERT,
+      .off      = offsetof(mpegts_service_t, s_rds_pty),
+      .list     = mpegts_service_rds_pty_list,
     },
     {
       .type     = PT_STR,

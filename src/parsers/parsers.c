@@ -23,10 +23,13 @@
 #include "parser_hevc.h"
 #include "parser_latm.h"
 #include "parser_teletext.h"
+#include "aac_dse.h"
+#include "rds_uecp.h"
 #include "bitstream.h"
 #include "packet.h"
 #include "streaming.h"
 #include "config.h"
+#include "input.h"
 
 /* parser states */
 #define PARSER_APPEND 0
@@ -62,6 +65,8 @@ typedef int (packet_parser_t)(parser_t *t, parser_es_t *st, size_t len,
 typedef void (aparser_t)(parser_t *t, parser_es_t *st, th_pkt_t *pkt);
 
 static void parser_deliver(parser_t *t, parser_es_t *st, th_pkt_t *pkt);
+static void parse_aac_rds(parser_t *t, parser_es_t *st, const uint8_t *f, int len,
+                          int64_t dts);
 
 /**
  *
@@ -620,6 +625,7 @@ static void parse_mp4a_data(parser_t *t, parser_es_t *st,
 
           int channels = ((p[2] & 0x01) << 2) | ((p[3] & 0xc0) >> 6);
 
+          parse_aac_rds(t, st, p, fsize, dts);
           makeapkt(t, st, p, fsize, dts, duration, channels, sri);
           sbuf_cut(&st->es_buf_a, i + fsize);
           goto again;
@@ -700,6 +706,8 @@ parse_aac(parser_t *t, parser_es_t *st, const uint8_t *data,
 
       if(pkt != NULL) {
         pkt->pkt_err = st->es_buf.sb_err;
+        parse_aac_rds(t, st, pktbuf_ptr(pkt->pkt_payload), pktbuf_len(pkt->pkt_payload),
+                      pkt->pkt_dts);
         parser_deliver(t, st, pkt);
         st->es_buf.sb_err = 0;
       }
@@ -768,6 +776,131 @@ mpa_valid_frame(uint32_t h)
   return 1;
 }
 
+/*
+ * RDS in the ancillary data of the audio frames, of an audio stream whose
+ * ancillary data descriptor tells RDS via UECP - as the frames carry it,
+ * and as pvr.hts of Kodi reads it:
+ * - MPEG audio: the last byte of a frame is 0xFD, the one before it the
+ *   number of data bytes in front of it, bytes of UECP frames in reverse
+ *   order;
+ * - AAC: the bytes of the data stream elements of a frame (aac_dse.c), in
+ *   their order.
+ * A UECP frame spans audio frames. Each whole one with the right CRC
+ * (rds_uecp.c) goes to the RDS stream that is the child of the audio stream
+ * (dvb_psi_pmt.c), as it is: as an RDS stream on a PID of its own has it
+ */
+
+/* the state of the RDS of a stream (parser_rds_feed, parse_rds) */
+static rds_uecp_t *
+parser_rds_state(parser_es_t *st)
+{
+  if (st->es_rds == NULL)
+    st->es_rds = rds_uecp_create();
+  return st->es_rds;
+}
+
+/* what a frame tells about the programme, to the service of st: the first
+ * PS names it when it has no name (mpegts_service_rds_name), the programme
+ * type when it is another one (mpegts_service_rds_pty) */
+static void
+parser_rds_told(parser_es_t *st, rds_uecp_t *r)
+{
+#if ENABLE_MPEGTS
+  char ubuf[UUID_HEX_SIZE];
+  int told = rds_uecp_read(r);
+
+  if (told == 0 || st->es_service == NULL)
+    return;
+  idnode_uuid_as_str(&st->es_service->s_id, ubuf);
+  if (told & RDS_UECP_NAME)
+    mpegts_service_rds_name(ubuf, r->name);
+  if (told & RDS_UECP_PTY)
+    mpegts_service_rds_pty(ubuf, r->pty);
+#endif
+}
+
+/* n bytes of UECP frames from the audio frames of st, in their order
+ * from p on (step 1, or -1: backwards) */
+static void
+parser_rds_feed(parser_t *t, parser_es_t *st, const uint8_t *p, int n, int step,
+                int64_t dts)
+{
+  elementary_stream_t *es;
+  parser_es_t *rds = NULL;
+  rds_uecp_t *r;
+  th_pkt_t *pkt;
+
+  TAILQ_FOREACH(es, &t->prs_components.set_filter, es_filter_link)
+    if (es->es_type == SCT_RDS && es->es_parent_pid == st->es_pid) {
+      rds = (parser_es_t *)es;
+      break;
+    }
+  if (rds == NULL)
+    return;
+  r = parser_rds_state(st);
+  for (; n > 0; n--, p += step)
+    if (rds_uecp_byte(r, *p)) {
+      pkt = pkt_alloc(SCT_RDS, r->buf, r->len, dts, dts, t->prs_current_pcr);
+      parser_deliver(t, rds, pkt);
+      parser_rds_told(st, r);
+    }
+}
+
+void
+parser_rds_text(parser_t *t, parser_es_t *st, const uint8_t *sec, int len)
+{
+  uint8_t out[RDS_UECP_TEXT_MAX];
+  const uint8_t *s;
+  th_pkt_t *pkt;
+  int n;
+
+  /* table 0xF2, no section syntax (no table extension, version): the text,
+   * a NUL behind it, then (left out) the CRC32 */
+  if (len < 5 || sec[0] != 0xf2 || (sec[1] & 0x80))
+    return;
+  s = sec + 3;
+  for (n = 0; n < len - 3 && s[n]; n++);
+  if (n >= len - 3)
+    return;                       /* no NUL: no such text */
+  if ((n = rds_uecp_text(parser_rds_state(st), s, n, out)) == 0)
+    return;
+  pkt = pkt_alloc(SCT_RDS, out, n, t->prs_current_pcr, t->prs_current_pcr,
+                  t->prs_current_pcr);
+  parser_deliver(t, st, pkt);
+}
+
+/* MPEG audio: the bytes at the end of a frame, backwards */
+static void
+parse_mpa_rds(parser_t *t, parser_es_t *st, const uint8_t *frame, int fsize,
+              int64_t dts)
+{
+  int n;
+
+  if (fsize < 8 || frame[fsize - 1] != 0xfd ||
+      (n = frame[fsize - 2]) == 0 || n > fsize - 6)
+    return;
+  parser_rds_feed(t, st, frame + fsize - 3, n, -1, dts);
+}
+
+/* AAC: the bytes of the data stream elements of a frame - an ADTS one (the
+ * frames of LATM come as such too: their block is byte aligned then) of a
+ * single raw_data_block; the sampling frequency index of its header is
+ * that of the AAC core */
+static void
+parse_aac_rds(parser_t *t, parser_es_t *st, const uint8_t *f, int len, int64_t dts)
+{
+  uint8_t dse[1024];
+  int hdr, n;
+
+  if (!st->es_rds_uecp || len < 9 || f[0] != 0xff || (f[1] & 0xf6) != 0xf0 ||
+      (f[6] & 3) != 0)
+    return;
+  hdr = (f[1] & 1) ? 7 : 9;
+  n = aac_dse_read(f, hdr * 8, len * 8, (f[2] >> 2) & 15, dse, sizeof(dse));
+  if (n > 0)
+    parser_rds_feed(t, st, dse, n, 1, dts);
+}
+
 /**
  *
  */
@@ -830,6 +963,8 @@ ok:
         st->es_audio_version = layer;
         service_update_elementary_stream(st->es_service, (elementary_stream_t *)st);
       }
+      if (layer == 2 && st->es_rds_uecp)
+        parse_mpa_rds(t, st, buf + i, fsize, dts);
       makeapkt(t, st, buf + i, fsize, dts, duration,
                channels, mpa_sri[(buf[i+2] >> 2) & 3]);
       i += fsize - 1;
@@ -2327,7 +2462,8 @@ parse_rds(parser_t *t, parser_es_t *st, const uint8_t *data,
           int len, int start)
 {
   th_pkt_t *pkt;
-  int psize, hlen;
+  rds_uecp_t *r;
+  int psize, hlen, i;
   const uint8_t *buf;
   const uint8_t *d;
 
@@ -2362,6 +2498,13 @@ parse_rds(parser_t *t, parser_es_t *st, const uint8_t *data,
 
   if(psize < 2 || buf[0] != 0xfe || buf[psize-1] != 0xff)
     return;
+
+  /* the frames of the PES (several, from libdvbdab): the name and the
+   * programme type */
+  r = parser_rds_state(st);
+  for (i = 0; i < psize; i++)
+    if (rds_uecp_byte(r, buf[i]))
+      parser_rds_told(st, r);
 
   if(psize > 2) {
     pkt = pkt_alloc(st->es_type, buf, psize,

@@ -355,6 +355,8 @@ SRCS-2 += \
 	src/parsers/parser_h264.c \
 	src/parsers/parser_hevc.c \
 	src/parsers/parser_latm.c \
+	src/parsers/aac_dse.c \
+	src/parsers/rds_uecp.c \
 	src/parsers/parser_avc.c \
 	src/parsers/parser_teletext.c
 
@@ -997,7 +999,7 @@ endif
 ${BUILDDIR}/libdecap_stamp: ${BUILDDIR}/decap/build/.tvh_built
 	@touch $@
 
-${BUILDDIR}/decap/build/.tvh_built: Makefile.decap
+${BUILDDIR}/decap/build/.tvh_built: Makefile.decap Makefile.ffmpeg
 ifeq ($(CONFIG_PCLOUD_CACHE),yes)
 	$(MAKE) -f Makefile.decap libcacheget
 	$(MAKE) -f Makefile.decap build

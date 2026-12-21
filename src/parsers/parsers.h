@@ -51,6 +51,8 @@ struct parser_es {
   int       es_parser_ptr;
   int       es_meta_change;
   void     *es_priv;          /* Parser private data */
+  struct rds_uecp *es_rds;    /* its RDS, or that of its audio frames
+                                 (parsers.c, parser_rds_feed) */
   sbuf_t    es_buf_a;         /* Audio packet reassembly */
   uint8_t  *es_global_data;
   int       es_global_data_len;
@@ -133,6 +135,11 @@ void parse_mpeg_ts(parser_t *t, parser_es_t *st, const uint8_t *data,
                    int len, int start, int err);
 
 void parser_enqueue_packet(struct service *t, parser_es_t *st, th_pkt_t *pkt);
+
+/* a short private section of text (table 0xF2) to the RDS stream st of its
+ * PID as RadioText (dvb_psi_pmt.c: es_rds_sections); sec: from its table
+ * id to its end without the CRC */
+void parser_rds_text(parser_t *t, parser_es_t *st, const uint8_t *sec, int len);
 
 void parser_set_stream_vparam(parser_es_t *st, int width, int height, int duration);
 

@@ -1876,6 +1876,8 @@ void service_save ( service_t *t, htsmsg_t *m )
         htsmsg_add_u32(sub, "audio_frame", st->es_audio_frame);
       if (st->es_receiver_mix)
         htsmsg_add_u32(sub, "receivermix", 1);
+      if (st->es_ancillary_data)
+        htsmsg_add_u32(sub, "ancillarydata", st->es_ancillary_data);
     }
 
     if(st->es_type == SCT_CA) {
@@ -1898,8 +1900,11 @@ void service_save ( service_t *t, htsmsg_t *m )
       htsmsg_add_u32(sub, "ancillartyid", st->es_ancillary_id);
     }
 
-    if(st->es_type == SCT_TEXTSUB)
+    /* (the RDS of an audio stream is a child of it too) */
+    if(st->es_type == SCT_TEXTSUB || (st->es_type == SCT_RDS && st->es_parent_pid))
       htsmsg_add_u32(sub, "parentpid", st->es_parent_pid);
+    if(st->es_type == SCT_RDS && st->es_rds_sections)
+      htsmsg_add_u32(sub, "rdssections", 1);
 
     if(st->es_component_tag_set)
       htsmsg_add_u32(sub, "componenttag", st->es_component_tag);
@@ -2085,6 +2090,12 @@ void service_load ( service_t *t, htsmsg_t *c )
       if(SCT_ISAUDIO(type) && !htsmsg_get_u32(c, "receivermix", &u32))
         st->es_receiver_mix = u32 != 0;
 
+      /* (the RDS flag the PMT sets: known before it is read again) */
+      if(SCT_ISAUDIO(type) && !htsmsg_get_u32(c, "ancillarydata", &u32) && u32 <= 0xff) {
+        st->es_ancillary_data = u32;
+        st->es_rds_uecp = (u32 & 0x40) != 0;
+      }
+
       if(!htsmsg_get_u32(c, "position", &u32))
         st->es_position = u32;
 
@@ -2099,10 +2110,12 @@ void service_load ( service_t *t, htsmsg_t *c )
 	        st->es_ancillary_id = u32;
       }
 
-      if(type == SCT_TEXTSUB) {
+      if(type == SCT_TEXTSUB || type == SCT_RDS) {
         if(!htsmsg_get_u32(c, "parentpid", &u32))
 	        st->es_parent_pid = u32;
       }
+      if(type == SCT_RDS && !htsmsg_get_u32(c, "rdssections", &u32))
+        st->es_rds_sections = u32 != 0;
 
       if(!htsmsg_get_u32(c, "componenttag", &u32) && u32 <= 0xff) {
         st->es_component_tag = u32;

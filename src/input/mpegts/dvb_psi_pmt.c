@@ -372,7 +372,55 @@ dvb_pmt_hbbtv_table_remove(mpegts_mux_t *mm, elementary_stream_t *st)
     mpegts_table_destroy(mt);
 }
 
-/** 
+/*
+ * The RDS of an audio stream (MPEG audio, AAC) whose ancillary data
+ * descriptor tells RDS via UECP: the UECP frames in its audio frames - at
+ * the end of an MPEG audio frame, in the data stream elements of AAC
+ * (parsers.c takes them out) - make a stream of their own, an RDS stream as
+ * one on a PID of its own is - for a client that shows the radio text of a
+ * station. It is
+ * a child of the audio stream on a PID beyond the TS ones, as a teletext
+ * subtitle page is. None where the service has an RDS stream on a PID: the
+ * clients take that one (but a PID of text sections is one by its stream
+ * type only, it may have no text: both then). Returns the PMT update flags
+ */
+static uint32_t
+psi_pmt_rds_streams(elementary_set_t *set)
+{
+  elementary_stream_t *st, *rds;
+  uint32_t update = 0;
+
+  TAILQ_FOREACH(st, &set->set_all, es_link)
+    if (st->es_type == SCT_RDS && st->es_parent_pid == 0 && !st->es_delete_me &&
+        !st->es_rds_sections)
+      return 0;
+  TAILQ_FOREACH(st, &set->set_all, es_link) {
+    if ((st->es_type != SCT_MPEG2AUDIO && st->es_type != SCT_AAC && st->es_type != SCT_MP4A) ||
+        st->es_delete_me || !st->es_rds_uecp ||
+        st->es_pid <= 0 || st->es_pid >= 8192)
+      continue;
+    rds = elementary_stream_find_parent(set, DVB_RDS_ANC_BASE + st->es_pid, st->es_pid);
+    if (rds == NULL || rds->es_type != SCT_RDS) {
+      update |= PMT_UPDATE_NEW_STREAM;
+      rds = elementary_stream_create_parent(set, DVB_RDS_ANC_BASE + st->es_pid,
+                                            st->es_pid, SCT_RDS);
+      rds->es_type = SCT_RDS;
+    }
+    rds->es_delete_me = 0;
+    /* (behind all streams of the PMT, as the teletext subtitles are) */
+    if (rds->es_position != st->es_position + 2000) {
+      rds->es_position = st->es_position + 2000;
+      update |= PMT_REORDERED;
+    }
+    if (memcmp(rds->es_lang, st->es_lang, 4)) {
+      memcpy(rds->es_lang, st->es_lang, 4);
+      update |= PMT_UPDATE_LANGUAGE;
+    }
+  }
+  return update;
+}
+
+/**
  * PMT parser, from ISO 13818-1 and ETSI EN 300 468
  */
 uint32_t
@@ -403,6 +451,8 @@ dvb_psi_parse_pmt
   int tt_initial_page;
   int video_stream;
   int rds_uecp;
+  int ancillary_data;  /* its ancillary_data_identifier, -1 no descriptor */
+  int rds_sections;    /* a PID of text sections: an RDS stream of that text */
   int ac4;
   int pcr_shared = 0;
   const char *lang;
@@ -507,6 +557,8 @@ dvb_psi_parse_pmt
     component_tag = -1;
     subtitling_type = -1;
     rds_uecp = 0;
+    ancillary_data = -1;
+    rds_sections = 0;
     es_ca = 0;
     ac4 = 0;
     tt_position = 1000;
@@ -578,6 +630,18 @@ dvb_psi_parse_pmt
 
     case 0x87:	/* ATSC */
       hts_stream_type = SCT_EAC3;
+      break;
+
+    case 0xff:
+      /* A PID of stream type 0xFF with no descriptor in a radio service:
+       * some stations send the text of what is on there, in short private
+       * sections (table 0xF2: the text ended by a NUL, a CRC32; 13E
+       * 12149 V). Its RDS stream gets RadioText of such sections only -
+       * a PID with anything else in it makes none. */
+      if (dllen == 0 && ms && service_is_radio((service_t *)ms)) {
+        hts_stream_type = SCT_RDS;
+        rds_sections = 1;
+      }
       break;
 
     default:
@@ -677,6 +741,7 @@ dvb_psi_parse_pmt
         if(dlen < 1)
           break;
 
+        ancillary_data = ptr[0];
         if((ptr[0] & 0x40) == 0x40) /* ancillary_data_id : RDS via UECP */
           rds_uecp = 1;
 
@@ -723,6 +788,11 @@ dvb_psi_parse_pmt
     }
     if (listed_es && hbbtv && listed_len + 3 < sizeof(listed))
       listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":h");
+    /* (":a<identifier>" behind one with an ancillary data descriptor: which
+     * data its audio frames carry, RDS for one) */
+    if (listed_es && ancillary_data >= 0 && listed_len + 5 < sizeof(listed))
+      listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":a%02x",
+                             ancillary_data);
 
     if (supp_lang)
       lang = supp_lang;
@@ -838,6 +908,15 @@ dvb_psi_parse_pmt
         update |= PMT_UPDATE_RDS_UECP;
       }
 
+      if(st->es_rds_sections != rds_sections) {
+        st->es_rds_sections = rds_sections;
+        update |= PMT_UPDATE_RDS_UECP;
+      }
+
+      /* (what else the frames carry changes nothing for the clients: the
+       * list of the streams tells it, and is saved with it) */
+      st->es_ancillary_data = ancillary_data > 0 ? ancillary_data : 0;
+
       if(component_tag >= 0 ?
            !st->es_component_tag_set || st->es_component_tag != component_tag :
            st->es_component_tag_set) {
@@ -851,6 +930,8 @@ dvb_psi_parse_pmt
     }
     position++;
   }
+
+  update |= psi_pmt_rds_streams(set);
 
   /* the list of the streams, for a service: kept when it is another now */
   if (ms) {

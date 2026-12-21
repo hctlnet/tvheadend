@@ -171,6 +171,18 @@ ts_recv_hbbtv1_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
 }
 
 /**
+ * A section of text on a PID that its PMT gave no meaning (table 0xF2,
+ * dvb_psi_pmt.c): the RadioText of its RDS stream when it is such a text
+ */
+static void
+ts_recv_rdstext_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
+{
+  parser_es_t *pes = (parser_es_t *)mt->mt_opaque;
+
+  parser_rds_text(pes->es_parser, pes, buf, len);
+}
+
+/**
  * DSM-CC stream descriptor section (table 0x3D): passed on as it is,
  * with its CRC or checksum - only one with a wrong CRC32 is dropped
  * (the section syntax indicator set; without it a checksum, not checked)
@@ -236,6 +248,10 @@ static void parser_input_mpegts(parser_t *prs, pktbuf_t *pb)
     } else if (pes->es_type == SCT_DSMCC) {
       dvb_table_parse(&pes->es_psi, "parser", tsb, 188, 0, 0, ts_recv_dsmcc_cb);
       continue;
+    } else if (pes->es_type == SCT_RDS && pes->es_rds_sections) {
+      /* (with their CRC32: a section with a wrong one is dropped) */
+      dvb_table_parse(&pes->es_psi, "parser", tsb, 188, 1, 0, ts_recv_rdstext_cb);
+      continue;
     }
 
     if (off <= 188)
@@ -267,6 +283,9 @@ static void parser_init_es(parser_es_t *pes, parser_t *prs)
   if (pes->es_type == SCT_DSMCC && pes->es_psi.mt_name == NULL)
     dvb_table_parse_init(&pes->es_psi, "dsmcc", LS_TS, pes->es_pid,
                          0x3d, 0xff, pes);
+  if (pes->es_type == SCT_RDS && pes->es_rds_sections && pes->es_psi.mt_name == NULL)
+    dvb_table_parse_init(&pes->es_psi, "rdstext", LS_TS, pes->es_pid,
+                         0xf2, 0xff, pes);
 }
 
 /**
@@ -279,6 +298,8 @@ static void parser_clean_es(parser_es_t *pes)
     parser_latm_clean(pes);
   free(pes->es_priv);
   pes->es_priv = NULL;
+  free(pes->es_rds);
+  pes->es_rds = NULL;
 
   streaming_queue_clear(&pes->es_backlog);
 
