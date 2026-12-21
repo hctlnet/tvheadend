@@ -54,17 +54,17 @@ LIBDVBCSA_TB   = $(LIBDVBCSA).tar.gz
 LIBDVBCSA_URL  = https://github.com/oe-mirrors/libdvbcsa/archive/$(LIBDVBCSA_REF).tar.gz
 LIBDVBCSA_SHA1 = 56329166d20aa29e4ff178bf71ff3c361af87a80
 
-LIBDVBDAB_VER  = 2.13.0
+LIBDVBDAB_VER  = 2.13.1
 LIBDVBDAB      = libdvbdab-$(LIBDVBDAB_VER)
 LIBDVBDAB_TB   = $(LIBDVBDAB).tar.gz
 LIBDVBDAB_URL  = https://github.com/hctlnet/libdvbdab/archive/refs/tags/v$(LIBDVBDAB_VER).tar.gz
-LIBDVBDAB_SHA1 = 0ee84fe5cdef27e83b3743d6724bfa3445e734f1
+LIBDVBDAB_SHA1 = 9689d976f1437123099bae46523a03af26e77844
 
-TVHDECAP_VER   = 0.7.1
+TVHDECAP_VER   = 0.8.0
 TVHDECAP       = tvh-decap-$(TVHDECAP_VER)
 TVHDECAP_TB    = $(TVHDECAP).tar.gz
 TVHDECAP_URL   = https://github.com/hctlnet/tvh-decap/archive/refs/tags/v$(TVHDECAP_VER).tar.gz
-TVHDECAP_SHA1  = 72b53cb67e1609229d698abe34ff14ce679a4f61
+TVHDECAP_SHA1  = 1c0e50cdbe7f760d35408e170e6bc4723d03e9e6
 
 DECAPAIR_VER   = 0.1.0
 DECAPAIR       = tvh-decap-air-$(DECAPAIR_VER)
@@ -127,8 +127,9 @@ CMAKE_OPTS := -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
 # ###########################################################################
 
 #
-# FFmpeg for the plugins: avcodec and avutil, the AAC decoder, the AAC and
-# MP2 encoders
+# FFmpeg for the plugins: avcodec, avutil and swresample, the AAC and Opus
+# decoders (Opus: the rtp-av stage of tvh-decap; it needs swresample), the
+# AAC and MP2 encoders
 #
 
 $(LIB_ROOT)/$(FFMPEG)/.tvh_download:
@@ -136,14 +137,18 @@ $(LIB_ROOT)/$(FFMPEG)/.tvh_download:
 	$(call UNTAR,$(FFMPEG_TB),j)
 	@touch $@
 
+# (configured anew when this file changes: its options are here, and a
+# build tree of an older version keeps the FFmpeg it had otherwise)
 $(LIB_ROOT)/$(FFMPEG)/.tvh_build: \
+		$(DIR)/Makefile.decap \
 		$(LIB_ROOT)/$(FFMPEG)/.tvh_download
 	cd $(LIB_ROOT)/$(FFMPEG) && ./configure \
 		--prefix=$(AVPREFIX) --cc="$(CC)" \
 		--enable-static --disable-shared --enable-pic \
 		--disable-all --disable-autodetect --disable-x86asm \
-		--enable-avcodec --enable-avutil \
-		--enable-decoder=aac --enable-encoder=aac --enable-encoder=mp2 \
+		--enable-avcodec --enable-avutil --enable-swresample \
+		--enable-decoder=aac --enable-decoder=opus \
+		--enable-encoder=aac --enable-encoder=mp2 \
 		--disable-programs --disable-doc
 	$(MAKE) -C $(LIB_ROOT)/$(FFMPEG) install
 	@touch $@
@@ -222,12 +227,15 @@ $(LIB_ROOT)/$(TVHDECAP)/.tvh_download:
 
 $(LIB_ROOT)/$(TVHDECAP)/.tvh_build: \
 		$(LIB_ROOT)/$(LIBDVBDAB)/.tvh_build \
+		$(LIB_ROOT)/$(FFMPEG)/.tvh_build \
 		$(TVHDECAP_DEPS) \
 		$(LIB_ROOT)/$(TVHDECAP)/.tvh_download
 	@rm -rf $(LIB_ROOT)/$(TVHDECAP)/build
 	$(PKGCONF_ENV) $(MAKE) -C $(LIB_ROOT)/$(TVHDECAP) CC="$(CC)" \
 		PREFIX=$(EPREFIX) PLUGINDIR=$(PLUGINS_OUT) EXTDIR=$(EXTDIR) \
-		DVBDAB=$(EPREFIX) CSA_PREFIX=$(CSA_PREFIX) install
+		DVBDAB=$(EPREFIX) CSA_PREFIX=$(CSA_PREFIX) \
+		AV_LIBS="$$($(PKGCONF_ENV) $(PKG_CONFIG) --static --libs libavcodec libswresample libavutil)" \
+		AV_CFLAGS="$$($(PKGCONF_ENV) $(PKG_CONFIG) --cflags libavcodec)" install
 	@touch $@
 
 #
