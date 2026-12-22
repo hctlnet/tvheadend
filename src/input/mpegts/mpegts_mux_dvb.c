@@ -792,12 +792,15 @@ dvb_mux_dvbs_class_modcod_worst_get ( void *o )
   return &prop_sbuf_ptr;
 }
 
-/* dB; 0: none known (no MODCOD of the table needs exactly 0.00 dB) */
+/* dB; 0: none known (no MODCOD of the table needs exactly 0.00 dB). A
+ * sub-mux that is not tuned itself (one taken out of the BBFrames or a
+ * stream of its transponder): the MODCODs its frames come in are those of
+ * its transponder, and its tuning is none to go by */
 static const void *
 dvb_mux_dvbs_class_cn_need_get ( void *o )
 {
   static double need;
-  int n = dvb_mux_cn_need(o, NULL);
+  int n = dvb_mux_own_tune((mpegts_mux_t *)o) ? dvb_mux_cn_need(o, NULL) : INT_MIN;
 
   need = n == INT_MIN ? 0 : n / 100.0;
   return &need;
@@ -1010,7 +1013,8 @@ const idclass_t dvb_mux_dvbs_class =
                      "any margin of the tuner: APSK through the non-linear "
                      "amplifier of a satellite. None seen yet (the mux never "
                      "locked): that of the MODCOD of its tuning. 0: none "
-                     "known."),
+                     "known, and for a sub-mux that is not tuned itself (its "
+                     "transponder tells it)."),
       .get      = dvb_mux_dvbs_class_cn_need_get,
       .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
     },
