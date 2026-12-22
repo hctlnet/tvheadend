@@ -2174,7 +2174,7 @@ function addressTitle(node: MuxTreeNode): string | undefined {
 
 /* what a row carries, the whole of it in the title (the cell cuts it) */
 function infoTitle(node: MuxTreeNode): string {
-  return node.virtual
+  return node.virtual || (!node.row.sub_info && node.ownInfo)
     ? t('What the last scan found in it: {0}', nodeInfo(node))
     : t('What the last scan of its parent found it to carry: {0}', nodeInfo(node))
 }
