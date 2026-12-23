@@ -18,6 +18,7 @@ import {
   serviceTypeTitle,
   levelText,
   MUX_FIELDS,
+  headIds,
   muxHead,
   nodesTo,
   orbitalText,
@@ -1554,6 +1555,7 @@ describe('the head of a view of a mux', () => {
     expect(muxHead(buildMuxTree(rows(), stageTitle), 't', net)).toEqual({
       carrier: ['30°W', '12583.14V', 'SR 16900'],
       network: 'ABERTIS',
+      ids: {},
       way: [],
     })
   })
@@ -1562,21 +1564,59 @@ describe('the head of a view of a mux', () => {
     expect(muxHead(buildMuxTree(rows(), stageTitle), 'm', net)).toEqual({
       carrier: ['30°W', '12583.14V', 'SR 16900'],
       network: 'ABERTIS',
+      ids: {},
       way: [
-        { text: 'PID 8008 (TS piped in a PID)', network: '' },
-        { text: 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096)', network: 'RGE2' },
+        { text: 'PID 8008 (TS piped in a PID)', network: '', ids: {} },
+        { text: 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096)', network: 'RGE2', ids: {} },
       ],
+    })
+  })
+
+  it('tells the ids of the transport stream of the carrier and of each level below it', () => {
+    const r = rows()
+    Object.assign(r[0], { onid: 1, tsid: 1048 })
+    Object.assign(r[1], { onid: 8916, tsid: 8 })
+    /* (none read yet: tvheadend keeps 65536 then) */
+    Object.assign(r[2], { onid: 65536, tsid: 65536 })
+    const head = muxHead(buildMuxTree(r, stageTitle), 'm', net)
+    expect(head?.ids).toEqual({ onid: 1, tsid: 1048 })
+    expect(head?.way.map((w) => w.ids)).toEqual([{ onid: 8916, tsid: 8 }, {}])
+  })
+
+  it('tells an ensemble by its ensemble id, and no id a stage made up itself', () => {
+    const stages = [
+      { name: 'fm', title: 'FM station', in: 'IQ', out: 'TS', made_tsid: true, made_onid: true },
+      { name: 'dab-tsni', title: 'DAB (TS NI)', in: 'TS', out: 'TS', made_onid: true },
+    ]
+    expect(headIds({ uuid: 'e', name: 'e', parent: 't', chain: 'dab-tsni pid=1062', onid: 1, tsid: 0x10c0 }, stages)).toEqual({
+      eid: '0x10C0',
+    })
+    /* (an ensemble without FIC has none) */
+    expect(headIds({ uuid: 'e', name: 'e', parent: 't', chain: 'dab-tsni pid=1062', tsid: 0xffff }, stages)).toEqual({})
+    expect(headIds({ uuid: 'f', name: 'f', parent: 't', chain: 'fm freq=99900000', onid: 1, tsid: 1 }, stages)).toEqual({
+      made_onid: true,
+      made_tsid: true,
+    })
+    /* a stage the server does not list: the ids as they were read */
+    expect(headIds({ uuid: 'f', name: 'f', parent: 't', chain: 'fm freq=99900000', onid: 1, tsid: 1 })).toEqual({
+      onid: 1,
+      tsid: 1,
     })
   })
 
   it('writes the address of a level as the PIDs are written', () => {
     const head = muxHead(buildMuxTree(rows(), stageTitle), 'p', net, 'hex')
-    expect(head?.way).toEqual([{ text: 'PID 8008 (TS piped in a PID, PID 0x1F48)', network: '' }])
+    expect(head?.way).toEqual([{ text: 'PID 8008 (TS piped in a PID, PID 0x1F48)', network: '', ids: {} }])
   })
 
   it('heads a mux of a network without a position by the name of the network', () => {
     const tree = buildMuxTree([{ uuid: 'c', name: '306MHz', symbolrate: 6900000 }], stageTitle)
-    expect(muxHead(tree, 'c', { name: 'Cable' })).toEqual({ carrier: ['Cable', '306MHz', 'SR 6900'], network: '', way: [] })
+    expect(muxHead(tree, 'c', { name: 'Cable' })).toEqual({
+      carrier: ['Cable', '306MHz', 'SR 6900'],
+      network: '',
+      ids: {},
+      way: [],
+    })
   })
 
   it('has none for a mux that is not in the tree', () => {

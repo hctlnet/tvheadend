@@ -66,7 +66,7 @@ import {
   type OpenKind,
 } from './muxInside'
 import { idText, parseNit, serviceList, serviceSummary, type NitNetwork, type NitTs } from './nit'
-import type { MuxHead } from './muxTree'
+import type { HeadIds, MuxHead } from './muxTree'
 import {
   addSections,
   eventText,
@@ -75,6 +75,7 @@ import {
   parseEit,
   parseSdt,
   patPrograms,
+  patTsid,
   runningText,
   sectionsOf,
   utcText,
@@ -460,19 +461,37 @@ onBeforeUnmount(stopLive)
  * rate, the network its NIT names - and below it, for a sub-mux, the way
  * down to that. The network of the mux in view is the one its NIT names
  * now, once that has come; till then, and for the levels above it, the one
- * the last scan kept. */
+ * the last scan kept. So the ids of the transport stream, after the
+ * network: of the mux in view the transport stream its PAT tells and the
+ * original network the SDT of this one tells, once they have come. */
 const liveNetwork = computed(() => networks.value.find((n) => n.actual)?.name || '')
+const liveIds = computed(() => {
+  const own = sdtActual.value[0]
+  return { onid: own?.onid, tsid: patTsid(sectionsOf(sections.value, 0x00)) ?? own?.tsid }
+})
+function idsText(ids: HeadIds, inView: boolean): string[] {
+  if (ids.eid) return [t('EId {0}', ids.eid)]
+  const live = inView ? liveIds.value : undefined
+  const onid = ids.made_onid ? undefined : (live?.onid ?? ids.onid)
+  const tsid = ids.made_tsid ? undefined : (live?.tsid ?? ids.tsid)
+  return [
+    onid === undefined ? '' : t('ONID {0}', idText(onid)),
+    tsid === undefined ? '' : t('TSID {0}', idText(tsid)),
+  ]
+}
 const header = computed(() => {
   const h = props.head
   if (!h) return props.name || t('PIDs')
-  const network = h.way.length ? h.network : liveNetwork.value || h.network
-  return [...h.carrier, network].filter(Boolean).join(' · ')
+  const inView = !h.way.length
+  const network = inView ? liveNetwork.value || h.network : h.network
+  return [...h.carrier, network, ...idsText(h.ids, inView)].filter(Boolean).join(' · ')
 })
 const way = computed(() => {
   const levels = props.head?.way ?? []
   return levels.map((w, i) => {
-    const network = i === levels.length - 1 ? liveNetwork.value || w.network : w.network
-    return network ? `${w.text} · ${network}` : w.text
+    const inView = i === levels.length - 1
+    const network = inView ? liveNetwork.value || w.network : w.network
+    return [w.text, network, ...idsText(w.ids, inView)].filter(Boolean).join(' · ')
   })
 })
 

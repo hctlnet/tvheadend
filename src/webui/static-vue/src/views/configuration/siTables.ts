@@ -97,6 +97,12 @@ export function patPrograms(sections: string[]): PatProgram[] {
   return [...out].map(([program, pid]) => ({ program, pid })).sort((a, b) => a.program - b.program)
 }
 
+/* the transport stream id the PAT tells, undefined no PAT yet */
+export function patTsid(sections: string[]): number | undefined {
+  const b = sections.map(hexBytes).find((x) => x.length >= 8 && x[0] === 0x00)
+  return b ? u16(b, 3) : undefined
+}
+
 /* a service as an SDT tells it */
 export interface SdtService {
   /* of the transport stream of the mux (table 0x42), not of another one */

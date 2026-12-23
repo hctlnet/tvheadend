@@ -10,6 +10,7 @@ import {
   parsePmt,
   parseSdt,
   patPrograms,
+  patTsid,
   runningText,
   sectionsOf,
   utcText,
@@ -77,6 +78,12 @@ describe('patPrograms', () => {
     ])
     expect(patPrograms([])).toEqual([])
     expect(patPrograms([sdt(0x42, 1, 1, [])])).toEqual([])
+  })
+
+  it('tells the transport stream id of the PAT', () => {
+    expect(patTsid([sdt(0x42, 7, 1, []), pat([[0, 16]])])).toBe(1101)
+    expect(patTsid([])).toBeUndefined()
+    expect(patTsid([sdt(0x42, 7, 1, [])])).toBeUndefined()
   })
 })
 

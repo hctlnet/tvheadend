@@ -482,7 +482,7 @@ describe('MuxPidsDialog', () => {
         visible: true,
         uuid: 'm1',
         name: '11273H',
-        head: { carrier: ['19.2°E', '11273H', 'SR 22000'], network: 'Kept', way: [] },
+        head: { carrier: ['19.2°E', '11273H', 'SR 22000'], network: 'Kept', ids: {}, way: [] },
       },
       global: { plugins: [PrimeVue], stubs: { Dialog: DIALOG_PASSTHROUGH_STUB } },
     })
@@ -506,9 +506,10 @@ describe('MuxPidsDialog', () => {
         head: {
           carrier: ['30°W', '12583.14V', 'SR 16900'],
           network: 'ABERTIS',
+          ids: {},
           way: [
-            { text: 'PID 8008 (TS in a PID)', network: '' },
-            { text: 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096)', network: 'RGE2' },
+            { text: 'PID 8008 (TS in a PID)', network: '', ids: {} },
+            { text: 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096)', network: 'RGE2', ids: {} },
           ],
         },
       },
@@ -523,6 +524,59 @@ describe('MuxPidsDialog', () => {
     await flushPromises()
     expect(w.find('.dialog-stub').attributes('header')).toBe('30°W · 12583.14V · SR 16900 · ABERTIS')
     expect(way()).toEqual(['PID 8008 (TS in a PID)', 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096) · ASTRA'])
+    w.unmount()
+  })
+
+  it('tells the ids of the transport stream after the network: those of the last scan, then those in view', async () => {
+    /* the PAT of TS 1101, and the SDT of this one: original network 1 */
+    const tables = [pat([[0, 16]]), sdt(0x42, 1101, 1, [{ sid: 28106, name: 'Das Erste HD' }])]
+    serve({ live: false, active: true }, [answer(1), { ...answer(2), view: 3, gen: 1, sections: tables }])
+    const w = mount(MuxPidsDialog, {
+      props: {
+        visible: true,
+        uuid: 'm1',
+        name: '11273H',
+        head: { carrier: ['19.2°E', '11273H', 'SR 22000'], network: 'ASTRA', ids: { onid: 5, tsid: 7 }, way: [] },
+      },
+      global: { plugins: [PrimeVue], stubs: { Dialog: DIALOG_PASSTHROUGH_STUB } },
+    })
+    await flushPromises()
+    const header = () => w.find('.dialog-stub').attributes('header')
+    expect(header()).toBe('19.2°E · 11273H · SR 22000 · ASTRA · ONID 5 (0x0005) · TSID 7 (0x0007)')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(header()).toBe('19.2°E · 11273H · SR 22000 · ASTRA · ONID 1 (0x0001) · TSID 1101 (0x044D)')
+    w.unmount()
+  })
+
+  it('tells the ids of each level of the way: of the carrier as kept, of an ensemble its id, none a stage made up', async () => {
+    const tables = [pat([[0, 16]]), sdt(0x42, 1101, 1, [{ sid: 1, name: 'x' }])]
+    serve({ live: false, active: true }, [answer(1), { ...answer(2), view: 3, gen: 1, sections: tables }])
+    const w = mount(MuxPidsDialog, {
+      props: {
+        visible: true,
+        uuid: 'm1',
+        name: 'sub',
+        head: {
+          carrier: ['7°E', '12092.1H', 'SR 30000'],
+          network: 'Kabelkiosk',
+          ids: { onid: 158, tsid: 9200 },
+          way: [
+            { text: 'PID 1062 (DAB ensemble)', network: '', ids: { eid: '0x10C0' } },
+            { text: 'made (TS)', network: '', ids: { made_onid: true, made_tsid: true } },
+          ],
+        },
+      },
+      global: { plugins: [PrimeVue], stubs: { Dialog: DIALOG_PASSTHROUGH_STUB } },
+    })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    /* the tables in view are those of the last level: the carrier keeps its own */
+    expect(w.find('.dialog-stub').attributes('header')).toBe(
+      '7°E · 12092.1H · SR 30000 · Kabelkiosk · ONID 158 (0x009E) · TSID 9200 (0x23F0)'
+    )
+    expect(w.findAll('.mux-pids__way li').map((x) => x.text())).toEqual(['PID 1062 (DAB ensemble) · EId 0x10C0', 'made (TS)'])
     w.unmount()
   })
 

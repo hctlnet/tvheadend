@@ -1993,7 +1993,7 @@ function openPids(r: FlatRow) {
   if (!r.node) return
   pidsUuid.value = r.node.row.uuid
   pidsName.value = r.node.row.name || r.node.label || ''
-  pidsHead.value = r.net ? muxHead(trees.value[r.net.uuid] ?? [], r.node.row.uuid, r.net, pidFormat.value) : null
+  pidsHead.value = r.net ? muxHead(trees.value[r.net.uuid] ?? [], r.node.row.uuid, r.net, pidFormat.value, stages.value) : null
   pidsVisible.value = true
 }
 
