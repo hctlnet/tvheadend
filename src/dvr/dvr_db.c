@@ -475,6 +475,8 @@ dvr_entry_other_variant(const dvr_entry_t *de)
 
 static int dvr_entry_fuzzy_match
   (dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window);
+static int dvr_entry_fuzzy_match_episode
+  (dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window, int episode);
 
 /* Does the entry follow the event the schedule has at this time? One of
  * another variant does not where that variant shows something else */
@@ -511,6 +513,15 @@ dvr_entry_by_variant(const dvr_entry_t *de)
                                 de->de_start, de->de_stop);
 }
 
+/* Has the entry no episode number? */
+static int
+dvr_entry_no_episode(const dvr_entry_t *de)
+{
+  static const epg_episode_num_t none;
+
+  return epg_episode_number_cmpfull(&de->de_epnum, &none) == 0;
+}
+
 /* Returns whether an entry with a variant name that has no schedule event
  * may take this one. The event must overlap the time of the entry: an
  * event with the same title elsewhere in the update window may be another
@@ -519,7 +530,9 @@ dvr_entry_by_variant(const dvr_entry_t *de)
  * name. An entry that follows its own variant takes only the event that
  * starts at its start time, and only if its variant is known to show the
  * same programme there. The event ID is not compared in that case, because
- * each variant has its own IDs. */
+ * each variant has its own IDs. Nor is the episode number where the entry
+ * has none: the events of a variant carry no number, so an entry that
+ * followed one lost the number the schedule had given it. */
 static int
 dvr_entry_variant_relink(dvr_entry_t *de, epg_broadcast_t *e)
 {
@@ -531,7 +544,7 @@ dvr_entry_variant_relink(dvr_entry_t *de, epg_broadcast_t *e)
   if (e->start != de->de_start || dvr_entry_variant_event(de) == NULL ||
       !dvr_entry_follows_schedule(de, e->start))
     return 0;
-  return dvr_entry_fuzzy_match(de, e, 0, 0);
+  return dvr_entry_fuzzy_match_episode(de, e, 0, 0, !dvr_entry_no_episode(de));
 }
 
 int
@@ -1010,6 +1023,14 @@ dvr_entry_get_episode(epg_broadcast_t *bcast, char *buf, int len)
 static int
 dvr_entry_fuzzy_match(dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window)
 {
+  return dvr_entry_fuzzy_match_episode(de, e, eid, time_window, 1);
+}
+
+/* ... episode: the episode numbers must be the same too */
+static int
+dvr_entry_fuzzy_match_episode
+  (dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window, int episode)
+{
   time_t t1, t2;
   const char *title1, *title2;
   epg_episode_num_t epnum;
@@ -1040,9 +1061,11 @@ dvr_entry_fuzzy_match(dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t
     return 0;
 
   /* episode check */
-  epg_broadcast_get_epnum(e, &epnum);
-  if (epg_episode_number_cmpfull(&epnum, &de->de_epnum))
-    return 0;
+  if (episode) {
+    epg_broadcast_get_epnum(e, &epnum);
+    if (epg_episode_number_cmpfull(&epnum, &de->de_epnum))
+      return 0;
+  }
 
   return 1;
 }
