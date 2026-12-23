@@ -361,6 +361,33 @@ psi_desc_supplementary_audio(const uint8_t *ptr, int size,
     *lang = lang_code_get2((const char*)ptr + 2, 3);
 }
 
+/* the PIDs of private sections (stream type 0x05) of its last PMT that
+ * are no HbbTV streams: those an AIT may come on all the same (at most
+ * max); their number. With s_stream_mutex */
+static int
+dvb_pmt_ait_probe_pids(mpegts_service_t *s, uint16_t *out, int max)
+{
+  const elementary_stream_t *es;
+  const char *p;
+  char *end, *e;
+  unsigned long pid, type;
+  int n = 0;
+
+  for (p = s->s_pmt_streams; p && *p && n < max; p++) {
+    pid = strtoul(p, &end, 10);
+    if (end == p || *end != ':')
+      break;
+    type = strtoul(end + 1, &e, 10);
+    if (e != end + 1 && type == 0x05 && pid < 0x1fff &&
+        ((es = elementary_stream_find(&s->s_components, pid)) == NULL ||
+         es->es_type != SCT_HBBTV))
+      out[n++] = pid;
+    if ((p = strchr(end, ',')) == NULL)
+      break;
+  }
+  return n;
+}
+
 /**
  *
  */
@@ -586,8 +613,7 @@ dvb_psi_parse_pmt
       break;
 
     case 0x05:
-      if (config.hbbtv)
-        hts_stream_type = SCT_HBBTV;
+      /* private sections: of HbbTV applications? (below) */
       break;
 
     case 0x0c:
@@ -794,6 +820,14 @@ dvb_psi_parse_pmt
       listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":a%02x",
                              ancillary_data);
 
+    /* private sections of HbbTV applications: the PMT says so (an
+     * application signalling descriptor that names them), or an AIT of
+     * them came on the PID all the same (dvb_ait_probe_callback()) - and
+     * not every stream of private sections */
+    if (estype == 0x05 && config.hbbtv &&
+        (hbbtv || (ms && mpegts_service_ait_pid(ms, pid))))
+      hts_stream_type = SCT_HBBTV;
+
     if (supp_lang)
       lang = supp_lang;
     /* the codec descriptors (AC-3, E-AC-3, AAC) when the ISO 639
@@ -940,6 +974,9 @@ dvb_psi_parse_pmt
       ms->s_pmt_streams = strdup(listed);
       update |= PMT_UPDATE_STREAM_LIST;
     }
+    /* (an AIT of a stream it lists no more) */
+    if (mpegts_service_ait_pids_keep(ms))
+      update |= PMT_UPDATE_STREAM_LIST;
   }
 
   /* Handle PCR 'elementary stream' */
@@ -1025,9 +1062,9 @@ int
 dvb_pmt_callback
   (mpegts_table_t *mt, const uint8_t *ptr, int len, int tableid)
 {
-  int r, sect, last, ver, restart;
+  int r, sect, last, ver, restart, nprobe, i;
   uint32_t update;
-  uint16_t sid;
+  uint16_t sid, probe[32];
   mpegts_mux_t *mm = mt->mt_mux;
   mpegts_service_t *s;
   elementary_stream_t *es;
@@ -1097,6 +1134,21 @@ dvb_pmt_callback
                      MT_CRC | MT_FULL | MT_QUICKREQ | MT_ONESHOT,
                      es->es_pid, MPS_WEIGHT_HBBTV_SCAN);
 
+  }
+
+  /* its other private sections: whether an AIT of HbbTV applications comes
+   * on them all the same (one table a PID of the mux, whichever services
+   * list it). A scan does not wait for it (no MT_QUICKREQ): most of these
+   * PIDs never carry one, and the scan would last its whole time */
+  if (config.hbbtv) {
+    tvh_mutex_lock(&s->s_stream_mutex);
+    nprobe = dvb_pmt_ait_probe_pids(s, probe, ARRAY_SIZE(probe));
+    tvh_mutex_unlock(&s->s_stream_mutex);
+    for (i = 0; i < nprobe; i++)
+      mpegts_table_add(mm, DVB_HBBTV_BASE, DVB_HBBTV_MASK,
+                       dvb_ait_probe_callback, mm, "ait-probe", LS_TBL_BASE,
+                       MT_CRC | MT_FULL | MT_FASTSWITCH | MT_ONESHOT,
+                       probe[i], MPS_WEIGHT_HBBTV_SCAN);
   }
 
 #if ENABLE_LINUXDVB_CA

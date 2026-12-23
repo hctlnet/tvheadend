@@ -475,6 +475,108 @@ mpegts_service_hbbtv_app ( const mpegts_service_t *ms, char *buf, size_t len )
     }
 }
 
+/* whether its last PMT lists the PID, of that stream type (-1: any).
+ * With s_stream_mutex */
+int
+mpegts_service_lists_pid ( const mpegts_service_t *ms, int pid, int type )
+{
+  const char *p;
+  char *end, *e;
+  unsigned long v, t;
+
+  for (p = ms->s_pmt_streams; p && *p; p++) {
+    v = strtoul(p, &end, 10);
+    if (end == p || *end != ':')
+      return 0;
+    if ((int)v == pid) {
+      t = strtoul(end + 1, &e, 10);
+      if (e != end + 1 && (type < 0 || (int)t == type))
+        return 1;
+    }
+    if ((p = strchr(end, ',')) == NULL)
+      return 0;
+  }
+  return 0;
+}
+
+/* whether an AIT of HbbTV applications came on the PID, one its PMT does
+ * not say so of (s_ait_pids). With s_stream_mutex */
+int
+mpegts_service_ait_pid ( const mpegts_service_t *ms, int pid )
+{
+  const char *p;
+  char *end;
+  unsigned long v;
+
+  for (p = ms->s_ait_pids; p && *p; p = *end == ',' ? end + 1 : end) {
+    v = strtoul(p, &end, 10);
+    if (end == p)
+      break;
+    if ((int)v == pid)
+      return 1;
+  }
+  return 0;
+}
+
+/* the PID one more of s_ait_pids: 1 when it was none yet. With
+ * s_stream_mutex */
+int
+mpegts_service_ait_pid_add ( mpegts_service_t *ms, int pid )
+{
+  size_t l;
+  char *n;
+
+  if (mpegts_service_ait_pid(ms, pid))
+    return 0;
+  l = (ms->s_ait_pids ? strlen(ms->s_ait_pids) : 0) + 8;
+  if ((n = malloc(l)) == NULL)
+    return 0;
+  if (ms->s_ait_pids && ms->s_ait_pids[0])
+    snprintf(n, l, "%s,%d", ms->s_ait_pids, pid);
+  else
+    snprintf(n, l, "%d", pid);
+  free(ms->s_ait_pids);
+  ms->s_ait_pids = n;
+  return 1;
+}
+
+/* s_ait_pids kept to the PIDs of private sections its PMT lists (after a
+ * PMT): 1 when it lost one. With s_stream_mutex */
+int
+mpegts_service_ait_pids_keep ( mpegts_service_t *ms )
+{
+  const char *p;
+  char *end, *n;
+  size_t o = 0, l;
+  unsigned long pid;
+  int lost = 0;
+
+  if (ms->s_ait_pids == NULL || ms->s_ait_pids[0] == '\0')
+    return 0;
+  l = strlen(ms->s_ait_pids) + 1;
+  if ((n = malloc(l)) == NULL)
+    return 0;
+  n[0] = '\0';
+  for (p = ms->s_ait_pids; *p; p = *end == ',' ? end + 1 : end) {
+    pid = strtoul(p, &end, 10);
+    if (end == p) {
+      lost = 1;
+      break;
+    }
+    if (mpegts_service_lists_pid(ms, pid, 0x05))
+      o += snprintf(n + o, l - o, "%s%lu", o ? "," : "", pid);
+    else
+      lost = 1;
+  }
+  if (!lost) {
+    free(n);
+    return 0;
+  }
+  free(ms->s_ait_pids);
+  ms->s_ait_pids = n;
+  return 1;
+}
+
 /* whether a service signals HbbTV applications: a stream of its last PMT
  * does (an AIT that lists them). With s_stream_mutex */
 int
@@ -496,7 +598,8 @@ mpegts_service_hbbtv ( const mpegts_service_t *ms )
       break;
     mpegts_service_stream_note(end, &next, note, sizeof(note), NULL, &hbbtv);
   }
-  return hbbtv;
+  /* (or an AIT of them came on a stream the PMT does not say so of) */
+  return hbbtv || (ms->s_ait_pids && ms->s_ait_pids[0]);
 }
 
 /* the name the RDS of a radio service sends: for a service without one (a
@@ -653,6 +756,8 @@ mpegts_service_class_get_data ( void *ptr )
     if (type == 0x0b)
       carousel = 1;
   }
+  if (!es && ms->s_ait_pids && ms->s_ait_pids[0])
+    hbbtv = 1;
   if (hbbtv)
     mpegts_service_hbbtv_app(ms, app, sizeof(app));
   tvh_mutex_unlock(&ms->s_stream_mutex);
@@ -832,6 +937,18 @@ const idclass_t mpegts_service_class =
                      "RDS. The last PMT sets it."),
       .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
       .off      = offsetof(mpegts_service_t, s_pmt_streams),
+    },
+    {
+      .type     = PT_STR,
+      .id       = "ait_pids",
+      .name     = N_("PIDs of an AIT"),
+      .desc     = N_("The PIDs of private sections whose PMT entry does "
+                     "not say they signal HbbTV applications, where an AIT "
+                     "of HbbTV applications came all the same: tvheadend "
+                     "takes them for HbbTV streams as those it says it "
+                     "of. Decimal, a comma between."),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
+      .off      = offsetof(mpegts_service_t, s_ait_pids),
     },
     {
       .type     = PT_INT,
@@ -1526,6 +1643,7 @@ mpegts_service_unref ( service_t *t )
 
   free(ms->s_dvb_svcname);
   free(ms->s_dvb_provider);
+  free(ms->s_ait_pids);
   free(ms->s_dvb_cridauth);
   free(ms->s_dvb_charset);
   free(ms->s_stream_logo);

@@ -747,6 +747,15 @@ struct mpegts_service
    * s_stream_mutex; saved with the service
    */
   char    *s_pmt_streams;
+  /*
+   * The PIDs of its private sections (stream type 0x05) whose PMT entry
+   * does not say they signal HbbTV applications, where an AIT of HbbTV
+   * applications came all the same ("pid,pid", decimal): tvheadend takes
+   * them for HbbTV streams as those it says it of (dvb_ait_probe_callback()).
+   * Kept to the PIDs the PMT lists; with s_stream_mutex; saved with the
+   * service
+   */
+  char    *s_ait_pids;
   int      s_rds_pty;      /* the programme type its RDS told last (PTY 1-31), 0 none */
 
   int (*s_update_pids)(mpegts_service_t *t, struct mpegts_apids *pids);
@@ -1436,6 +1445,10 @@ char *mpegts_submux_chain_no_key ( const char *text );
  * s_stream_mutex) */
 int  mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid );
 int  mpegts_service_hbbtv ( const mpegts_service_t *ms );
+int  mpegts_service_lists_pid ( const mpegts_service_t *ms, int pid, int type );
+int  mpegts_service_ait_pid ( const mpegts_service_t *ms, int pid );
+int  mpegts_service_ait_pid_add ( mpegts_service_t *ms, int pid );
+int  mpegts_service_ait_pids_keep ( mpegts_service_t *ms );
 int  mpegts_service_hbbtv_only ( const mpegts_service_t *ms );
 /* the name the RDS of a radio service sends (a PS, UTF-8): it names the
  * service when that has none - no SDT name, none set (from any thread:
