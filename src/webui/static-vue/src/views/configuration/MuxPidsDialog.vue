@@ -30,7 +30,7 @@ import Dialog from 'primevue/dialog'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import Button from 'primevue/button'
-import { Binary, ChevronDown, ChevronRight, Lock, Play } from 'lucide-vue-next'
+import { Binary, ChevronDown, ChevronRight, Download, Layers, Lock, Play } from 'lucide-vue-next'
 import { apiCall } from '@/api/client'
 import { useI18n } from '@/composables/useI18n'
 import { apiErrorMessage } from '@/utils/apiErrorMessage'
@@ -57,12 +57,18 @@ import {
 } from './muxPids'
 import {
   addInside,
+  CAPTURE_SECS,
+  captureName,
+  capturePath,
   findName,
   frameFinds,
+  framesName,
+  framesPath,
   insideFinds,
   insideRows,
   openStreams,
   type FindNode,
+  type InsideFind,
   type InsideSections,
   type OpenKind,
 } from './muxInside'
@@ -84,6 +90,7 @@ import {
   type SdtService,
   type Sections,
 } from './siTables'
+import { serverUrl } from '@/utils/base'
 import { openPlay } from '@/utils/playUrl'
 
 const { t, tn } = useI18n()
@@ -241,6 +248,21 @@ function playRawService(g: TreeGroup) {
 
 function playRawPid(pid: number) {
   if (props.uuid) openPlay(rawPidPath(props.uuid, pid))
+}
+
+/* The capture of a find that gives IP datagrams - an MPE PID, a GSE stream:
+ * a link the browser downloads, a pcap file of some seconds. '' none */
+function captureUrl(f: InsideFind): string {
+  const path = props.uuid ? capturePath(props.uuid, cur.value?.inside?.finds ?? [], f) : null
+  return path ? serverUrl(path) : ''
+}
+
+/* ... and of the baseband frames a row stands for - an input stream of a
+ * carrier, a find that gives frames: what is left to look at where nothing
+ * here unpacks a stream */
+function framesUrl(n: FindNode): string {
+  const path = props.uuid ? framesPath(props.uuid, cur.value?.inside?.finds ?? [], n) : null
+  return path ? serverUrl(path) : ''
 }
 
 function kindName(kind: PidKind): string {
@@ -833,7 +855,30 @@ function pct(v: number): string {
                     >
                       {{ findInfo(r) }}
                     </td>
-                    <td class="mux-pids__acts" />
+                    <td class="mux-pids__acts">
+                      <a
+                        v-if="framesUrl(r.find)"
+                        class="mux-pids__act mux-pids__frames"
+                        :href="framesUrl(r.find)"
+                        :download="framesName(name, r.find)"
+                        :title="t('Capture: its baseband frames of {0} seconds, as a pcap file (a frame in a UDP packet each)', String(CAPTURE_SECS))"
+                        :aria-label="t('Capture its baseband frames')"
+                        @click.stop
+                      >
+                        <Layers :size="14" :stroke-width="2" />
+                      </a>
+                      <a
+                        v-if="captureUrl(r.find.find)"
+                        class="mux-pids__act mux-pids__capture"
+                        :href="captureUrl(r.find.find)"
+                        :download="captureName(name, r.find.find)"
+                        :title="t('Capture: its multicast and broadcast IP packets of {0} seconds, as a pcap file', String(CAPTURE_SECS))"
+                        :aria-label="t('Capture its IP packets')"
+                        @click.stop
+                      >
+                        <Download :size="14" :stroke-width="2" />
+                      </a>
+                    </td>
                   </tr>
                   <tr
                     v-else-if="r.pid"
@@ -1330,6 +1375,10 @@ function pct(v: number): string {
 }
 .mux-pids__act:focus-visible {
   outline: 2px solid var(--tvh-focus);
+}
+/* (the capture is a link: it looks as the buttons beside it) */
+a.mux-pids__act {
+  text-decoration: none;
 }
 /* (a row with rows below it) */
 .mux-pids__pid--head {

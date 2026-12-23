@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import {
   addInside,
+  captureName,
+  capturePath,
   findName,
   frameFinds,
+  framesName,
+  framesPath,
   insideFinds,
   insideRows,
   openStreams,
   streamUses,
   throughText,
   type Inside,
+  type InsideFind,
   type InsideThrough,
   type InsideSections,
   type Open,
@@ -350,6 +355,25 @@ describe('the input streams of a carrier read as BBFrames', () => {
     expect(roots[0].find.id).toBe(1)
   })
 
+  it('give their frames as a capture, each by its number; a single stream all the carrier has', () => {
+    const cur = carrier(10)
+    const roots = streams(cur)
+    const finds = cur.inside?.finds ?? []
+    expect(roots.map((r) => framesPath('m1', finds, r))).toEqual([
+      'stream/mux/m1?pcap=frames%20stream%3D12&secs=10',
+      'stream/mux/m1?pcap=frames%20stream%3D13&secs=10',
+      'stream/mux/m1?pcap=frames%20stream%3D20&secs=10',
+    ])
+    expect(roots.map((r) => framesName('11606V', r))).toEqual([
+      '11606V ISI 12 frames.pcap',
+      '11606V ISI 13 frames.pcap',
+      '11606V ISI 20 frames.pcap',
+    ])
+    const single = { ...roots[2], find: { ...roots[2].find, address: '' } }
+    expect(framesPath('m1', finds, single, 30)).toBe('stream/mux/m1?pcap=frames&secs=30')
+    expect(framesName('11606V', single)).toBe('11606V frames.pcap')
+  })
+
   it('show without the streams inside too', () => {
     const roots = streams(carrier(10, false))
     expect(roots.map((r) => r.find.label)).toEqual(['ISI 12', 'ISI 13', 'ISI 20'])
@@ -409,3 +433,50 @@ describe('the input streams of a carrier read as BBFrames', () => {
   })
 })
 
+
+describe('the capture of the IP datagrams of a find', () => {
+  const finds = inside(1).finds
+
+  it('is the chain of its stage on the mux in view, for some seconds', () => {
+    expect(capturePath('m1', finds, finds[0])).toBe('stream/mux/m1?pcap=mpe%20pid%3D101&secs=10&only=multicast')
+    expect(capturePath('m1', finds, finds[0], 60)).toBe('stream/mux/m1?pcap=mpe%20pid%3D101&secs=60&only=multicast')
+  })
+
+  it('is none of a find that gives a transport stream, or that is told only', () => {
+    expect(capturePath('m1', finds, finds[1])).toBeNull()
+    expect(capturePath('m1', finds, { ...finds[0], told: true })).toBeNull()
+  })
+
+  it('goes down through the stages above a find', () => {
+    const ts: InsideFind = { id: 5, parent: -1, stage: 'pid-ts', title: 'TS in a PID', address: 'pid=8008', out: 'TS' }
+    const gs: InsideFind = { id: 6, parent: 5, stage: 't2mi', title: 'T2-MI', address: 'pid=4096', out: 'GS' }
+    const ip: InsideFind = { id: 7, parent: 6, stage: 'gse', title: 'GSE', address: '', out: 'IP' }
+    expect(capturePath('m1', [ts, gs, ip], ip)).toBe(
+      `stream/mux/m1?pcap=${encodeURIComponent('pid-ts pid=8008 / t2mi pid=4096 / gse')}&secs=10&only=multicast`
+    )
+    /* (a find whose stage above is not told: no chain) */
+    expect(capturePath('m1', [ts, ip], ip)).toBeNull()
+  })
+
+  it('is none where the find, or one above it, came through the descrambler of a programme', () => {
+    expect(capturePath('m1', finds, { ...finds[0], via: 7 })).toBeNull()
+    const top: InsideFind = { id: 5, parent: -1, stage: 'pid-ts', title: 'TS in a PID', address: 'pid=8008', out: 'TS', via: 7 }
+    const ip: InsideFind = { id: 6, parent: 5, stage: 'mpe', title: 'MPE', address: 'pid=300', out: 'IP' }
+    expect(capturePath('m1', [top, ip], ip)).toBeNull()
+  })
+
+  it('is of the frames at a find that gives frames, and none of frames at another', () => {
+    const node = (find: InsideFind) => ({ find, pid: -1, kids: [], rateText: '', tree: null })
+    const t2: InsideFind = { id: 5, parent: -1, stage: 't2mi', title: 'T2-MI', address: 'pid=4096', out: 'GS' }
+    expect(framesPath('m1', [t2], node(t2))).toBe(`stream/mux/m1?pcap=${encodeURIComponent('t2mi pid=4096 / frames')}&secs=10`)
+    expect(framesName('12188H', node(t2))).toBe('12188H T2-MI pid=4096 frames.pcap')
+    expect(framesPath('m1', [t2], node({ ...t2, told: true }))).toBeNull()
+    expect(framesPath('m1', [t2], node({ ...t2, via: 7 }))).toBeNull()
+    expect(framesPath('m1', finds, node(finds[0]))).toBeNull()
+  })
+
+  it('names its file by the mux and the find', () => {
+    expect(captureName('11976.9H', finds[0])).toBe('11976.9H MPE PID 101.pcap')
+    expect(captureName('12092.1H D1/x', { ...finds[0], label: undefined })).toBe('12092.1H D1-x MPE pid=101.pcap')
+  })
+})
