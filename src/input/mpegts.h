@@ -1429,7 +1429,7 @@ htsmsg_t *mpegts_pidstats_msg ( struct mpegts_pidstats *ps, int n );
  * What the PIDs of a mux carry, live (mpegts_pidlive.c): the page asks
  * every second, a measurement no page asks for ends
  */
-htsmsg_t *mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
+htsmsg_t *mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_t gen,
                                 int inside, const char *open, int64_t igen );
 htsmsg_t *mpegts_pidlive_check ( const char *uuid );
 void mpegts_pidlive_done ( void );

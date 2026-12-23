@@ -64,6 +64,9 @@ typedef struct pidlive {
   /* why the subscription does not run (SMT_NOSTART, SMT_STOP), 0 none;
    * set by the streaming callback */
   int                  pl_code;
+  /* the flags of its subscription: with SUBSCRIPTION_NOMOVE until the page
+   * tells that a dish may be turned for it */
+  int                  pl_flags;
   /* the sections of the tables it keeps for the page (pidlive_tables),
    * their bytes, and one more each time one came or changed; its number
    * among the views (the page tells both with its question: it gets what
@@ -316,7 +319,7 @@ static streaming_ops_t pidlive_input_ops = {
 };
 
 static pidlive_t *
-pidlive_create ( mpegts_mux_t *mm, const char **err )
+pidlive_create ( mpegts_mux_t *mm, int move, const char **err )
 {
   pidlive_t *pl;
   mpegts_service_t *ms;
@@ -345,6 +348,7 @@ pidlive_create ( mpegts_mux_t *mm, const char **err )
     mpegts_pidstats_bbframes(pl->pl_ps, DVB_BBFRAMES_PID);
 #endif
   pl->pl_mux = mm;
+  pl->pl_flags = PIDLIVE_FLAGS | (move ? 0 : SUBSCRIPTION_NOMOVE);
   TAILQ_INIT(&pl->pl_secs);
   pl->pl_id = ++pidlive_ids;
   pl->pl_asked = pl->pl_started = mclk();
@@ -357,7 +361,7 @@ pidlive_create ( mpegts_mux_t *mm, const char **err )
   pidlive_stats_set(mm, pl->pl_ps);
 
   pl->pl_sub = subscription_create_from_mux(&pl->pl_prch, NULL, PIDLIVE_WEIGHT,
-                                            "pidlive", PIDLIVE_FLAGS,
+                                            "pidlive", pl->pl_flags,
                                             NULL, NULL, NULL, &error);
   if (pl->pl_sub == NULL) {
     *err = streaming_code2txt(error ?: SM_CODE_UNDEFINED_ERROR);
@@ -612,9 +616,58 @@ pidlive_carried ( mpegts_mux_t *mm )
   return m;
 }
 
+/* the mux a tuner is tuned to for mm: the top one of a sub-mux */
+static mpegts_mux_t *
+pidlive_top ( mpegts_mux_t *mm )
+{
+  while (mpegts_mux_is_submux(mm) && mpegts_submux_parent(mm))
+    mm = mpegts_submux_parent(mm);
+  return mm;
+}
+
+/* The inputs that reach top (it does not run) and take it now for a view:
+ * how many, and of them *still those that do without moving a dish. list:
+ * an entry each, its name and both answers (MI_IS_ENABLED_*); NULL none */
+static int
+pidlive_tuners ( mpegts_mux_t *top, int *still, htsmsg_t *list )
+{
+  mpegts_mux_instance_t *mmi;
+  mpegts_input_t *mi;
+  htsmsg_t *e;
+  char buf[256];
+  int can = 0, r1, r2;
+
+  *still = 0;
+  /* (as a start does: the instances come with the first one) */
+  top->mm_create_instances(top);
+  LIST_FOREACH(mmi, &top->mm_instances, mmi_mux_link) {
+    mi = mmi->mmi_input;
+    r1 = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS, PIDLIVE_WEIGHT);
+    r2 = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS | SUBSCRIPTION_NOMOVE, PIDLIVE_WEIGHT);
+    if (list) {
+      mi->mi_display_name(mi, buf, sizeof(buf));
+      e = htsmsg_create_map();
+      htsmsg_add_str(e, "name", buf);
+      htsmsg_add_s32(e, "enabled", r1);
+      htsmsg_add_s32(e, "nomove", r2);
+      htsmsg_add_msg(list, NULL, e);
+    }
+    if (r1 != MI_IS_ENABLED_OK)
+      continue;
+    can++;
+    if (r2 == MI_IS_ENABLED_OK)
+      (*still)++;
+  }
+  return can;
+}
+
 /*
  * The live view of the PIDs of the mux uuid: started by the first question,
- * kept on by those that follow (stop: ended). The statistics since it
+ * kept on by those that follow (stop: ended). It turns no dish by itself
+ * (SUBSCRIPTION_NOMOVE: not at its start, not where its tune goes on to
+ * another way or tuner) until a question has move - the page asked the
+ * user; "dish_held" then tells that it does not run and that a tuner would
+ * take the mux by turning one. The statistics since it
  * started (mpegts_pidstats_msg(), all PIDs) - the page takes the rates from
  * one answer to the next - with "services" (the PIDs of the services of
  * the mux), "tuner" (the input it runs on), "running" (data came),
@@ -630,10 +683,10 @@ pidlive_carried ( mpegts_mux_t *mm )
  * "inside_error": why there are none)
  */
 htsmsg_t *
-mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
+mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_t gen,
                       int inside, const char *open, int64_t igen )
 {
-  mpegts_mux_t *mm = mpegts_mux_find(uuid);
+  mpegts_mux_t *mm = mpegts_mux_find(uuid), *top;
   mpegts_input_t *mi;
   pidlive_t *pl;
   htsmsg_t *m;
@@ -642,7 +695,7 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
   htsmsg_t *rcs = NULL, *l = NULL, *uuids, *carried;
   pidlive_sec_t *s;
   char *hex;
-  int code;
+  int code, still;
 
   if (mm == NULL)
     return NULL;
@@ -654,12 +707,19 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
     }
     return htsmsg_create_map();
   }
-  if (pl == NULL && (pl = pidlive_create(mm, &err)) == NULL) {
+  if (pl == NULL && (pl = pidlive_create(mm, move, &err)) == NULL) {
     m = htsmsg_create_map();
     htsmsg_add_str(m, "error", err);
     return m;
   }
   pl->pl_asked = mclk();
+  /* a dish may be turned from now on: its subscription, which tries again
+   * by itself while it does not run, is free to */
+  if (move && (pl->pl_flags & SUBSCRIPTION_NOMOVE)) {
+    pl->pl_flags &= ~SUBSCRIPTION_NOMOVE;
+    pl->pl_sub->ths_flags &= ~SUBSCRIPTION_NOMOVE;
+    tvhinfo(LS_MPEGTS, "%s - live view of the PIDs: a dish may be turned for it", mm->mm_nicename);
+  }
 
   mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
   if (mi)
@@ -674,8 +734,15 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
     mi->mi_display_name(mi, buf, sizeof(buf));
     htsmsg_add_str(m, "tuner", buf);
   }
-  if ((code = atomic_get(&pl->pl_code)) != 0)
+  if ((code = atomic_get(&pl->pl_code)) != 0) {
     htsmsg_add_str(m, "error", streaming_code2txt(code));
+    /* (it holds every dish still: whether a tuner would take the mux by
+     * turning one) */
+    top = pidlive_top(mm);
+    if ((pl->pl_flags & SUBSCRIPTION_NOMOVE) && top->mm_active == NULL &&
+        pidlive_tuners(top, &still, NULL) > still)
+      htsmsg_add_bool(m, "dish_held", 1);
+  }
   uuids = htsmsg_create_map();
   htsmsg_add_msg(m, "services", pidlive_services(mm, &rcs, uuids));
   htsmsg_add_msg(m, "uuids", uuids);
@@ -708,7 +775,7 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
         (pl->pl_inside_tried == 0 || mclk() - pl->pl_inside_tried > sec2mono(PIDLIVE_IDLE))) {
       pl->pl_inside_tried = mclk();
       pl->pl_inside_err = NULL;
-      pl->pl_inside = mpegts_pidlive_sub_start(mm, PIDLIVE_WEIGHT, PIDLIVE_FLAGS,
+      pl->pl_inside = mpegts_pidlive_sub_start(mm, PIDLIVE_WEIGHT, pl->pl_flags,
                                                &pl->pl_inside_err);
     }
     if (pl->pl_inside)
@@ -726,46 +793,29 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
  * Before a live view of the mux uuid: whether it runs already (a tune
  * moves nothing then); "tuners", how many inputs that reach the mux (the
  * top one of a sub-mux) take it now, and of them "still" those that do
- * without moving a dish - "moves_dish": a tune would move one. Per input
- * in "inputs": its name and both answers (MI_IS_ENABLED_*)
+ * without moving a dish - "moves_dish": none does, the view can only begin
+ * by moving one (the page asks first). That is the tune it would begin
+ * with: where that one does not lock a subscription goes on to another way
+ * or tuner, which may move a dish then - a view does not, see
+ * mpegts_pidlive_poll(). Per input in "inputs": its name and both answers
+ * (MI_IS_ENABLED_*)
  */
 htsmsg_t *
 mpegts_pidlive_check ( const char *uuid )
 {
   mpegts_mux_t *mm = mpegts_mux_find(uuid), *top;
-  mpegts_mux_instance_t *mmi;
-  mpegts_input_t *mi;
-  htsmsg_t *m, *l, *e;
-  char buf[256];
-  int can = 0, still = 0, r1, r2;
+  htsmsg_t *m, *l;
+  int can = 0, still = 0;
 
   if (mm == NULL)
     return NULL;
-  for (top = mm; mpegts_mux_is_submux(top) && mpegts_submux_parent(top); )
-    top = mpegts_submux_parent(top);
+  top = pidlive_top(mm);
   m = htsmsg_create_map();
   htsmsg_add_bool(m, "live", pidlive_find(mm) != NULL);
   htsmsg_add_bool(m, "active", top->mm_active != NULL);
   if (top->mm_active == NULL) {
-    /* (as a start does: the instances come with the first one) */
-    top->mm_create_instances(top);
     l = htsmsg_create_list();
-    LIST_FOREACH(mmi, &top->mm_instances, mmi_mux_link) {
-      mi = mmi->mmi_input;
-      r1 = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS, PIDLIVE_WEIGHT);
-      r2 = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS | SUBSCRIPTION_NOMOVE, PIDLIVE_WEIGHT);
-      mi->mi_display_name(mi, buf, sizeof(buf));
-      e = htsmsg_create_map();
-      htsmsg_add_str(e, "name", buf);
-      htsmsg_add_s32(e, "enabled", r1);
-      htsmsg_add_s32(e, "nomove", r2);
-      htsmsg_add_msg(l, NULL, e);
-      if (r1 != MI_IS_ENABLED_OK)
-        continue;
-      can++;
-      if (r2 == MI_IS_ENABLED_OK)
-        still++;
-    }
+    can = pidlive_tuners(top, &still, l);
     htsmsg_add_msg(m, "inputs", l);
     htsmsg_add_s32(m, "tuners", can);
     htsmsg_add_s32(m, "still", still);

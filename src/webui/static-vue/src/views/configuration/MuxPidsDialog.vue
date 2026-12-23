@@ -15,8 +15,9 @@
  * the mux for it at the weight of a user scan (a viewer keeps the tuner)
  * and counts from then on; the dialog asks every second and takes the
  * rates over the last few seconds. Closing it ends the view (a page that
- * stops asking ends it too). A tune that would move a dish is started only
- * after a click. A service can be played, or taken raw (its PIDs as they
+ * stops asking ends it too). The view turns no dish by itself: where the
+ * mux comes only by turning one - at once, or when the tune without did
+ * not lock - it asks for a click first. A service can be played, or taken raw (its PIDs as they
  * come, with a PAT, SDT and EIT of it alone), a PID raw by itself. More
  * views show the tables of the mux - NIT, SDT, EIT of now and next, BAT:
  * the server sends their sections again when they changed. The streams
@@ -109,6 +110,9 @@ const state = ref<'checking' | 'confirm' | 'live' | 'failed'>('checking')
 const failure = ref('')
 /* no input takes the mux now (the view waits for one) */
 const noTuner = ref(false)
+/* the user let a dish be turned for the view (the server holds every dish
+ * still until it is told so) */
+const mayMove = ref(false)
 /* the last answers, the newest last */
 const answers = ref<PidLive[]>([])
 let run = 0
@@ -380,6 +384,7 @@ async function poll(uuid: string, id: number) {
       inside: 1,
       open: openStreams(treeList.value).join(','),
       igen: insideGen,
+      ...(mayMove.value ? { move: 1 } : {}),
     })
     if (id !== run) return
     /* (another view than the one asked with: all its sections came) */
@@ -427,11 +432,17 @@ function start() {
   void poll(props.uuid, id)
 }
 
+function startMoving() {
+  mayMove.value = true
+  start()
+}
+
 async function open(uuid: string) {
   const id = ++run
   state.value = 'checking'
   failure.value = ''
   noTuner.value = false
+  mayMove.value = false
   answers.value = []
   try {
     const c = await apiCall<PidCheck>('mpegts/mux/pids', { uuid, op: 'check' })
@@ -529,7 +540,7 @@ function pct(v: number): string {
           )
         }}
       </p>
-      <Button size="small" :label="t('Start (the dish may turn)')" @click="start" />
+      <Button size="small" :label="t('Start (the dish may turn)')" @click="startMoving" />
     </div>
     <div v-else-if="state === 'failed'" class="mux-pids__error" role="alert">{{ failure }}</div>
     <template v-else>
@@ -607,6 +618,11 @@ function pct(v: number): string {
         </button>
         <span v-if="cur?.error" class="mux-pids__warn">
           {{ t('Not running: {0} (tried again)', cur.error) }}
+        </span>
+        <!-- (the view holds every dish still: a tuner would take the mux by turning one) -->
+        <span v-if="cur?.dish_held && !mayMove" class="mux-pids__warn mux-pids__held">
+          {{ t('No tuner takes the mux without turning a dish') }}
+          <Button size="small" :label="t('Turn the dish')" class="mux-pids__turn" @click="mayMove = true" />
         </span>
         <span v-if="time" class="mux-pids__time">{{ time }}</span>
       </div>
@@ -1113,6 +1129,11 @@ function pct(v: number): string {
 }
 .mux-pids__warn {
   color: var(--tvh-warning, var(--tvh-error));
+}
+.mux-pids__held {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--tvh-space-2);
 }
 .mux-pids__error {
   color: var(--tvh-error);

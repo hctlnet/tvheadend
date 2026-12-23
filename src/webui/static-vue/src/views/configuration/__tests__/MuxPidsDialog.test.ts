@@ -49,6 +49,9 @@ const calls = (op?: string) =>
   stubs.apiMock.mock.calls.filter(
     ([ep, p]) => ep === 'mpegts/mux/pids' && (p as Row).op === op
   ).length
+/* the questions of the view itself, in order */
+const viewCalls = () =>
+  stubs.apiMock.mock.calls.filter(([ep, p]) => ep === 'mpegts/mux/pids' && (p as Row).op === undefined)
 
 /* the name of a row of the tree as it reads, and the rows with how far in
  * each stands */
@@ -416,6 +419,36 @@ describe('MuxPidsDialog', () => {
     await w.find('button').trigger('click')
     await flushPromises()
     expect(calls(undefined)).toBe(1)
+    /* (the click is the word that a dish may be turned) */
+    expect(viewCalls()[0][1]).toMatchObject({ move: 1 })
+    w.unmount()
+  })
+
+  it('asks the server to hold every dish still when it starts by itself', async () => {
+    serve({ live: false, active: false, tuners: 1, still: 1, moves_dish: false })
+    const w = await mountDialog()
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(viewCalls().length).toBeGreaterThan(1)
+    for (const [, p] of viewCalls()) expect(p).not.toHaveProperty('move')
+    expect(w.find('.mux-pids__held').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('offers to turn a dish when the mux does not come without, and tells the server on a click', async () => {
+    serve({ live: false, active: false, tuners: 1, still: 1, moves_dish: false }, [
+      { us: 0, packets: 0, nulls: 0, tei: 0, pids: 0, list: [], error: 'No free adapter', dish_held: true },
+    ])
+    const w = await mountDialog()
+    const held = w.find('.mux-pids__held')
+    expect(held.text()).toContain('without turning a dish')
+    expect(viewCalls()[0][1]).not.toHaveProperty('move')
+    await held.find('button').trigger('click')
+    expect(w.find('.mux-pids__held').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    const asked = viewCalls()
+    expect(asked[asked.length - 1][1]).toMatchObject({ move: 1 })
     w.unmount()
   })
 

@@ -174,7 +174,7 @@ api_mpegts_network_scan
 
 /* the live view of the PIDs of a mux (mpegts_pidlive.c): "check" whether
  * one would move a dish, else its statistics now - the first question
- * starts it, "stop" ends it */
+ * starts it, "stop" ends it; "move": a dish may be turned for it */
 static int
 api_mpegts_mux_pids
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
@@ -189,6 +189,7 @@ api_mpegts_mux_pids
     *resp = mpegts_pidlive_check(uuid);
   else
     *resp = mpegts_pidlive_poll(uuid, strcmp(what, "stop") == 0,
+                                htsmsg_get_bool_or_default(args, "move", 0),
                                 htsmsg_get_s64_or_default(args, "view", -1),
                                 htsmsg_get_s64_or_default(args, "gen", -1),
                                 htsmsg_get_bool_or_default(args, "inside", 0),

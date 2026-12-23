@@ -38,6 +38,9 @@ export interface PidLive extends TsContent {
   tuner?: string
   /* why it does not run (it tries again), or why there is no view */
   error?: string
+  /* it does not run, and a tuner would take the mux by turning a dish: the
+   * view does that only when asked with "move" */
+  dish_held?: boolean
   /* PID (decimal) -> its uses by the services of the mux */
   services?: Record<string, PidUse[]>
   /* the PIDs of the signalling of a return channel (DVB-RCS): their
@@ -89,8 +92,8 @@ function emmText(caids: number[]): string {
   return `EMM ${caids.map((c) => c.toString(16).toUpperCase().padStart(4, '0')).join(', ')}`
 }
 
-/* before a view: whether one runs, whether the mux runs, whether a tune
- * would move a dish */
+/* before a view: whether one runs, whether the mux runs, whether it can
+ * only begin by moving a dish */
 export interface PidCheck {
   live?: boolean
   active?: boolean
