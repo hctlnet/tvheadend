@@ -174,7 +174,8 @@ api_mpegts_network_scan
 
 /* the live view of the PIDs of a mux (mpegts_pidlive.c): "check" whether
  * one would move a dish, else its statistics now - the first question
- * starts it, "stop" ends it; "move": a dish may be turned for it */
+ * starts it, "stop" reports that the page leaves (the view ends unless
+ * another page still polls it); "move": a dish may be turned for it */
 static int
 api_mpegts_mux_pids
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )

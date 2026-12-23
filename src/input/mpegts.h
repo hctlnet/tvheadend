@@ -1535,6 +1535,7 @@ mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 int  mpegts_submux_tree_has_services ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
+static inline mpegts_service_t *mpegts_submux_carrier ( const mpegts_mux_t *mm ) { return NULL; }
 static inline void mpegts_submux_stop_children ( mpegts_mux_t *parent ) { }
 static inline void mpegts_submux_delete_children ( mpegts_mux_t *parent ) { }
 static inline mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm ) { return mm; }
