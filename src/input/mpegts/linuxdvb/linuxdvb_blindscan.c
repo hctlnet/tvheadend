@@ -247,9 +247,16 @@ lb_acquire ( linuxdvb_blindscan_t *lb, int fd, uint32_t ifl, uint32_t ifh,
     r = poll(&pfd, 1, 500);
     if (r <= 0)
       continue;
-    while (ioctl(fd, FE_GET_EVENT, &ev) >= 0)
+    while (ioctl(fd, FE_GET_EVENT, &ev) >= 0) {
+      /* The driver could not set the acquisition up (no memory, a bad
+       * range): it reports that as FE_TIMEDOUT and leaves no points. */
+      if (ev.status & FE_TIMEDOUT) {
+        lb_fail(lb, "the spectrum from %u to %u kHz could not be acquired", ifl, ifh);
+        return -1;
+      }
       if (ev.status & FE_HAS_SYNC)
         done = 1;
+    }
   }
   if ((cand = calloc(BS_CANDIDATES, sizeof(*cand))) == NULL)
     return -1;
