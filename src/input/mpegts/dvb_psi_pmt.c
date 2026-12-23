@@ -1000,6 +1000,16 @@ dvb_psi_parse_pmt
 
   /* Handle PCR 'elementary stream' */
   if (!pcr_shared) {
+    /* (a stream the PMT lists no more, or as nothing tvheadend takes, on
+     * the PID of the PCR: it goes first - the stream of the PCR is made by
+     * its PID and would be that one else, kept with its old type) */
+    st = elementary_stream_find(set, set->set_pcr_pid);
+    if (st && st->es_delete_me && st->es_type != SCT_PCR) {
+      if (st->es_type == SCT_HBBTV)
+        dvb_pmt_hbbtv_table_remove(mt->mt_mux, st);
+      elementary_set_stream_destroy(set, st);
+      update |= PMT_UPDATE_STREAM_DELETED;
+    }
     st = elementary_stream_type_modify(set, set->set_pcr_pid, SCT_PCR);
     st->es_delete_me = 0;
   }
