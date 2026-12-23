@@ -134,6 +134,7 @@ import {
   ChevronRight,
   HelpCircle,
   Info,
+  KeyRound,
   ListPlus,
   Lock,
   Pencil,
@@ -153,6 +154,7 @@ import CollapsibleSection from '@/components/CollapsibleSection.vue'
 import IdnodePickClassDialog from '@/components/IdnodePickClassDialog.vue'
 import ServiceMapperDialog from '@/components/ServiceMapperDialog.vue'
 import MuxAddSubMuxDialog from '@/components/MuxAddSubMuxDialog.vue'
+import BissKeyDialog from '@/components/BissKeyDialog.vue'
 import ServiceStreamsDialog from '@/components/ServiceStreamsDialog.vue'
 import SettingsPopover from '@/components/SettingsPopover.vue'
 import SearchInput from '@/components/SearchInput.vue'
@@ -173,6 +175,7 @@ import { apiErrorMessage } from '@/utils/apiErrorMessage'
 import { openPlay } from '@/utils/playUrl'
 import { serialized } from '@/utils/serialized'
 import { formatMuxFrequency } from './muxFrequency'
+import { offersBissKey } from './bissKey'
 import {
   columnLabel,
   COLUMN_PRESETS,
@@ -722,6 +725,7 @@ function refreshServices(net: NetworkEntry) {
 function serviceTitle(s: ServiceRow): string {
   const parts = [`SID ${s.sid}`]
   if (s.encrypted) parts.push(t('encrypted: {0}', s.caid ?? ''))
+  if (s.const_key) parts.push(t('a constant key (BISS) is kept'))
   return parts.join(' — ')
 }
 
@@ -1947,6 +1951,17 @@ const serviceActions = computed<ActionDef[]>(() => {
       onClick: () =>
         openEdit(selectedServices.value, 'service', [...new Set(selectedServiceRows.value.map((x) => x.net))]),
     },
+    {
+      id: 'biss-key',
+      label: t('Constant key (BISS)…'),
+      tooltip: t('Set, replace or remove the constant key the one service selected is descrambled with'),
+      disabled: n !== 1,
+      onClick: () => {
+        const sel = selectedServiceRows.value[0]
+        const svc = sel ? serviceByUuid(sel.uuid, sel.net) : null
+        if (svc && sel) askBissKey(svc, sel.net)
+      },
+    },
     ...serviceActionsFor(selectedServices.value),
   ]
 })
@@ -1961,6 +1976,86 @@ function openInfo(r: FlatRow) {
   if (!svc) return
   infoUuid.value = svc.uuid
   infoVisible.value = true
+}
+
+/* The constant key (BISS) of a service: asked for by its row - where its
+ * PMT names BISS or a key is kept - or, for any one service selected, by
+ * the menu (a BISS feed need not name a CA system at all). The server
+ * keeps the key in a CA client bound to the service and never tells it. */
+const bissKeyOf = ref<{ svc: ServiceRow; net: NetworkEntry } | null>(null)
+const bissKeyBusy = ref(false)
+const bissKeyError = ref('')
+
+function serviceByUuid(uuid: string, net: NetworkEntry): ServiceRow | null {
+  for (const list of services.value[net.uuid]?.values() ?? []) {
+    const svc = list.find((x) => x.uuid === uuid)
+    if (svc) return svc
+  }
+  for (const list of serviceHits.value.values()) {
+    const svc = list.find((x) => x.uuid === uuid)
+    if (svc) return svc
+  }
+  return null
+}
+
+/* the service the row offers the key of: its own, or the one of a mux
+ * that is one row with it */
+function keyServiceOf(r: FlatRow): ServiceRow | null {
+  const svc = r.service ?? stationOf(r)
+  return svc && r.net && offersBissKey(svc) ? svc : null
+}
+
+function askBissKeyOf(r: FlatRow) {
+  const svc = keyServiceOf(r)
+  if (svc && r.net) askBissKey(svc, r.net)
+}
+
+function askBissKey(svc: ServiceRow, net: NetworkEntry) {
+  bissKeyError.value = ''
+  bissKeyOf.value = { svc, net }
+}
+
+function closeBissKey() {
+  bissKeyOf.value = null
+  bissKeyError.value = ''
+}
+
+/* `key` empty: the key goes */
+async function sendBissKey(key: string) {
+  const target = bissKeyOf.value
+  if (!target || bissKeyBusy.value) return
+  bissKeyBusy.value = true
+  bissKeyError.value = ''
+  const refused = (reason: string) => {
+    const why = `${key ? t('Failed to set the key') : t('Failed to remove the key')}: ${reason}`
+    if (bissKeyOf.value === target) bissKeyError.value = why
+    else toast.error(why)
+  }
+  try {
+    /* a key that is none is refused with the reason in "error" */
+    const res = await apiCall<{ const_key?: boolean; error?: string }>('mpegts/service/biss', {
+      uuid: target.svc.uuid,
+      ...(key ? { key } : {}),
+    })
+    if (res?.error) {
+      refused(res.error)
+      return
+    }
+    /* the row tells it at once, also one a search found whose network is
+     * not loaded (the rows are not reactive one by one: the sets are
+     * replaced) */
+    target.svc.const_key = res?.const_key ?? !!key
+    services.value = { ...services.value }
+    serviceHits.value = new Map(serviceHits.value)
+  } catch (e) {
+    refused(apiErrorMessage(e))
+    return
+  } finally {
+    bissKeyBusy.value = false
+  }
+  if (bissKeyOf.value === target) closeBissKey()
+  toast.success(key ? t('Key set for {0}', target.svc.svcname ?? '') : t('Key removed for {0}', target.svc.svcname ?? ''))
+  refreshServices(target.net)
 }
 
 /* Add a sub-mux: the mux asked about, then the request. The stages it can
@@ -2628,6 +2723,13 @@ onMounted(() => {
                   <Lock class="mux-tree__lock" :size="12" :stroke-width="2" />
                   {{ caidList(caServiceOf(r)?.caid) }}
                 </template>
+                <KeyRound
+                  v-if="caServiceOf(r)?.const_key"
+                  class="mux-tree__haskey"
+                  :size="12"
+                  :stroke-width="2"
+                  :aria-label="t('A constant key (BISS) is kept for this service')"
+                />
               </td>
               <td v-if="col.scan">
                 <span v-if="scanStateLabel(r.node.row)" class="mux-tree__busy">
@@ -2690,6 +2792,13 @@ onMounted(() => {
                   <Lock class="mux-tree__lock" :size="12" :stroke-width="2" />
                   {{ caidList(r.service.caid) }}
                 </template>
+                <KeyRound
+                  v-if="r.service.const_key"
+                  class="mux-tree__haskey"
+                  :size="12"
+                  :stroke-width="2"
+                  :aria-label="t('A constant key (BISS) is kept for this service')"
+                />
               </td>
               <td v-if="col.scan" />
               <td v-if="col.svc" />
@@ -2752,6 +2861,17 @@ onMounted(() => {
                 @dblclick.stop
               >
                 <Info :size="15" :stroke-width="2" />
+              </button>
+              <button
+                v-if="keyServiceOf(r)"
+                type="button"
+                class="mux-tree__key"
+                :title="keyServiceOf(r)?.const_key ? t('Replace or remove the constant key (BISS) of this service') : t('Set the constant key (BISS) of this service')"
+                :aria-label="t('Constant key (BISS)')"
+                @click.stop="askBissKeyOf(r)"
+                @dblclick.stop
+              >
+                <KeyRound :size="15" :stroke-width="2" />
               </button>
               <button
                 v-if="playPath(r)"
@@ -2867,6 +2987,16 @@ onMounted(() => {
     :error="addSubMuxError"
     @add="addSubMux"
     @close="closeAddSubMux"
+  />
+  <BissKeyDialog
+    :visible="!!bissKeyOf"
+    :service-name="bissKeyOf?.svc.svcname || `SID ${bissKeyOf?.svc.sid ?? ''}`"
+    :has-key="!!bissKeyOf?.svc.const_key"
+    :busy="bissKeyBusy"
+    :error="bissKeyError"
+    @set="sendBissKey"
+    @remove="sendBissKey('')"
+    @close="closeBissKey"
   />
 </template>
 
@@ -3058,6 +3188,7 @@ onMounted(() => {
 
 .mux-tree__play,
 .mux-tree__info-btn,
+.mux-tree__key,
 .mux-tree__addsub {
   display: inline-flex;
   align-items: center;
@@ -3075,6 +3206,7 @@ onMounted(() => {
 .mux-tree__scan:hover:not(:disabled),
 .mux-tree__play:hover,
 .mux-tree__info-btn:hover,
+.mux-tree__key:hover,
 .mux-tree__addsub:hover {
   color: var(--tvh-primary);
   background: color-mix(in srgb, var(--tvh-primary) var(--tvh-hover-strength), transparent);
@@ -3088,6 +3220,7 @@ onMounted(() => {
 .mux-tree__scan:focus-visible,
 .mux-tree__play:focus-visible,
 .mux-tree__info-btn:focus-visible,
+.mux-tree__key:focus-visible,
 .mux-tree__addsub:focus-visible {
   outline: 2px solid var(--tvh-focus);
 }
@@ -3140,6 +3273,11 @@ onMounted(() => {
   vertical-align: -1px;
   margin-right: 2px;
   color: var(--tvh-warning);
+}
+
+.mux-tree__haskey {
+  vertical-align: -1px;
+  color: var(--tvh-primary);
 }
 
 .mux-tree__provider {

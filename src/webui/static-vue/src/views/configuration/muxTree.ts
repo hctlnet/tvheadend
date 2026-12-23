@@ -509,6 +509,8 @@ export interface ServiceRow {
   dvb_servicetype?: number
   encrypted?: boolean
   caid?: string
+  /* a constant key (BISS) is kept for it (`mpegts/service/biss`) */
+  const_key?: boolean
   /* what its PMT lists, stream by stream ("MPEG2AUDIO fre", "private
    * (0x89)"): what it carries, whatever its service type says */
   streams?: string
@@ -540,7 +542,7 @@ export const LISTED_SDT_ONLY = 3
 
 /* the fields of the service grid the tree uses (`list`) */
 export const SERVICE_FIELDS = [
-  'svcname', 'sid', 'provider', 'dvb_servicetype', 'kind', 'data', 'listed', 'encrypted', 'caid', 'streams', 'channel',
+  'svcname', 'sid', 'provider', 'dvb_servicetype', 'kind', 'data', 'listed', 'encrypted', 'caid', 'const_key', 'streams', 'channel',
   'enabled', 'multiplex_uuid', 'network',
 ].join(',')
 

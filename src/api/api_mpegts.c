@@ -17,11 +17,14 @@
  *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
+
 #include "tvheadend.h"
 #include "access.h"
 #include "htsmsg.h"
 #include "api.h"
 #include "input.h"
+#include "descrambler/caclient.h"
 #if ENABLE_MPEGTS_DVB
 #include "input/mpegts/scanfile.h"
 #if ENABLE_LINUXDVB_NEUMO
@@ -168,6 +171,86 @@ api_mpegts_network_scan
 
   return 0;
 }
+
+#if ENABLE_CONSTCW
+/* the constant key of a service as it is typed: a BISS-1 session word (12
+ * hex digits; the fourth and the eighth byte of the control word are the
+ * sums of the three before them) or a whole control word (16 hex digits,
+ * taken as it is), with " ", ":", "-" or "." between the bytes at will.
+ * Returns 0 for a key, else what is wrong with it */
+static const char *
+api_mpegts_biss_key ( const char *text, uint8_t cw[8] )
+{
+  uint8_t nib[16];
+  int n = 0, i, c;
+
+  for (; *text; text++) {
+    c = (unsigned char)*text;
+    if (c == ' ' || c == ':' || c == '-' || c == '.')
+      continue;
+    if (!isxdigit(c))
+      return "A key has hex digits only";
+    if (n == 16)
+      return "A key has 12 or 16 hex digits";
+    nib[n++] = isdigit(c) ? c - '0' : (tolower(c) - 'a' + 10);
+  }
+  if (n == 12) {
+    for (i = 0; i < 3; i++) {
+      cw[i]     = (nib[2 * i] << 4) | nib[2 * i + 1];
+      cw[4 + i] = (nib[6 + 2 * i] << 4) | nib[7 + 2 * i];
+    }
+    cw[3] = cw[0] + cw[1] + cw[2];
+    cw[7] = cw[4] + cw[5] + cw[6];
+  } else if (n == 16) {
+    for (i = 0; i < 8; i++)
+      cw[i] = (nib[2 * i] << 4) | nib[2 * i + 1];
+  } else {
+    return "A key has 12 or 16 hex digits";
+  }
+  memset(nib, 0, sizeof(nib));
+  return NULL;
+}
+
+/* the constant key (BISS) of a service: "key" sets it (a CA client bound
+ * to the service keeps it), no or an empty "key" removes it. A key that
+ * is no key is refused with the reason in "error". It is told nowhere */
+static int
+api_mpegts_service_biss
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  mpegts_service_t *s;
+  const char *uuid, *key, *err = NULL;
+  uint8_t cw[8];
+  int r = 0, set;
+
+  if (!(uuid = htsmsg_get_str(args, "uuid")))
+    return EINVAL;
+  key = htsmsg_get_str(args, "key") ?: "";
+  set = key[strspn(key, " :-.")] != '\0';
+  if (set)
+    err = api_mpegts_biss_key(key, cw);
+  *resp = htsmsg_create_map();
+  if (err) {
+    htsmsg_add_str(*resp, "error", err);
+    return 0;
+  }
+  tvh_mutex_lock(&global_lock);
+  s = mpegts_service_find_by_uuid(uuid);
+  if (s == NULL)
+    r = ENOENT;
+  else
+    r = constcw_service_key_set((service_t *)s, set ? cw : NULL);
+  if (r == 0)
+    htsmsg_add_bool(*resp, "const_key", constcw_service_has_key((service_t *)s));
+  tvh_mutex_unlock(&global_lock);
+  memset(cw, 0, sizeof(cw));
+  if (r) {
+    htsmsg_destroy(*resp);
+    *resp = NULL;
+  }
+  return r;
+}
+#endif
 
 #if ENABLE_LINUXDVB_NEUMO
 static int
@@ -541,6 +624,9 @@ api_mpegts_init ( void )
     { "mpegts/mux/class",          ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_mux_class },
     { "mpegts/service/grid",       ACCESS_ADMIN, api_idnode_grid,  api_mpegts_service_grid },
     { "mpegts/service/class",      ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_service_class },
+#if ENABLE_CONSTCW
+    { "mpegts/service/biss",       ACCESS_ADMIN, api_mpegts_service_biss, NULL },
+#endif
     { "mpegts/mux_sched/class",    ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_mux_sched_class },
     { "mpegts/mux_sched/grid",     ACCESS_ADMIN, api_idnode_grid, api_mpegts_mux_sched_grid },
     { "mpegts/mux_sched/create",   ACCESS_ADMIN, api_mpegts_mux_sched_create, NULL },
