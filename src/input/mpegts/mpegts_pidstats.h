@@ -94,6 +94,10 @@ void mpegts_pidstats_destroy ( mpegts_pidstats_t *ps );
  * before the BBHEADER of a frame that starts in a packet), -1 none */
 void mpegts_pidstats_bbframes ( mpegts_pidstats_t *ps, int pid );
 
+/* the bits of the data fields of the multistream BBFrames with the
+ * MATYPE-2 isi so far (0: none) */
+uint64_t mpegts_pidstats_isi_bits ( const mpegts_pidstats_t *ps, int isi );
+
 /* len bytes of whole TS packets, at now (a clock in microseconds) */
 void mpegts_pidstats_feed ( mpegts_pidstats_t *ps, const uint8_t *tsb, int len, int64_t now );
 

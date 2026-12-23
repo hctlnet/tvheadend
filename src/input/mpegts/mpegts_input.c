@@ -1767,10 +1767,15 @@ mpegts_input_process
     }
 #endif
 
-    /* the statistics of the PIDs of a scan (null packets too): live only,
-     * a ring pass would count the same packets again */
-    if (mm->mm_pidstats && backlog == NULL)
-      mpegts_pidstats_feed(mm->mm_pidstats, tsb, llen, mclk());
+    /* the statistics of the PIDs of a scan and of a live view of the page
+     * (null packets too): live only, a ring pass would count the same
+     * packets again */
+    if (backlog == NULL) {
+      if (mm->mm_pidstats)
+        mpegts_pidstats_feed(mm->mm_pidstats, tsb, llen, mclk());
+      if (mm->mm_pidstats_live)
+        mpegts_pidstats_feed(mm->mm_pidstats_live, tsb, llen, mclk());
+    }
 
     /* Ignore NULL packets */
     if (pid == 0x1FFF) {

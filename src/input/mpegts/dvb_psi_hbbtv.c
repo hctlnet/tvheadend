@@ -194,3 +194,48 @@ dvb_hbbtv_callback(mpegts_table_t *mt, const uint8_t *buf, int len, int tableid)
   dvb_psi_hbbtv_cb((mpegts_psi_table_t *)mt, buf, len);
   return 0;
 }
+
+/*
+ * An AIT on private sections whose PMT entry does not say they signal
+ * HbbTV applications (mt_opaque: the mux; dvb_pmt_callback() reads the
+ * PID): one of HbbTV applications makes the PID an HbbTV stream of the
+ * services that list it, from their next PMT on (s_ait_pids), and its
+ * applications theirs as those of an HbbTV stream are (QVC Plus on 19.2E
+ * 10773 H, BBC FIRST on 13E 10719 V send theirs so)
+ */
+int
+dvb_ait_probe_callback(mpegts_table_t *mt, const uint8_t *buf, int len, int tableid)
+{
+  mpegts_mux_t *mm = mt->mt_mux;
+  mpegts_service_t *s;
+  htsmsg_t *apps;
+  char key[20];
+  int sect, added;
+
+  if (tableid != DVB_HBBTV_BASE || len < 5 ||
+      (((buf[3] & 0x7f) << 8) | buf[4]) != DVB_APP_TYPE_HBBTV)
+    return -1;
+  apps = dvb_psi_parse_hbbtv((mpegts_psi_table_t *)mt, buf, len, &sect);
+  if (apps == NULL)
+    return 0;
+  snprintf(key, sizeof(key), "%d", sect);
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
+    tvh_mutex_lock(&s->s_stream_mutex);
+    if (!mpegts_service_lists_pid(s, mt->mt_pid, 0x05)) {
+      tvh_mutex_unlock(&s->s_stream_mutex);
+      continue;
+    }
+    added = mpegts_service_ait_pid_add(s, mt->mt_pid);
+    tvh_mutex_unlock(&s->s_stream_mutex);
+    if (added)
+      tvhinfo(mt->mt_subsys, "%s: %s: an AIT of HbbTV applications on PID %d, "
+              "which the PMT does not say so of", mt->mt_name,
+              service_nicename((service_t *)s), mt->mt_pid);
+    if (((service_t *)s)->s_hbbtv == NULL)
+      ((service_t *)s)->s_hbbtv = htsmsg_create_map();
+    htsmsg_set_msg(((service_t *)s)->s_hbbtv, key, htsmsg_copy(apps));
+    service_request_save((service_t *)s);
+  }
+  htsmsg_destroy(apps);
+  return 0;
+}

@@ -679,6 +679,8 @@ struct mpegts_mux
    * input thread feeds them under mi_output_lock (mpegts_pidstats.h)
    */
   struct mpegts_pidstats *mm_pidstats;
+  /* ... and those of a live view of the page (mpegts_pidlive.c), the same way */
+  struct mpegts_pidstats *mm_pidstats_live;
   char    *mm_charset;
   int      mm_pmt_ac3;
   int      mm_eit_tsid_nocheck;
@@ -747,6 +749,15 @@ struct mpegts_service
    * s_stream_mutex; saved with the service
    */
   char    *s_pmt_streams;
+  /*
+   * The PIDs of its private sections (stream type 0x05) whose PMT entry
+   * does not say they signal HbbTV applications, where an AIT of HbbTV
+   * applications came all the same ("pid,pid", decimal): tvheadend takes
+   * them for HbbTV streams as those it says it of (dvb_ait_probe_callback()).
+   * Kept to the PIDs the PMT lists; with s_stream_mutex; saved with the
+   * service
+   */
+  char    *s_ait_pids;
   int      s_rds_pty;      /* the programme type its RDS told last (PTY 1-31), 0 none */
 
   int (*s_update_pids)(mpegts_service_t *t, struct mpegts_apids *pids);
@@ -1372,6 +1383,7 @@ static inline int mpegts_mux_is_submux ( const mpegts_mux_t *mm )
  * else the address of the last stage of its chain, else the title of that
  * stage; "" for no sub-mux */
 void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
+void mpegts_submux_own_label ( const mpegts_mux_t *mm, char *buf, size_t len );
 void mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len );
 /* a chain as the probe writes it, "stage address / stage address" - one
  * space after a name, " / " between stages: the sub-mux of a chain is found
@@ -1411,6 +1423,16 @@ void mpegts_submux_create_instance ( mpegts_mux_t *mm );
  * it made of the mux, -1 it was stopped before its end)
  */
 htsmsg_t *mpegts_network_scan_pidstats_end ( mpegts_mux_t *mm, int summary );
+htsmsg_t *mpegts_pidstats_msg ( struct mpegts_pidstats *ps, int n );
+
+/*
+ * What the PIDs of a mux carry, live (mpegts_pidlive.c): the page asks
+ * every second, a measurement no page asks for ends
+ */
+htsmsg_t *mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_t gen,
+                                int inside, const char *open, int64_t igen );
+htsmsg_t *mpegts_pidlive_check ( const char *uuid );
+void mpegts_pidlive_done ( void );
 void mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found );
 
 /* of a sub-mux: the title of the stage that makes it ("" none); what the
@@ -1436,6 +1458,12 @@ char *mpegts_submux_chain_no_key ( const char *text );
  * s_stream_mutex) */
 int  mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid );
 int  mpegts_service_hbbtv ( const mpegts_service_t *ms );
+int  mpegts_service_lists_pid ( const mpegts_service_t *ms, int pid, int type );
+size_t mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t len,
+                                   int *ssu, int *hbbtv );
+int  mpegts_service_ait_pid ( const mpegts_service_t *ms, int pid );
+int  mpegts_service_ait_pid_add ( mpegts_service_t *ms, int pid );
+int  mpegts_service_ait_pids_keep ( mpegts_service_t *ms );
 int  mpegts_service_hbbtv_only ( const mpegts_service_t *ms );
 /* the name the RDS of a radio service sends (a PS, UTF-8): it names the
  * service when that has none - no SDT name, none set (from any thread:
@@ -1467,6 +1495,15 @@ mpegts_mux_t *mpegts_submux_child
        (sub) = mpegts_submux_child((parent), (sub)))
 
 #if ENABLE_DECAP
+/* the streams inside a mux for its live view (mpegts_pidlive_sub.c): what
+ * the stages find in it, and the PIDs and tables of the transport streams
+ * among that which the page has open */
+typedef struct mpegts_pidlive_sub mpegts_pidlive_sub_t;
+mpegts_pidlive_sub_t *mpegts_pidlive_sub_start
+  ( mpegts_mux_t *mm, int weight, int flags, const char **err );
+void mpegts_pidlive_sub_stop ( mpegts_pidlive_sub_t *ss );
+htsmsg_t *mpegts_pidlive_sub_msg
+  ( mpegts_pidlive_sub_t *ss, mpegts_mux_t *mm, const char *open, int64_t gen );
 /* station logos a stream sends (mpegts_logo.c): the logo of a service as
  * the icon of its channels (NULL: none, or not to be used); the file of a
  * service that is deleted with its configuration */

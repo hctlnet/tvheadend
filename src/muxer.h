@@ -78,6 +78,11 @@ typedef struct muxer_config {
       int              m_rewrite_sdt;
       int              m_rewrite_nit;
       int              m_rewrite_eit;
+      /* a raw stream of a mux (MC_RAW) cut down to one programme: its
+       * service id and PMT PID (0: none) - the tables rewritten name it
+       * alone, and are else as they came */
+      int              m_raw_sid;
+      int              m_raw_pmt_pid;
       char            *m_cmdline;
       char            *m_mime;
       int              m_killsig;

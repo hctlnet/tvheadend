@@ -559,8 +559,9 @@ pass_muxer_sdt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
     out[ol + 0] = pm->pm_dst_sid >> 8;
     out[ol + 1] = pm->pm_dst_sid & 0xff;
     memcpy(out + ol + 2, buf + 2, l + 3);
-    /* set free CA */
-    out[ol + 3] = out[ol + 3] & ~0x10;
+    /* set free CA (a raw stream is scrambled as it came) */
+    if (pm->m_config.u.pass.m_raw_sid <= 0)
+      out[ol + 3] = out[ol + 3] & ~0x10;
     ol += l + 5;
     break;
   }
@@ -682,6 +683,11 @@ pass_muxer_eit_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
   pm = (pass_muxer_t*)mt->mt_opaque;
   sid = (buf[3] << 8) | buf[4];
 
+  /* (a raw stream of one programme: its sections alone, as they came) */
+  if (pm->m_config.u.pass.m_raw_sid > 0 &&
+      (sid != pm->pm_src_sid || ((buf[8] << 8) | buf[9]) != pm->pm_src_tsid))
+    return;
+
   /* TODO: set free_CA_mode bit to zero */
 
   sbuf = tvh_malloc(len + 4);
@@ -765,9 +771,16 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
   const streaming_start_component_t *ssc;
   int i;
 
+  int pmt_pid = ss->ss_pmt_pid;
+
   pm->pm_src_sid     = ss->ss_service_id;
   pm->pm_src_tsid    = ss->ss_si.si_tsid;
   pm->pm_src_onid    = ss->ss_si.si_onid;
+  /* (a raw stream of one programme: the mux tells neither) */
+  if (pm->m_config.u.pass.m_raw_sid > 0) {
+    pm->pm_src_sid   = pm->m_config.u.pass.m_raw_sid;
+    pmt_pid          = pm->m_config.u.pass.m_raw_pmt_pid;
+  }
   if (pm->m_config.u.pass.m_rewrite_sid > 0) {
     pm->pm_dst_sid   = pm->m_config.u.pass.m_rewrite_sid;
     pm->pm_dst_tsid  = 1;
@@ -778,9 +791,9 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
     pm->pm_dst_onid  = pm->pm_src_onid;
   }
   /* (the stream goes on with another PMT PID: a PAT of another version) */
-  if (pm->pm_pmt_pid != 0 && pm->pm_pmt_pid < 0x1fff && pm->pm_pmt_pid != ss->ss_pmt_pid)
+  if (pm->pm_pmt_pid != 0 && pm->pm_pmt_pid < 0x1fff && pm->pm_pmt_pid != pmt_pid)
     pm->pm_pat_gen++;
-  pm->pm_pmt_pid     = ss->ss_pmt_pid;
+  pm->pm_pmt_pid     = pmt_pid;
   pm->pm_rewrite_sdt = !!pm->m_config.u.pass.m_rewrite_sdt;
   pm->pm_rewrite_nit = !!pm->m_config.u.pass.m_rewrite_nit;
   pm->pm_rewrite_eit = !!pm->m_config.u.pass.m_rewrite_eit;

@@ -109,6 +109,7 @@ mpegts_init ( int linuxdvb_mask, int nosatip, str_list_t *satip_client,
 void
 mpegts_done ( void )
 {
+  tvhftrace(LS_MAIN, mpegts_pidlive_done);
   tvhftrace(LS_MAIN, mpegts_network_scan_done);
   tvhftrace(LS_MAIN, mpegts_mux_sched_done);
 #if ENABLE_LINUXDVB && ENABLE_LINUXDVB_NEUMO

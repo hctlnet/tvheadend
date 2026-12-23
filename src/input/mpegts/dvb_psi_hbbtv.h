@@ -36,4 +36,7 @@ void dvb_psi_hbbtv_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len);
 int dvb_hbbtv_callback
   (struct mpegts_table *mt, const uint8_t *buf, int len, int tableid);
 
+int dvb_ait_probe_callback
+  (struct mpegts_table *mt, const uint8_t *buf, int len, int tableid);
+
 #endif

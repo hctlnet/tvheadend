@@ -295,6 +295,8 @@ export interface PidStat {
     dfl_bits: number
     matype?: number
     isis?: number[]
+    /* ... and the bits of the data fields of each of them, in that order */
+    isi_bits?: number[]
     /* MATYPE-2 counts the frames (its number of values): no input streams */
     isi_counter?: number
   }
@@ -586,11 +588,39 @@ function hex(v: number, n: number): string {
   return `0x${v.toString(16).toUpperCase().padStart(n, '0')}`
 }
 
-/* the names of table ids, each once */
-export function tableNames(ids: number[]): string[] {
+/* the tables of the signalling of a return channel, EN 301 790 (DVB-RCS,
+ * table 28) and EN 301 545-2 (DVB-RCS2, its new ones): in the range DVB
+ * leaves to users (others use it too: the EPG of OpenTV), named on a mux
+ * with such signalling only */
+const RCS_TABLE_NAMES: Record<number, string> = {
+  0x41: 'RMT',
+  0xa0: 'SCT',
+  0xa1: 'FCT',
+  0xa2: 'TCT',
+  0xa3: 'SPT',
+  0xa4: 'CMT',
+  0xa5: 'TBTP',
+  0xa6: 'PCR payload',
+  0xaa: 'TMST',
+  0xab: 'FCT2',
+  0xac: 'BCT',
+  0xad: 'TBTP2',
+  0xae: 'TMST2',
+  0xaf: 'FAT',
+  0xb0: 'TIM',
+  0xb1: 'LL-FEC parity',
+  0xb2: 'MMT2',
+}
+
+/* the names of table ids, each once (rcs: of a mux with the signalling of a
+ * return channel) */
+export function tableNames(ids: number[], rcs = false): string[] {
   const out: string[] = []
   for (const id of ids) {
-    const n = TABLE_NAMES.find(([a, b]) => id >= a && id <= b)?.[2] ?? hex(id, 2)
+    const n =
+      (rcs ? RCS_TABLE_NAMES[id] : undefined) ??
+      TABLE_NAMES.find(([a, b]) => id >= a && id <= b)?.[2] ??
+      hex(id, 2)
     if (!out.includes(n)) out.push(n)
   }
   return out
@@ -611,6 +641,33 @@ function pesName(sid: number): string {
   return `PES ${hex(sid, 2)}`
 }
 
+/* what a PID carries, by its statistics over us microseconds: the BBFrames
+ * of the demodulator, the elementary stream or the PES, the tables of its
+ * sections (none: an empty list; rcs: as tableNames(); plain: the tables
+ * by their names alone, "PAT" for "sections PAT") */
+export function pidContent(p: PidStat, us: number, t: Translate, rcs = false, plain = false): string[] {
+  const what: string[] = []
+  if (p.bbframes) {
+    const b = p.bbframes
+    what.push(
+      t('BBFrames of the demodulator: {0}/s', ((b.frames * 1e6) / Math.max(1, us)).toFixed(0)),
+      t('data {0}', rateText(b.dfl_bits, us))
+    )
+    const mt = matypeText(b.matype)
+    if (mt) what.push(mt)
+    if (b.isi_counter)
+      what.push(t('MATYPE-2 counts the frames ({0} values): one stream', String(b.isi_counter)))
+    else if (b.isis?.length) what.push(`ISI ${b.isis.join(', ')}`)
+    if (b.hem) what.push(t('high efficiency mode'))
+  } else if (p.es && ES_NAMES[p.es]) what.push(ES_NAMES[p.es])
+  else if (p.stream_id !== undefined) what.push(pesName(p.stream_id))
+  const tables = tableNames([...(p.tables ?? []), ...(p.short ?? [])], rcs)
+  if (tables.length && plain)
+    what.push(tables.map((n) => (n.startsWith('0x') ? t('table {0}', n) : n)).join(', '))
+  else if (tables.length) what.push(t('sections {0}', tables.join(', ')))
+  return what
+}
+
 /* the statistics of the PIDs as lines: the total, then a line per PID */
 export function contentLines(c: TsContent, t: Translate): string[] {
   if (!c.packets) return [t('No TS packets')]
@@ -626,23 +683,7 @@ export function contentLines(c: TsContent, t: Translate): string[] {
     ) + (c.tei ? `, ${tn('{0} packet with errors', '{0} packets with errors', c.tei)}` : ''),
   ]
   for (const p of c.list ?? []) {
-    const what: string[] = []
-    if (p.bbframes) {
-      const b = p.bbframes
-      what.push(
-        t('BBFrames of the demodulator: {0}/s', ((b.frames * 1e6) / Math.max(1, c.us)).toFixed(0)),
-        t('data {0}', rateText(b.dfl_bits, c.us))
-      )
-      const mt = matypeText(b.matype)
-      if (mt) what.push(mt)
-      if (b.isi_counter)
-        what.push(t('MATYPE-2 counts the frames ({0} values): one stream', String(b.isi_counter)))
-      else if (b.isis?.length) what.push(`ISI ${b.isis.join(', ')}`)
-      if (b.hem) what.push(t('high efficiency mode'))
-    } else if (p.es && ES_NAMES[p.es]) what.push(ES_NAMES[p.es])
-    else if (p.stream_id !== undefined) what.push(pesName(p.stream_id))
-    const tables = tableNames([...(p.tables ?? []), ...(p.short ?? [])])
-    if (tables.length) what.push(t('sections {0}', tables.join(', ')))
+    const what = pidContent(p, c.us, t)
     if (p.scrambled) what.push(t('scrambled {0} %', ((100 * p.scrambled) / p.packets).toFixed(0)))
     if (!what.length) what.push(t('no PES, no sections'))
     if (p.cc) what.push(tn('{0} continuity error', '{0} continuity errors', p.cc))

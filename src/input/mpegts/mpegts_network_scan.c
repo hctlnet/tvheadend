@@ -522,11 +522,12 @@ pidstats_ids ( htsmsg_t *m, const char *name, const uint8_t *bits )
 
 /* the summary of statistics of the PIDs: microseconds, packets, null
  * packets, packets with a transport error, PIDs, and the top PIDs by
- * packets - packets, scrambled ones, continuity errors, the stream id and
- * elementary stream of a PES, the table ids of the sections, the BBFrames
- * of the BBFrame PID */
-static htsmsg_t *
-pidstats_msg ( mpegts_pidstats_t *ps )
+ * packets (at most n; 0 all of them) - packets, scrambled ones, continuity
+ * errors, the stream id and elementary stream of a PES, the table ids of
+ * the sections, the BBFrames of the BBFrame PID. The caller keeps the input
+ * thread from feeding ps meanwhile (mi_output_lock), or ps is fed no more */
+htsmsg_t *
+mpegts_pidstats_msg ( mpegts_pidstats_t *ps, int n )
 {
   static const char *es[] = {
     [MPEGTS_PIDSTATS_ES_MPEG2V]    = "mpeg2video",
@@ -542,11 +543,16 @@ pidstats_msg ( mpegts_pidstats_t *ps )
     [MPEGTS_PIDSTATS_ES_OTHER]     = "other",
   };
   mpegts_pidstats_total_t tot;
-  mpegts_pidstats_pid_t top[PIDSTATS_TOP];
+  mpegts_pidstats_pid_t *top;
   htsmsg_t *m, *l, *e;
-  int i, n;
+  int i;
 
-  n = mpegts_pidstats_get(ps, &tot, top, PIDSTATS_TOP);
+  mpegts_pidstats_get(ps, &tot, NULL, 0);
+  /* (the PIDs seen and the null PID) */
+  if (n <= 0 || n > tot.pids + 1)
+    n = tot.pids + 1;
+  top = malloc(n * sizeof(*top));
+  n = top ? mpegts_pidstats_get(ps, &tot, top, n) : 0;
   m = htsmsg_create_map();
   htsmsg_add_s64(m, "us", tot.duration);
   htsmsg_add_s64(m, "packets", tot.packets);
@@ -577,14 +583,25 @@ pidstats_msg ( mpegts_pidstats_t *ps )
         htsmsg_add_s32(b, "matype", top[i].bb.matype);
       /* a MATYPE-2 that counts the frames: how many values it had, no
        * input streams */
-      if (top[i].bb.isi_counter)
+      if (top[i].bb.isi_counter) {
         htsmsg_add_s32(b, "isi_counter", top[i].bb.isi_values);
-      else
+      } else if (top[i].bb.isi_values) {
+        /* the input streams, and the bits of the data fields of each (in
+         * their order) */
+        htsmsg_t *bits = htsmsg_create_list();
+        int isi;
+
         pidstats_ids(b, "isis", top[i].bb.isis);
+        for (isi = 0; isi < 256; isi++)
+          if (top[i].bb.isis[isi >> 3] & (1 << (isi & 7)))
+            htsmsg_add_s64(bits, NULL, mpegts_pidstats_isi_bits(ps, isi));
+        htsmsg_add_msg(b, "isi_bits", bits);
+      }
       htsmsg_add_msg(e, "bbframes", b);
     }
     htsmsg_add_msg(l, NULL, e);
   }
+  free(top);
   htsmsg_add_msg(m, "list", l);
   return m;
 }
@@ -605,7 +622,7 @@ mpegts_network_scan_pidstats_end ( mpegts_mux_t *mm, int summary )
    * the input thread and set under mi_output_lock) */
   mpegts_mux_update_pids(mm);
   if (summary)
-    m = pidstats_msg(ps);
+    m = mpegts_pidstats_msg(ps, PIDSTATS_TOP);
   mpegts_pidstats_destroy(ps);
   return m;
 }

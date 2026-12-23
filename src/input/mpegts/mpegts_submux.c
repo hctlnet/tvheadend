@@ -561,6 +561,28 @@ mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
   submux_chain_free(&c);
 }
 
+/* what a sub-mux is called by itself, without the levels it lies below
+ * and the service it is carried in: the name given to it, else the label
+ * of its last stage (empty without one) */
+void
+mpegts_submux_own_label ( const mpegts_mux_t *mm, char *buf, size_t len )
+{
+  submux_chain_t c;
+  const char *label[SUBMUX_CHAIN_MAX];
+  char canon[SUBMUX_CHAIN_MAX][SUBMUX_LABEL_LEN];
+  char *text = strdup(mm->mm_sub_label ?: "");
+  const int n = submux_chain_parse(&c, mm->mm_sub_chain);
+
+  *buf = '\0';
+  if (n > 0 && text) {
+    submux_stage_labels(text, c.sc_name, c.sc_address, n, label, canon);
+    snprintf(buf, len, "%s",
+             mm->mm_sub_given && mm->mm_sub_given[0] ? mm->mm_sub_given : label[n - 1]);
+  }
+  free(text);
+  submux_chain_free(&c);
+}
+
 /* (a stage has a title: the registry of tvh-decap takes none without) */
 void
 mpegts_submux_type ( const mpegts_mux_t *mm, char *buf, size_t len )
@@ -894,6 +916,29 @@ mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text )
     sid = mpegts_decap_service_of_pids(parent, pids, MIN(n, SUBMUX_IN_PIDS));
   submux_chain_free(&c);
   return sid;
+}
+
+/* the first stage of the chain of a sub-mux - the one that takes what its
+ * parent gives - and the address of that stage; NULL: no sub-mux, or its
+ * chain is none for its parent */
+const decap_stage_t *
+mpegts_submux_first_stage ( const mpegts_mux_t *sub, char *address, size_t len )
+{
+  const decap_stage_t *stage[SUBMUX_CHAIN_MAX];
+  const decap_stage_t *st = NULL;
+  mpegts_mux_t *parent = mpegts_submux_parent(sub);
+  submux_chain_t c;
+  char err[160];
+
+  if (parent == NULL || !mpegts_mux_is_submux(sub))
+    return NULL;
+  submux_chain_parse(&c, sub->mm_sub_chain);
+  if (submux_chain_resolve(&c, mpegts_decap_mux_kind(parent), stage, err, sizeof(err)) == 0) {
+    st = stage[0];
+    strlcpy(address, c.sc_address[0] ?: "", len);
+  }
+  submux_chain_free(&c);
+  return st;
 }
 
 /* A sub-mux given its chain by hand - made through the API, or its chain
