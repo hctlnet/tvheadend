@@ -87,6 +87,12 @@ const char *caclient_get_status(caclient_t *cac);
 
 void caclient_foreach(void (*cb)(caclient_t *));
 
+#if ENABLE_CONSTCW
+int constcw_service_has_key(struct service *t);
+int constcw_service_key_set(struct service *t, const uint8_t *cw);
+void constcw_service_deleted(struct service *t);
+#endif
+
 void caclient_init(void);
 void caclient_done(void);
 

@@ -28,6 +28,7 @@
 #include "config.h"
 #include "epggrab.h"
 #include "descrambler/dvbcam.h"
+#include "descrambler/caclient.h"
 #include "dvbbuffer/tvh_dvbbuffer.h"
 
 /* **************************************************************************
@@ -688,6 +689,17 @@ mpegts_service_class_listed_enum ( void *o, const char *lang )
   return strtab2htsmsg(tab, 1, lang);
 }
 
+#if ENABLE_CONSTCW
+static const void *
+mpegts_service_class_get_const_key ( void *obj )
+{
+  static int v;
+
+  v = constcw_service_has_key((service_t *)obj);
+  return &v;
+}
+#endif
+
 const idclass_t mpegts_service_class =
 {
   .ic_super      = &service_class,
@@ -923,6 +935,17 @@ const idclass_t mpegts_service_class =
       .off      = offsetof(mpegts_service_t, s_dvb_forcecaid),
       .opts     = PO_EXPERT | PO_HEXA,
     },
+#if ENABLE_CONSTCW
+    {
+      .type     = PT_BOOL,
+      .id       = "const_key",
+      .name     = N_("Constant key"),
+      .desc     = N_("A constant key (BISS) is kept for this service: a "
+                     "CA client of its own holds it."),
+      .get      = mpegts_service_class_get_const_key,
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_EXPERT,
+    },
+#endif
 #if ENABLE_DECAP
     {
       .type     = PT_STR,
@@ -1521,6 +1544,10 @@ mpegts_service_delete ( service_t *t, int delconf )
 #if ENABLE_DECAP
   if (delconf)
     mpegts_logo_service_delete(ms);
+#endif
+#if ENABLE_CONSTCW
+  if (delconf)
+    constcw_service_deleted(t);
 #endif
 
   /* Free memory */

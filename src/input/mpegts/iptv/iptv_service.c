@@ -20,6 +20,7 @@
 #include "iptv_private.h"
 #include "settings.h"
 #include "config.h"
+#include "descrambler/caclient.h"
 
 extern const idclass_t mpegts_service_class;
 
@@ -40,6 +41,10 @@ iptv_service_delete ( service_t *s, int delconf )
 {
   mpegts_mux_t *mm = ((mpegts_service_t *)s)->s_dvb_mux;
   idnode_changed(&mm->mm_id);
+#if ENABLE_CONSTCW
+  if (delconf)
+    constcw_service_deleted(s);
+#endif
   /* Note - do no pass the delconf flag - another file location */
   mpegts_service_delete(s, 0);
 }

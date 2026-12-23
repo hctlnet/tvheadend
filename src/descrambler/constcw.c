@@ -21,6 +21,8 @@
 #include "caclient.h"
 #include "service.h"
 #include "input.h"
+#include "htsmsg.h"
+#include "descrambler/caid.h"
 
 /**
  *
@@ -45,8 +47,22 @@ typedef struct constcw {
   uint16_t ccw_sid;            /* service ID */
   uint8_t  ccw_key_even[16];   /* DES or AES key */
   uint8_t  ccw_key_odd [16];   /* DES or AES key */
+  char    *ccw_service;        /* UUID of the one service it is for, or none */
+  LIST_ENTRY(constcw) ccw_link;
+  int      ccw_linked;
   LIST_HEAD(, constcw_service) ccw_services; /* active services */
 } constcw_t;
+
+/* all clients, to find the one bound to a service (global_lock) */
+static LIST_HEAD(, constcw) constcw_all;
+
+/* bound to one service: the filter by the ids is not asked then - feeds
+ * share their transponder and service id (1 and 1) too often */
+static int
+constcw_bound(const constcw_t *ccw)
+{
+  return ccw->ccw_service != NULL && ccw->ccw_service[0] != '\0';
+}
 
 /*
  *
@@ -122,22 +138,28 @@ constcw_service_start(caclient_t *cac, service_t *t)
   th_descrambler_t *td;
   elementary_stream_t *st;
   mpegts_service_t *mt;
-  char buf[128];
+  char buf[128], ubuf[UUID_HEX_SIZE];
   caid_t *c;
+  const int bound = constcw_bound(ccw);
 
   extern const idclass_t mpegts_service_class;
   if (!idnode_is_instance(&t->s_id, &mpegts_service_class))
     return;
   mt = (mpegts_service_t *)t;
 
-  if (mt->s_dvb_forcecaid && mt->s_dvb_forcecaid != ccw->ccw_caid)
-    return;
+  if (bound) {
+    if (strcmp(idnode_uuid_as_str(&t->s_id, ubuf), ccw->ccw_service))
+      return;
+  } else {
+    if (mt->s_dvb_forcecaid && mt->s_dvb_forcecaid != ccw->ccw_caid)
+      return;
 
-  if (service_id16(mt) != ccw->ccw_sid)
-    return;
+    if (service_id16(mt) != ccw->ccw_sid)
+      return;
 
-  if (mt->s_dvb_mux->mm_tsid != ccw->ccw_tsid)
-    return;
+    if (mt->s_dvb_mux->mm_tsid != ccw->ccw_tsid)
+      return;
+  }
 
   LIST_FOREACH(ct, &ccw->ccw_services, cs_link)
     if (ct->td_service == t)
@@ -145,7 +167,7 @@ constcw_service_start(caclient_t *cac, service_t *t)
   if (ct)
     return;
 
-  if (!mt->s_dvb_forcecaid) {
+  if (!bound && !mt->s_dvb_forcecaid) {
     tvh_mutex_lock(&t->s_stream_mutex);
     TAILQ_FOREACH(st, &t->s_components.set_filter, es_filter_link) {
       LIST_FOREACH(c, &st->es_caids, link) {
@@ -191,6 +213,9 @@ constcw_free(caclient_t *cac)
     constcw_service_destroy((th_descrambler_t *)ct);
     tvh_mutex_unlock(&t->s_stream_mutex);
   }
+  if (ccw->ccw_linked)
+    LIST_REMOVE(ccw, ccw_link);
+  free(ccw->ccw_service);
 }
 
 /**
@@ -217,7 +242,18 @@ nibble(char c)
 static void
 constcw_conf_changed(caclient_t *cac)
 {
+  constcw_t *ccw = (constcw_t *)cac;
+  constcw_service_t *ct;
+
+  if (!ccw->ccw_linked) {
+    LIST_INSERT_HEAD(&constcw_all, ccw, ccw_link);
+    ccw->ccw_linked = 1;
+  }
   if (cac->cac_enabled) {
+    /* the services that run with it take a key that changed at once */
+    LIST_FOREACH(ct, &ccw->ccw_services, cs_link)
+      descrambler_keys((th_descrambler_t *)ct, constcw_algo(cac),
+                       0, ccw->ccw_key_even, ccw->ccw_key_odd);
     caclient_set_status(cac, CACLIENT_STATUS_CONNECTED);
   } else {
     caclient_set_status(cac, CACLIENT_STATUS_NONE);
@@ -356,6 +392,18 @@ const idclass_t caclient_ccw_csa_cbc_class =
       .off      = offsetof(constcw_t, ccw_sid),
       .opts     = PO_HEXA,
       .def.u16  = 1,
+      .group    = 2,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "service",
+      .name     = N_("Service"),
+      .desc     = N_("The UUID of the one service the key is for. With "
+                     "it the CA, transponder and service IDs are not "
+                     "asked: feeds share those too often. Empty: any "
+                     "service the IDs fit."),
+      .off      = offsetof(constcw_t, ccw_service),
+      .opts     = PO_EXPERT,
       .group    = 2,
     },
     {
@@ -602,6 +650,131 @@ const idclass_t caclient_ccw_aes128_ecb_class =
     { }
   }
 };
+
+/* the client bound to a service (global_lock) */
+static constcw_t *
+constcw_service_find(const char *uuid)
+{
+  constcw_t *ccw;
+
+  LIST_FOREACH(ccw, &constcw_all, ccw_link)
+    if (constcw_bound(ccw) && !strcmp(ccw->ccw_service, uuid))
+      return ccw;
+  return NULL;
+}
+
+/* whether a constant key is kept for just this service (global_lock) */
+int
+constcw_service_has_key(struct service *t)
+{
+  char ubuf[UUID_HEX_SIZE];
+
+  return constcw_service_find(idnode_uuid_as_str(&t->s_id, ubuf)) != NULL;
+}
+
+/* whether the PMT of the service names the CA system (s_stream_mutex not
+ * held) */
+static int
+constcw_service_lists_caid(service_t *t, uint16_t caid)
+{
+  elementary_stream_t *st;
+  caid_t *c = NULL;
+
+  tvh_mutex_lock(&t->s_stream_mutex);
+  TAILQ_FOREACH(st, &t->s_components.set_all, es_link) {
+    LIST_FOREACH(c, &st->es_caids, link)
+      if (c->use && c->caid == caid)
+        break;
+    if (c) break;
+  }
+  tvh_mutex_unlock(&t->s_stream_mutex);
+  return c != NULL;
+}
+
+/* a service goes for good: the client that kept its key has no one to
+ * give it to any more (global_lock) */
+void
+constcw_service_deleted(struct service *t)
+{
+  char ubuf[UUID_HEX_SIZE];
+  constcw_t *ccw = constcw_service_find(idnode_uuid_as_str(&t->s_id, ubuf));
+
+  if (ccw)
+    idnode_delete(&ccw->cac_id);
+}
+
+/*
+ * The constant key (a BISS-1 control word, DVB-CSA) of one service: a
+ * client bound to the service keeps it, made here or - one being there -
+ * given the new key. No key (NULL): that client goes. A service whose PMT
+ * names no BISS gets the CA id forced: without one the descrambler does
+ * not start for it. A running service takes the key at once. The key is
+ * told nowhere (global_lock).
+ */
+int
+constcw_service_key_set(struct service *t, const uint8_t *cw)
+{
+  extern const idclass_t mpegts_service_class;
+  mpegts_service_t *mt;
+  constcw_t *ccw;
+  htsmsg_t *conf;
+  char ubuf[UUID_HEX_SIZE], key[32], name[160];
+  const uint16_t caid = 0x2600;
+  int forced;
+
+  lock_assert(&global_lock);
+  if (!idnode_is_instance(&t->s_id, &mpegts_service_class))
+    return EINVAL;
+  mt = (mpegts_service_t *)t;
+  idnode_uuid_as_str(&t->s_id, ubuf);
+  ccw = constcw_service_find(ubuf);
+
+  if (cw == NULL) {
+    if (ccw == NULL)
+      return 0;
+    tvhinfo(LS_CACLIENT, "%s: constant key removed", t->s_nicename);
+    idnode_delete(&ccw->cac_id);
+    if (mt->s_dvb_forcecaid == caid) {
+      mt->s_dvb_forcecaid = 0;
+      idnode_changed(&t->s_id);
+    }
+    return 0;
+  }
+
+  snprintf(key, sizeof(key), "%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x",
+           cw[0], cw[1], cw[2], cw[3], cw[4], cw[5], cw[6], cw[7]);
+  conf = htsmsg_create_map();
+  htsmsg_add_str(conf, "key_even", key);
+  htsmsg_add_str(conf, "key_odd", key);
+  htsmsg_add_bool(conf, "enabled", 1);
+  if (ccw) {
+    idnode_update(&ccw->cac_id, conf);
+  } else {
+    snprintf(name, sizeof(name), "BISS %s", mt->s_dvb_svcname ?: t->s_nicename);
+    htsmsg_add_str(conf, "class", "caclient_ccw_csa_cbc");
+    htsmsg_add_str(conf, "name", name);
+    htsmsg_add_str(conf, "service", ubuf);
+    htsmsg_add_u32(conf, "caid", caid);
+    htsmsg_add_u32(conf, "tsid", mt->s_dvb_mux->mm_tsid);
+    htsmsg_add_u32(conf, "sid", service_id16(mt));
+    ccw = (constcw_t *)caclient_create(NULL, conf, 1);
+  }
+  memset(key, 0, sizeof(key));
+  htsmsg_destroy(conf);
+  if (ccw == NULL)
+    return EINVAL;
+  forced = 0;
+  if (!mt->s_dvb_forcecaid && !constcw_service_lists_caid(t, caid)) {
+    mt->s_dvb_forcecaid = caid;
+    idnode_changed(&t->s_id);
+    forced = 1;
+  }
+  tvhinfo(LS_CACLIENT, "%s: constant key set%s", t->s_nicename,
+          forced ? ", CA id 0x2600 forced" : "");
+  if (t->s_status == SERVICE_RUNNING)
+    descrambler_service_start(t);
+  return 0;
+}
 
 /*
  *
