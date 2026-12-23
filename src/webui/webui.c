@@ -1578,14 +1578,15 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
     }
   }
   sbuf_free(&out);
-  tvhdebug(LS_WEBUI, "The capture %s gave %"PRIu64" datagrams", hc->hc_url_orig,
+  tvhdebug(LS_WEBUI, "The capture %s gave %"PRIu64" packets", hc->hc_url_orig,
            mpegts_pcap_count(pc));
 }
 
 /*
  * Subscribe to a mux for a capture of the IP datagrams a chain of stages
  * gives from it ("pcap": the chain, as of a sub-mux - "mpe pid=102"), as a
- * capture file. The PIDs are those the chain needs.
+ * capture file; of its baseband frames with a chain that ends with "frames".
+ * The PIDs are those the chain needs. "secs": so long.
  */
 static int
 http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const char *chain)

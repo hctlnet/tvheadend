@@ -30,7 +30,7 @@ import Dialog from 'primevue/dialog'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import Button from 'primevue/button'
-import { Binary, ChevronDown, ChevronRight, Download, Lock, Play } from 'lucide-vue-next'
+import { Binary, ChevronDown, ChevronRight, Download, Layers, Lock, Play } from 'lucide-vue-next'
 import { apiCall } from '@/api/client'
 import { useI18n } from '@/composables/useI18n'
 import { apiErrorMessage } from '@/utils/apiErrorMessage'
@@ -62,6 +62,8 @@ import {
   capturePath,
   findName,
   frameFinds,
+  framesName,
+  framesPath,
   insideFinds,
   insideRows,
   openStreams,
@@ -252,6 +254,14 @@ function playRawPid(pid: number) {
  * a link the browser downloads, a pcap file of some seconds. '' none */
 function captureUrl(f: InsideFind): string {
   const path = props.uuid ? capturePath(props.uuid, cur.value?.inside?.finds ?? [], f) : null
+  return path ? serverUrl(path) : ''
+}
+
+/* ... and of the baseband frames a row stands for - an input stream of a
+ * carrier, a find that gives frames: what is left to look at where nothing
+ * here unpacks a stream */
+function framesUrl(n: FindNode): string {
+  const path = props.uuid ? framesPath(props.uuid, cur.value?.inside?.finds ?? [], n) : null
   return path ? serverUrl(path) : ''
 }
 
@@ -846,6 +856,17 @@ function pct(v: number): string {
                       {{ findInfo(r) }}
                     </td>
                     <td class="mux-pids__acts">
+                      <a
+                        v-if="framesUrl(r.find)"
+                        class="mux-pids__act mux-pids__frames"
+                        :href="framesUrl(r.find)"
+                        :download="framesName(name, r.find)"
+                        :title="t('Capture: its baseband frames of {0} seconds, as a pcap file (a frame in a UDP packet each)', String(CAPTURE_SECS))"
+                        :aria-label="t('Capture its baseband frames')"
+                        @click.stop
+                      >
+                        <Layers :size="14" :stroke-width="2" />
+                      </a>
                       <a
                         v-if="captureUrl(r.find.find)"
                         class="mux-pids__act mux-pids__capture"

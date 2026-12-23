@@ -29,6 +29,14 @@
  * pid=4096 / gse stream=0"), and they are written as a capture file (pcap,
  * the packets as raw IP) - for a program that reads packets, where
  * tvheadend makes nothing of what they carry.
+ *
+ * Where no stage makes datagrams of a stream - GSE of types it does not
+ * know, frames of a format of their own - the baseband frames themselves are
+ * asked for: a chain that ends with "frames" (of a mux that gives frames
+ * "frames" alone; of one input stream "frames stream=<n>"; "t2mi pid=4096 /
+ * frames"). Each frame, its header first, is the payload of a UDP datagram
+ * made up for it, from 192.0.2.1 to 192.0.2.2 port 52000; the port it comes
+ * from is 52000 plus the number of its stream.
  */
 
 typedef struct mpegts_pcap mpegts_pcap_t;
@@ -47,7 +55,7 @@ void mpegts_pcap_head ( sbuf_t *out );
  * with them are added to out, a record each, with the time of now */
 void mpegts_pcap_packets ( mpegts_pcap_t *pc, const uint8_t *tsb, size_t len, sbuf_t *out );
 
-/* how many datagrams it gave */
+/* how many datagrams, or frames, it gave */
 uint64_t mpegts_pcap_count ( const mpegts_pcap_t *pc );
 
 void mpegts_pcap_close ( mpegts_pcap_t *pc );

@@ -213,31 +213,68 @@ export function findName(f: InsideFind): string {
  * itself (a browser keeps a download only when it ended) */
 export const CAPTURE_SECS = 10
 
-/* The capture of the IP datagrams of a find, as the server gives it
- * ("stream/mux/…?pcap=<chain>": a pcap file of raw IP): the chain is the
- * stages from the mux in view down to the find. null: the find gives no
- * datagrams, is told only, or it - or a find above it - came through the
- * descrambler of a programme (the mux itself gives those packets
- * scrambled). */
-export function capturePath(uuid: string, finds: InsideFind[], f: InsideFind, secs = CAPTURE_SECS): string | null {
-  if (f.out !== 'IP' || f.told) return null
+/* the stages from the mux in view down to a find, as the parts of a chain;
+ * null: it - or a find above it - came through the descrambler of a
+ * programme (the mux itself gives those packets scrambled), or a find
+ * above it is not told */
+function findChain(finds: InsideFind[], f: InsideFind): string[] | null {
   const byId = new Map(finds.map((x) => [x.id, x] as const))
   const chain: string[] = []
   let x: InsideFind | undefined = f
   for (let n = 0; x; n++) {
     if (x.via !== undefined || n >= 8) return null
     chain.unshift(x.address ? `${x.stage} ${x.address}` : x.stage)
-    if (x.parent < 0) break
+    if (x.parent < 0) return chain
     x = byId.get(x.parent)
   }
-  if (!x) return null
+  return null
+}
+
+function chainPath(uuid: string, chain: string[], secs: number): string {
   return `stream/mux/${uuid}?pcap=${encodeURIComponent(chain.join(' / '))}&secs=${secs}`
+}
+
+function fileName(parts: string[]): string {
+  return `${parts.filter(Boolean).join(' ')}.pcap`.replace(/[\\/:*?"<>|]+/g, '-')
+}
+
+/* The capture of the IP datagrams of a find, as the server gives it
+ * ("stream/mux/…?pcap=<chain>": a pcap file of raw IP): the chain is the
+ * stages from the mux in view down to the find. null: the find gives no
+ * datagrams, is told only, or has no chain. */
+export function capturePath(uuid: string, finds: InsideFind[], f: InsideFind, secs = CAPTURE_SECS): string | null {
+  if (f.out !== 'IP' || f.told) return null
+  const chain = findChain(finds, f)
+  return chain ? chainPath(uuid, chain, secs) : null
 }
 
 /* ... and what its file is called: the mux and the find */
 export function captureName(mux: string, f: InsideFind): string {
-  const what = [f.title, f.label || f.address].filter(Boolean).join(' ')
-  return `${[mux, what].filter(Boolean).join(' ')}.pcap`.replace(/[\\/:*?"<>|]+/g, '-')
+  return fileName([mux, f.title, f.label || f.address])
+}
+
+/* The capture of the baseband frames a row stands for (a chain that ends
+ * with "frames": each frame in a UDP packet made up for it) - what is left
+ * to look at where no stage makes anything of a stream. Of an input stream
+ * of a carrier read as BBFrames (the row of it: the find that unpacks it, or
+ * the one made up for a stream nothing was found in), or of a find that
+ * gives frames. null: the row stands for no frames. */
+export function framesPath(uuid: string, finds: InsideFind[], node: FindNode, secs = CAPTURE_SECS): string | null {
+  const f = node.find
+  if (node.carrier) {
+    const isi = addressStream(f.address)
+    return chainPath(uuid, [isi >= 0 ? `frames stream=${isi}` : 'frames'], secs)
+  }
+  if (f.out !== 'GS' || f.told) return null
+  const chain = findChain(finds, f)
+  return chain ? chainPath(uuid, [...chain, 'frames'], secs) : null
+}
+
+export function framesName(mux: string, node: FindNode): string {
+  const f = node.find
+  if (!node.carrier) return fileName([mux, f.title, f.label || f.address, 'frames'])
+  const isi = addressStream(f.address)
+  return fileName([mux, isi >= 0 ? `ISI ${isi}` : '', 'frames'])
 }
 
 /* What a look through the descrambler of a programme says while no find

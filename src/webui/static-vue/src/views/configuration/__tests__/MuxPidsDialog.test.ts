@@ -844,6 +844,9 @@ describe('MuxPidsDialog', () => {
     expect(none.text()).toContain('10.0 Mbit/s')
     expect(none.text()).toContain('nothing here unpacks it')
     expect(none.find('.mux-pids__toggle').exists()).toBe(false)
+    /* the frames of each input stream as a capture file - of one nothing unpacks too */
+    expect(one.find('a.mux-pids__frames').attributes('href')).toContain('stream/mux/m1?pcap=frames%20stream%3D12&secs=10')
+    expect(none.find('a.mux-pids__frames').attributes('download')).toBe('11273H ISI 20 frames.pcap')
     /* (no kinds to tell of) */
     expect(w.find('.mux-pids__usage-bar').exists()).toBe(false)
     /* the frames as the driver passes them: from the line over the table */
