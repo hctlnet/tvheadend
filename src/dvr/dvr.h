@@ -249,6 +249,9 @@ typedef struct dvr_entry {
   uint32_t de_content_type;  /* Content type (from EPG) (only code) */
   uint16_t de_copyright_year; /* Copyright year (from EPG) */
   uint16_t de_dvb_eid;
+  uint16_t de_variant_eid;    /* While the entry follows an event of the schedule:
+                               * the ID that event has in the regional variant
+                               * of the entry, 0 = not known */
   uint16_t de_age_rating;     /* Age rating (from EPG) */
   //Depending how old the recording is, the current rating label system
   //may have changed, so keep an absolute copy of the values at
@@ -274,6 +277,8 @@ typedef struct dvr_entry {
    */
   LIST_ENTRY(dvr_entry) de_bcast_link;
   epg_broadcast_t *de_bcast;
+  int de_bcast_replaced;      /* The event of the schedule it followed was
+                               * replaced and it found no other one yet */
   epg_episode_num_t de_epnum;
 
   /**
