@@ -27,7 +27,7 @@ import type { ActionDef } from '@/types/action'
 import { apiCall } from '@/api/client'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToastNotify } from '@/composables/useToastNotify'
-import { t } from '@/composables/useI18n'
+import { t, tn } from '@/composables/useI18n'
 import { apiErrorMessage } from '@/utils/apiErrorMessage'
 
 export function useServiceMaintenance(onRemoved: () => void) {
@@ -73,7 +73,7 @@ export function useServiceMaintenance(onRemoved: () => void) {
 
   function mapServicesLabel(n: number): string {
     if (n === 0) return t('Map all services')
-    return n === 1 ? t('Map 1 service') : t('Map {0} services', n)
+    return tn('Map {0} service', 'Map {0} services', n)
   }
 
   /* the two entries for the chosen services (uuids; none = all) */

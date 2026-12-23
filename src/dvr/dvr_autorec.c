@@ -1187,7 +1187,7 @@ PROP_DOC(autorec_directory)
   .desc     = N_("The category of the program to look for. The xmltv "\
                  "providers often supply detailed categories such as "\
                  "Sitcom, Movie, Track/field, etc. "                  \
-                 "This let you select from categories for current programmes. " \
+                 "This lets you select from categories for current programmes. " \
                  "It is then combined (AND) with other fields to limit to " \
                  "programmes that match all categories. "             \
                  "If this selection list is empty then it means your provider does not " \
@@ -1221,7 +1221,7 @@ const idclass_t dvr_autorec_entry_class = {
       .type     = PT_STR,
       .id       = "name",
       .name     = N_("Name"),
-      .desc     = N_("The name of the the rule."),
+      .desc     = N_("The name of the rule."),
       .off      = offsetof(dvr_autorec_entry_t, dae_name),
     },
 	  {
@@ -1509,7 +1509,7 @@ const idclass_t dvr_autorec_entry_class = {
     {
       .type     = PT_U32,
       .id       = "maxsched",
-      .name     = N_("Maximum schedules limit (0=default)"),
+      .name     = N_("Maximum schedule limit (0=default)"),
       .desc     = N_("The maximum number of recording entries this rule "
                      "can create."),
       .off      = offsetof(dvr_autorec_entry_t, dae_max_sched_count),

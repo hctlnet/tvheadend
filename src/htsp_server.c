@@ -274,7 +274,7 @@ static void
 htsp_disable_stream(htsp_subscription_t *hs, unsigned int id)
 {
   if(id < NUM_FILTERED_STREAMS)
-    hs->hs_filtered_streams[id / 64] |= 1 << (id & 63);
+    hs->hs_filtered_streams[id / 64] |= 1ULL << (id & 63);
 }
 
 
@@ -282,7 +282,7 @@ static void
 htsp_enable_stream(htsp_subscription_t *hs, unsigned int id)
 {
   if(id < NUM_FILTERED_STREAMS)
-    hs->hs_filtered_streams[id / 64] &= ~(1 << (id & 63));
+    hs->hs_filtered_streams[id / 64] &= ~(1ULL << (id & 63));
 }
 
 
@@ -290,7 +290,7 @@ static inline int
 htsp_is_stream_enabled(htsp_subscription_t *hs, unsigned int id)
 {
   if(id < NUM_FILTERED_STREAMS)
-    return !(hs->hs_filtered_streams[id / 64] & (1 << (id & 63)));
+    return !(hs->hs_filtered_streams[id / 64] & (1ULL << (id & 63)));
   return 1;
 }
 

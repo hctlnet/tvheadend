@@ -45,7 +45,7 @@ import { useI18n } from '@/composables/useI18n'
 import { dvbNetworkColumns } from './dvbNetworkColumns'
 import { buildAddEditDeleteActions } from '../dvr/dvrToolbarHelpers'
 
-const { t } = useI18n()
+const { t, tn } = useI18n()
 
 const cols = dvbNetworkColumns()
 
@@ -91,7 +91,7 @@ const scan = useBulkAction({
    * until the muxes report back. Same wording as the command
    * palette's Scan for channels (`commands/actionHandlers.ts`). */
   successText: (n) =>
-    n === 1 ? t('Scan started on 1 network.') : t('Scan started on {0} networks.', n),
+    tn('Scan started on {0} network.', 'Scan started on {0} networks.', n),
 })
 
 /* Add-class picker dialog state. Open when the user clicks Add;
