@@ -773,6 +773,12 @@ export interface MuxTreeNode {
   /* a sub-mux: what the last scan found in the nearest stage on its way
    * that told something ("1 PLP" of the T2-MI PID it is in), "" nothing */
   wayInfo?: string
+  /* a mux whose sub-muxes come out of a stream that is the whole of what
+   * it gives, no level - the GSE of a transponder with one input stream: the
+   * title of that stage (after its type) and what the last scan found in
+   * the stream ("" nothing) */
+  ownTitle?: string
+  ownInfo?: string
   /* a virtual node: its last stage, the title of that stage (its type) and
    * what the last scan found in it ("" none) */
   virtual?: ChainStage & { title: string; info: string }
@@ -806,12 +812,13 @@ export function shortName(name: string, parentName: string | undefined): string 
 /* the type column of a node: the stages that lead to it from the node it
  * hangs in; of a mux at the top what it gives */
 export function nodeType(node: MuxTreeNode): string {
-  if (node.type) return node.type
+  const own = node.ownTitle ? ` · ${node.ownTitle}` : ''
+  if (node.type) return node.type + own
   if (node.virtual) return node.virtual.title
   /* a transponder with input streams: that it has several tells it apart -
    * BBFrames every DVB-S2 signal has */
   if (!isSubMux(node.row) && node.children.some((c) => c.stream !== null)) return t('Multistream')
-  return muxTypeLabel(node.row)
+  return muxTypeLabel(node.row) + own
 }
 
 /* the address of a stage as the tree shows it: "PID 301" for "pid=301",
@@ -864,10 +871,11 @@ export function nodeAddress(node: MuxTreeNode, pids: IdFormat = 'dec'): string {
 
 /* what a node carries, in one line: a sub-mux by the last scan of its
  * parent (else what that found in a stage on its way), a virtual node by
- * what the scan found in it */
+ * what the scan found in it, a mux whose sub-muxes are in one stream by
+ * what the scan found in that */
 export function nodeInfo(node: MuxTreeNode): string {
   if (node.virtual) return node.virtual.info
-  return node.row.sub_info || node.wayInfo || ''
+  return node.row.sub_info || node.ownInfo || node.wayInfo || ''
 }
 
 /* a service of a mux that carries one of its sub-muxes or finds */
@@ -1014,14 +1022,19 @@ interface TreeItem {
  *
  * A find a sub-mux was made of is that sub-mux. A find other chains go
  * through tells what a level carries, or (a PID with a sub-mux in it) is
- * no node. Any other find is a node of its own, without a mux. */
+ * no node. Any other find is a node of its own, without a mux.
+ *
+ * A stream without an address the chains start with that gives IP - the
+ * GSE of a transponder with one input stream - is all the mux gives: what
+ * it is and what was found in it are of the mux (`own`), not of each
+ * sub-mux in it. */
 function childrenOf(
   owner: string,
   items: TreeItem[],
   stageTitle: StageTitle,
   stageOut: StageOut,
   pids: IdFormat,
-): MuxTreeNode[] {
+): { nodes: MuxTreeNode[]; own?: { title: string; info: string } } {
   const top: MuxTreeNode[] = []
   const subs = new Map<string, MuxTreeNode>()
   const levels = new Map<string, MuxTreeNode>()
@@ -1049,6 +1062,17 @@ function childrenOf(
    * PID that gives IP with more than one node in it */
   const isLevel = (s: ChainStage, key: string): boolean =>
     inputStreamOf(s) !== null || (stageOut(s.name) === 'IP' && s.address !== '' && (inside.get(key) ?? 0) > 1)
+  /* the stream that is all the mux gives, as the first stage of a chain
+   * that goes on */
+  const isOwn = (stages: ChainStage[], n: number): boolean =>
+    n === 1 && stages[0].address === '' && stageOut(stages[0].name) === 'IP'
+  let own: { title: string; info: string } | undefined
+  for (const it of items)
+    if (it.stages.length > 1 && isOwn(it.stages, 1)) {
+      const s = it.stages[0]
+      own = { title: stageTitle(s.name) || s.name, info: told.get(chainText([s])) ?? '' }
+      break
+    }
   /* where a chain hangs: the list it goes into, and how many of its stages
    * lead there */
   const place = (stages: ChainStage[]): { into: MuxTreeNode[]; below: number } => {
@@ -1076,7 +1100,7 @@ function childrenOf(
     it.node.type = withContent(pathType(it.node.path, stageTitle, stageOut, it.node.row.sub_type), it.node.row.sub_content)
     it.node.stream = it.node.path.length === 1 ? inputStreamOf(it.node.path[0]) : null
     for (let n = it.stages.length - 1; n > p.below && !it.node.wayInfo; n--)
-      it.node.wayInfo = told.get(chainText(it.stages.slice(0, n)))
+      if (!isOwn(it.stages, n)) it.node.wayInfo = told.get(chainText(it.stages.slice(0, n)))
     p.into.push(it.node)
   }
   /* the finds that are nodes first: they make the levels they hang below
@@ -1111,7 +1135,7 @@ function childrenOf(
     const sids = new Set(level.children.map((n) => n.carrier?.sid ?? 0))
     if (!level.carrier && sids.size === 1 && !sids.has(0)) level.carrier = level.children[0].carrier
   }
-  return top
+  return { nodes: top, own }
 }
 
 /* (`pids`: how a PID is written in the label of a row made here; `stageOut`:
@@ -1173,7 +1197,12 @@ export function buildMuxTree(
     const finds = parseFoundStreams(row.found_streams)
     for (const f of finds) items.push({ find: f, stages: f.stages })
     /* (into the list it has: a sub-mux its parent hangs below it comes later) */
-    node.children.push(...childrenOf(row.uuid, items, stageTitle, stageOut, pids))
+    const kids = childrenOf(row.uuid, items, stageTitle, stageOut, pids)
+    node.children.push(...kids.nodes)
+    if (kids.own) {
+      node.ownTitle = kids.own.title
+      node.ownInfo = kids.own.info
+    }
     const carriers = [
       ...(children.get(row.uuid) ?? []).map((c) => c.parent_service ?? 0),
       ...finds.map((f) => f.service ?? 0),

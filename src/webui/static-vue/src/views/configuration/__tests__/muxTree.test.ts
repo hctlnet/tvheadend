@@ -1166,6 +1166,42 @@ describe('found_streams', () => {
     expect(muxSearchText(gse)).toContain('type 0x0005')
   })
 
+  it('tells what the GSE of a transponder with one input stream carries in its row, not in each sub-mux', () => {
+    const rows: MuxRow[] = [
+      {
+        uuid: 'g',
+        name: '12598V',
+        frames: true,
+        stream_kind: 'GS',
+        found_streams:
+          'gse\t\tmulticast 3.0 Mbit/s, 4 groups (2 udp, 2 ts)\n' +
+          'gse / udp-ts 238.1.1.1:4000\t238.1.1.1:4000\t\n' +
+          'gse / udp-ts 238.1.1.10:1234\t238.1.1.10:1234\t',
+      },
+      sub('a', 'g', '12598V', 'gse / udp-ts 238.1.1.1:4000'),
+      sub('b', 'g', '12598V', 'gse / udp-ts 238.1.1.10:1234'),
+    ]
+    const tree = buildMuxTree(rows, stageTitle, 'dec', stageOut)
+    const t = tree[0]
+    expect(nodeType(t)).toBe('BBFrames · GSE')
+    expect(nodeInfo(t)).toBe('multicast 3.0 Mbit/s, 4 groups (2 udp, 2 ts)')
+    expect(labels(t.children)).toEqual(['238.1.1.1:4000', '238.1.1.10:1234'])
+    for (const n of t.children) {
+      expect(nodeInfo(n)).toBe('')
+      expect(nodeType(n)).toBe('TS in UDP')
+    }
+    /* a sub-mux is still told what the scan found for it */
+    rows[1].sub_info = '2 services'
+    expect(nodeInfo(buildMuxTree(rows, stageTitle, 'dec', stageOut)[0].children[0])).toBe('2 services')
+    /* GSE that the scan told nothing of: what it is, all the same */
+    rows[0].found_streams = ''
+    const bare = buildMuxTree(rows, stageTitle, 'dec', stageOut)[0]
+    expect(nodeType(bare)).toBe('BBFrames · GSE')
+    expect(nodeInfo(bare)).toBe('')
+    /* an input stream with GSE stays a level of its own */
+    expect(nodeType(buildMuxTree(thor(), stageTitle, 'dec', stageOut)[0])).toBe('Multistream')
+  })
+
   it('names the level of its stream and tells what it carries', () => {
     const rows = thor()
     rows[0].found_streams = 'gse stream=171\tNRK DAB\tGSE: 100 % IPv4'
