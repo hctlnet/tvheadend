@@ -1383,6 +1383,7 @@ static inline int mpegts_mux_is_submux ( const mpegts_mux_t *mm )
  * else the address of the last stage of its chain, else the title of that
  * stage; "" for no sub-mux */
 void mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len );
+void mpegts_submux_own_label ( const mpegts_mux_t *mm, char *buf, size_t len );
 void mpegts_submux_level ( const mpegts_mux_t *mm, char *buf, size_t len );
 /* a chain as the probe writes it, "stage address / stage address" - one
  * space after a name, " / " between stages: the sub-mux of a chain is found
@@ -1428,7 +1429,8 @@ htsmsg_t *mpegts_pidstats_msg ( struct mpegts_pidstats *ps, int n );
  * What the PIDs of a mux carry, live (mpegts_pidlive.c): the page asks
  * every second, a measurement no page asks for ends
  */
-htsmsg_t *mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen );
+htsmsg_t *mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
+                                int inside, const char *open, int64_t igen );
 htsmsg_t *mpegts_pidlive_check ( const char *uuid );
 void mpegts_pidlive_done ( void );
 void mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found );
@@ -1493,6 +1495,15 @@ mpegts_mux_t *mpegts_submux_child
        (sub) = mpegts_submux_child((parent), (sub)))
 
 #if ENABLE_DECAP
+/* the streams inside a mux for its live view (mpegts_pidlive_sub.c): what
+ * the stages find in it, and the PIDs and tables of the transport streams
+ * among that which the page has open */
+typedef struct mpegts_pidlive_sub mpegts_pidlive_sub_t;
+mpegts_pidlive_sub_t *mpegts_pidlive_sub_start
+  ( mpegts_mux_t *mm, int weight, int flags, const char **err );
+void mpegts_pidlive_sub_stop ( mpegts_pidlive_sub_t *ss );
+htsmsg_t *mpegts_pidlive_sub_msg
+  ( mpegts_pidlive_sub_t *ss, mpegts_mux_t *mm, const char *open, int64_t gen );
 /* station logos a stream sends (mpegts_logo.c): the logo of a service as
  * the icon of its channels (NULL: none, or not to be used); the file of a
  * service that is deleted with its configuration */

@@ -114,3 +114,27 @@ export function bat(id: number, name: string, tsid: number, onid: number, sids: 
     ...ts,
   ])
 }
+
+/* a stream of a programme map: its type, its PID and its descriptors
+ * (bytes) */
+export interface PmtEntry {
+  type: number
+  pid: number
+  descs?: number[]
+}
+
+/* a programme map: its programme, its PCR PID, its own descriptors and
+ * its streams */
+export function pmt(sid: number, pcr: number, streams: PmtEntry[], descs: number[] = [], version = 1): string {
+  const body = [0xe0 | (pcr >> 8), pcr, 0xf0 | (descs.length >> 8), descs.length, ...descs]
+  for (const s of streams) {
+    const d = s.descs ?? []
+    body.push(s.type, 0xe0 | (s.pid >> 8), s.pid, 0xf0 | (d.length >> 8), d.length, ...d)
+  }
+  return section(0x02, sid, version, 0, 0, body)
+}
+
+/* descriptors for it: the language of a stream, a CA system with the PID
+ * of its ECMs */
+export const lang = (code: string) => [0x0a, 4, ...chars(code), 0]
+export const ca = (caid: number, pid: number) => [0x09, 4, ...w(caid), 0xe0 | (pid >> 8), pid]

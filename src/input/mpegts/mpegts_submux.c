@@ -561,6 +561,28 @@ mpegts_submux_label ( const mpegts_mux_t *mm, char *buf, size_t len )
   submux_chain_free(&c);
 }
 
+/* what a sub-mux is called by itself, without the levels it lies below
+ * and the service it is carried in: the name given to it, else the label
+ * of its last stage (empty without one) */
+void
+mpegts_submux_own_label ( const mpegts_mux_t *mm, char *buf, size_t len )
+{
+  submux_chain_t c;
+  const char *label[SUBMUX_CHAIN_MAX];
+  char canon[SUBMUX_CHAIN_MAX][SUBMUX_LABEL_LEN];
+  char *text = strdup(mm->mm_sub_label ?: "");
+  const int n = submux_chain_parse(&c, mm->mm_sub_chain);
+
+  *buf = '\0';
+  if (n > 0 && text) {
+    submux_stage_labels(text, c.sc_name, c.sc_address, n, label, canon);
+    snprintf(buf, len, "%s",
+             mm->mm_sub_given && mm->mm_sub_given[0] ? mm->mm_sub_given : label[n - 1]);
+  }
+  free(text);
+  submux_chain_free(&c);
+}
+
 /* (a stage has a title: the registry of tvh-decap takes none without) */
 void
 mpegts_submux_type ( const mpegts_mux_t *mm, char *buf, size_t len )

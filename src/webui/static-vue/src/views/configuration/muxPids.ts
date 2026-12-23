@@ -9,6 +9,7 @@
 import { pidContent, rateText, tableNames, type PidStat, type TsContent } from './blindscan'
 import { hexId } from './muxTree'
 import { hexBytes } from './nit'
+import type { FindNode, Inside } from './muxInside'
 import type { PatProgram } from './siTables'
 
 type Translate = (text: string, ...args: string[]) => string
@@ -44,6 +45,9 @@ export interface PidLive extends TsContent {
   rcs?: number[]
   /* SID -> the UUID of its service */
   uuids?: Record<string, string>
+  /* the streams inside the mux (muxInside.ts), or why there are none */
+  inside?: Inside
+  inside_error?: string
   /* the tables the view keeps (PAT, CAT, NIT, SDT, BAT, EIT of now and
    * next, TDT, TOT): which view this is, how often a section came or
    * changed, and the sections (hex) that did since the answer the page
@@ -564,6 +568,15 @@ export interface TreeRow {
   open: boolean
   group: TreeGroup | null
   pid: TreePid | null
+  /* (muxInside.ts) a stream a stage found in a PID, or in the output of
+   * the find above it; and for a row of a stream that is unpacked: that
+   * stream, and the largest share of a row of it (the full length of its
+   * bars) */
+  find?: FindNode
+  inside?: FindNode
+  scale?: number
+  /* a programme whose PIDs carry streams: what those are ("MPE") */
+  carries?: string
 }
 
 /* The rows of the tree, from the top: the PAT, below it the programmes it

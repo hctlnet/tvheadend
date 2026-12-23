@@ -476,6 +476,7 @@ SRCS-DECAP = \
 	src/input/mpegts/mpegts_logo.c \
 	src/input/mpegts/mpegts_submux.c \
 	src/input/mpegts/mpegts_probe.c \
+	src/input/mpegts/mpegts_pidlive_sub.c \
 	src/api/api_decap.c
 SRCS-${CONFIG_DECAP} += $(SRCS-DECAP)
 I18N-C += $(SRCS-DECAP)

@@ -7,6 +7,7 @@ import {
   offsetsText,
   offsetText,
   parseEit,
+  parsePmt,
   parseSdt,
   patPrograms,
   runningText,
@@ -15,7 +16,7 @@ import {
   type Sections,
 } from '../siTables'
 import { parseNit } from '../nit'
-import { bat, eit, pat, sdt, tdt, tot } from './siSections'
+import { bat, ca, eit, lang, pat, pmt, sdt, tdt, tot } from './siSections'
 
 const none: Sections = new Map()
 
@@ -155,5 +156,83 @@ describe('a BAT', () => {
     ])
     /* (and is no NIT) */
     expect(parseNit([bat(0x1001, 'Bouquet One', 1101, 1, [10301])])).toEqual([])
+  })
+})
+
+describe('parsePmt', () => {
+  it('names the streams by their type, with their language', () => {
+    const m = parsePmt([
+      pmt(10, 101, [
+        { type: 0x1b, pid: 101 },
+        { type: 0x03, pid: 102, descs: lang('deu') },
+        { type: 0x11, pid: 103, descs: lang('eng') },
+        { type: 0x0f, pid: 104 },
+        { type: 0x24, pid: 105 },
+      ]),
+    ])
+    expect([...m.keys()]).toEqual([10])
+    expect(m.get(10)).toMatchObject({ sid: 10, pcr: 101, ecm: [] })
+    expect(m.get(10)?.streams).toEqual([
+      { pid: 101, type: 0x1b, what: 'H264' },
+      { pid: 102, type: 0x03, what: 'MPEG2AUDIO deu' },
+      { pid: 103, type: 0x11, what: 'AAC-LATM eng' },
+      { pid: 104, type: 0x0f, what: 'AAC' },
+      { pid: 105, type: 0x24, what: 'HEVC' },
+    ])
+  })
+
+  it('takes what PES private data is from its descriptors, and leaves the rest to its type', () => {
+    const m = parsePmt([
+      pmt(20, 0x1fff, [
+        { type: 0x06, pid: 201, descs: [0x6a, 1, 0, ...lang('deu')] },
+        { type: 0x06, pid: 202, descs: [0x7a, 1, 0] },
+        { type: 0x06, pid: 203, descs: [0x56, 0] },
+        { type: 0x06, pid: 204, descs: [0x59, 0] },
+        { type: 0x06, pid: 205, descs: [0x7f, 2, 0x15, 0] },
+        { type: 0x06, pid: 206 },
+        { type: 0x05, pid: 207 },
+        { type: 0x89, pid: 208 },
+      ]),
+    ])
+    expect(m.get(20)?.pcr).toBe(0x1fff)
+    expect(m.get(20)?.streams.map((x) => x.what)).toEqual([
+      'AC3 deu',
+      'EAC3',
+      'TELETEXT',
+      'DVBSUB',
+      'AC-4',
+      '',
+      '',
+      '',
+    ])
+    expect(m.get(20)?.streams[7]).toEqual({ pid: 208, type: 0x89, what: '' })
+  })
+
+  it('tells where the keys come: the CA systems of the programme and of a stream, each once', () => {
+    const m = parsePmt([
+      pmt(30, 301, [{ type: 0x1b, pid: 301, descs: [...ca(0x1830, 0x501), ...ca(0x0d95, 0x500)] }], ca(0x0d95, 0x500)),
+    ])
+    expect(m.get(30)?.ecm).toEqual([
+      { caid: 0x0d95, pid: 0x500 },
+      { caid: 0x1830, pid: 0x501 },
+    ])
+    expect(m.get(30)?.streams).toEqual([{ pid: 301, type: 0x1b, what: 'H264' }])
+  })
+
+  it('reads the programmes of several sections, and no other table', () => {
+    const m = parsePmt([
+      pmt(1, 11, [{ type: 0x03, pid: 11 }]),
+      pmt(2, 21, [{ type: 0x03, pid: 21 }]),
+      pat([[1, 100]]),
+      'zz',
+    ])
+    expect([...m.keys()]).toEqual([1, 2])
+  })
+
+  it('stops at a stream that does not fit the section', () => {
+    const whole = pmt(5, 51, [{ type: 0x1b, pid: 51 }, { type: 0x03, pid: 52, descs: lang('deu') }])
+    const m = parsePmt([whole.slice(0, whole.length - 8)])
+    expect(m.get(5)?.streams.map((x) => x.pid)).toEqual([51, 52])
+    expect(m.get(5)?.streams[1].what).toBe('MPEG2AUDIO')
   })
 })

@@ -330,3 +330,96 @@ export function eventText(ev: EitEvent | undefined, utc = false): string {
       : `${clockText(ev.start, utc)}–${clockText(ev.start + ev.duration * 1000, utc)} `
   return `${when}${ev.title}`.trim()
 }
+
+/* A stream of a programme map: its PID, its stream type, and what it is as
+ * the server names the streams of a service ("H264", "AAC-LATM deu"; '' a
+ * stream it has no name for). */
+export interface PmtStream {
+  pid: number
+  type: number
+  what: string
+}
+
+/* a programme as its map tells it: its PCR PID (0x1FFF none), its
+ * streams, and where the keys of which CA system come (ECM) */
+export interface PmtProgram {
+  sid: number
+  pcr: number
+  streams: PmtStream[]
+  ecm: Array<{ pid: number; caid: number }>
+}
+
+/* the stream types that say what a stream is (ISO 13818-1 table 2-34;
+ * 0x81: AC-3 as ATSC sends it) */
+const STREAM_TYPES: Record<number, string> = {
+  0x01: 'MPEG2VIDEO',
+  0x02: 'MPEG2VIDEO',
+  0x03: 'MPEG2AUDIO',
+  0x04: 'MPEG2AUDIO',
+  0x0f: 'AAC',
+  0x11: 'AAC-LATM',
+  0x1b: 'H264',
+  0x24: 'HEVC',
+  0x81: 'AC3',
+}
+
+/* ... and the descriptors that do for PES private data (0x06):
+ * EN 300 468, 6.1 */
+const PRIVATE_KINDS: Record<number, string> = {
+  0x56: 'TELETEXT',
+  0x59: 'DVBSUB',
+  0x6a: 'AC3',
+  0x7a: 'EAC3',
+  0x7c: 'AAC',
+}
+
+/* the descriptors of a programme or a stream: its CA systems (into ecm),
+ * and of a stream its language and what its private data is */
+function pmtDescs(
+  b: Uint8Array,
+  from: number,
+  to: number,
+  ecm: PmtProgram['ecm']
+): { lang: string; kind: string } {
+  let lang = ''
+  let kind = ''
+  for (let d = from; d + 2 <= to && d + 2 + b[d + 1] <= to; d += 2 + b[d + 1]) {
+    const len = b[d + 1]
+    if (b[d] === 0x09 && len >= 4) {
+      const e = { caid: u16(b, d + 2), pid: ((b[d + 4] & 0x1f) << 8) | b[d + 5] }
+      if (!ecm.some((x) => x.pid === e.pid && x.caid === e.caid)) ecm.push(e)
+    } else if (b[d] === 0x0a && len >= 3 && !lang) {
+      lang = String.fromCharCode(b[d + 2], b[d + 3], b[d + 4]).replace(/[^a-zA-Z]/g, '')
+    } else if (b[d] === 0x7f && len >= 1 && b[d + 2] === 0x15) {
+      kind = 'AC-4'
+    } else if (PRIVATE_KINDS[b[d]] && !kind) {
+      kind = PRIVATE_KINDS[b[d]]
+    }
+  }
+  return { lang, kind }
+}
+
+/* the programmes of the sections of programme maps (table 0x02), by
+ * programme number */
+export function parsePmt(sections: string[]): Map<number, PmtProgram> {
+  const out = new Map<number, PmtProgram>()
+  for (const b of sections.map(hexBytes)) {
+    if (b.length < 12 || b[0] !== 0x02) continue
+    const end = dataEnd(b)
+    const p: PmtProgram = { sid: u16(b, 3), pcr: ((b[8] & 0x1f) << 8) | b[9], streams: [], ecm: [] }
+    let o = 12 + (((b[10] & 15) << 8) | b[11])
+    if (o > end) continue
+    pmtDescs(b, 12, o, p.ecm)
+    while (o + 5 <= end) {
+      const type = b[o]
+      const pid = ((b[o + 1] & 0x1f) << 8) | b[o + 2]
+      const next = Math.min(o + 5 + (((b[o + 3] & 15) << 8) | b[o + 4]), end)
+      const d = pmtDescs(b, o + 5, next, p.ecm)
+      const kind = STREAM_TYPES[type] ?? (type === 0x06 ? d.kind : '')
+      p.streams.push({ pid, type, what: kind && d.lang ? `${kind} ${d.lang}` : kind })
+      o = next
+    }
+    out.set(p.sid, p)
+  }
+  return out
+}

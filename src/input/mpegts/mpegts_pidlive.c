@@ -72,6 +72,13 @@ typedef struct pidlive {
   size_t               pl_sec_bytes;
   uint32_t             pl_sec_gen;
   uint32_t             pl_id;
+#if ENABLE_DECAP
+  /* the streams inside the mux (mpegts_pidlive_sub.c), from the first
+   * question for them on; why there are none, and when that was tried */
+  mpegts_pidlive_sub_t *pl_inside;
+  const char          *pl_inside_err;
+  int64_t              pl_inside_tried;
+#endif
 } pidlive_t;
 
 /* the most of them a view keeps (the tables of other networks and
@@ -229,6 +236,10 @@ pidlive_destroy ( pidlive_t *pl )
   int i;
 
   LIST_REMOVE(pl, pl_link);
+#if ENABLE_DECAP
+  if (pl->pl_inside)
+    mpegts_pidlive_sub_stop(pl->pl_inside);
+#endif
   for (i = 0; i < ARRAY_SIZE(pidlive_tables); i++)
     if ((mt = mpegts_table_find(pl->pl_mux, pidlive_tables[i].name, pl)) != NULL)
       mpegts_table_destroy(mt);
@@ -562,10 +573,14 @@ pidlive_services ( mpegts_mux_t *mm, htsmsg_t **rcs, htsmsg_t *uuids )
  * return channel), "uuids" (SID -> the UUID of its service) and
  * "sections": the sections of the tables the view keeps (pidlive_tables),
  * in hex, that came or changed since the answer the page has (view, gen:
- * "view" and "gen" of that answer; -1 none - all of them)
+ * "view" and "gen" of that answer; -1 none - all of them). inside: with
+ * the streams inside the mux ("inside", mpegts_pidlive_sub_msg(): open
+ * names those the page has open, igen is the "gen" of the "inside" it has;
+ * "inside_error": why there are none)
  */
 htsmsg_t *
-mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen )
+mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
+                      int inside, const char *open, int64_t igen )
 {
   mpegts_mux_t *mm = mpegts_mux_find(uuid);
   mpegts_input_t *mi;
@@ -633,6 +648,24 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen )
   }
   if (l)
     htsmsg_add_msg(m, "sections", l);
+#if ENABLE_DECAP
+  if (inside) {
+    /* (one that did not start is tried again after a while) */
+    if (pl->pl_inside == NULL &&
+        (pl->pl_inside_tried == 0 || mclk() - pl->pl_inside_tried > sec2mono(PIDLIVE_IDLE))) {
+      pl->pl_inside_tried = mclk();
+      pl->pl_inside_err = NULL;
+      pl->pl_inside = mpegts_pidlive_sub_start(mm, PIDLIVE_WEIGHT, PIDLIVE_FLAGS,
+                                               &pl->pl_inside_err);
+    }
+    if (pl->pl_inside)
+      htsmsg_add_msg(m, "inside",
+                     mpegts_pidlive_sub_msg(pl->pl_inside, mm, open,
+                                            view == (int64_t)pl->pl_id ? igen : -1));
+    else if (pl->pl_inside_err)
+      htsmsg_add_str(m, "inside_error", pl->pl_inside_err);
+  }
+#endif
   return m;
 }
 

@@ -190,7 +190,10 @@ api_mpegts_mux_pids
   else
     *resp = mpegts_pidlive_poll(uuid, strcmp(what, "stop") == 0,
                                 htsmsg_get_s64_or_default(args, "view", -1),
-                                htsmsg_get_s64_or_default(args, "gen", -1));
+                                htsmsg_get_s64_or_default(args, "gen", -1),
+                                htsmsg_get_bool_or_default(args, "inside", 0),
+                                htsmsg_get_str(args, "open"),
+                                htsmsg_get_s64_or_default(args, "igen", -1));
   tvh_mutex_unlock(&global_lock);
   return *resp ? 0 : ENOENT;
 }

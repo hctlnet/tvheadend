@@ -16,6 +16,7 @@ vi.mock('@/utils/playUrl', () => playMock)
 
 import MuxPidsDialog from '../MuxPidsDialog.vue'
 import { bat, eit, pat, sdt, tdt, tot } from './siSections'
+import { PAT as ENS_PAT, PMT1, PMT2, SDT as ENS_SDT, inside, mux } from './insideAnswers'
 
 type Row = Record<string, unknown>
 
@@ -460,6 +461,142 @@ describe('MuxPidsDialog', () => {
     expect(w.text()).toContain('11273.25 MHz H · DVB-S2 8PSK')
     expect(w.text()).toContain('19.2°E')
     expect(w.text()).not.toContain('257 (0x0101)')
+    w.unmount()
+  })
+
+  /* a mux whose PID 101 carries MPE with a DAB ensemble (find 1): the
+   * server unpacks the ensemble while the page asks for it */
+  function serveInside() {
+    const asked: Row[] = []
+    stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return {}
+      if (params.op === 'check') return { live: false, active: true }
+      if (params.op === 'stop') return {}
+      asked.push(params)
+      const n = asked.length
+      const open = String(params.open ?? '')
+        .split(',')
+        .includes('1')
+      const first = open && Number(params.igen) < 4
+      return {
+        ...mux(n, { inside: { ...inside(n, open, first ? [ENS_PAT, PMT1, PMT2, ENS_SDT] : undefined), gen: open ? 4 : 0 } }),
+        view: 1,
+        gen: 0,
+      }
+    })
+    return asked
+  }
+
+  it('asks for the streams inside and shows them below the PID that carries them', async () => {
+    const asked = serveInside()
+    const w = await mountDialog()
+    expect(asked[0]).toMatchObject({ inside: 1, open: '', igen: -1 })
+    expect(treeLines(w)).toEqual([
+      '0 PAT (2)',
+      '1 Carrier SID 7 (0x0007)',
+      '2 PMT',
+      '2 DSM-CC (0x0D) (1)',
+      '3 MPE PID 101 (2)',
+      '4 DAB (EDI) Ensemble A',
+      '4 External MPX feed',
+      '1 TV SID 8 (0x0008)',
+      '2 H264',
+      '0 Null packets',
+    ])
+    /* what the probe says of a find, and why one does not open */
+    expect(w.find('[data-find="0"]').text()).toContain('multicast 2.0 Mbit/s, 2 groups')
+    expect(w.find('[data-find="2"]').text()).toContain('nothing here unpacks it')
+    expect(w.find('[data-find="2"] .mux-pids__toggle').exists()).toBe(false)
+    /* the programme that carries them says so */
+    expect(w.findAll('.mux-pids__group')[0].text()).toContain('carries MPE')
+    w.unmount()
+  })
+
+  it('unpacks a stream when its row is opened, and shows its programmes with their PIDs', async () => {
+    const asked = serveInside()
+    const w = await mountDialog()
+    await w.find('[data-find="1"]').trigger('click')
+    expect(w.find('[data-find="1"]').text()).toContain('unpacking…')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '1' })
+    expect(treeLines(w).slice(5, 14)).toEqual([
+      '4 DAB (EDI) Ensemble A',
+      '5 PAT (2)',
+      '6 Radio One SID 1 (0x0001)',
+      '7 PMT',
+      '7 AAC-LATM deu',
+      '7 PES private data (0x06)',
+      '6 Radio Two SID 2 (0x0002)',
+      '7 PMT',
+      '7 AAC-LATM',
+    ])
+    expect(w.find('[data-find="1"]').text()).not.toContain('unpacking…')
+    /* the next question tells what the page has of its tables */
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '1', igen: 4 })
+    expect(treeLines(w)).toContain('6 Radio One SID 1 (0x0001)')
+    /* a programme of it plays as the service of its sub-mux; nothing in
+     * it is taken raw */
+    const groups = w.findAll('.mux-pids__group')
+    const one = groups.find((g) => g.text().includes('Radio One'))
+    const two = groups.find((g) => g.text().includes('Radio Two'))
+    expect(one?.find('.mux-pids__raw').exists()).toBe(false)
+    expect(two?.find('.mux-pids__play').exists()).toBe(false)
+    await one?.find('.mux-pids__play').trigger('click')
+    expect(playMock.openPlay).toHaveBeenCalledWith('stream/service/svc1?title=Radio%20One')
+    const inner = w.findAll('.mux-pids__pid').filter((r) => Number(r.attributes('data-level')) >= 5)
+    expect(inner.length).toBeGreaterThan(0)
+    expect(inner.some((r) => r.find('.mux-pids__raw').exists())).toBe(false)
+    /* closed again, the server is asked for it no more */
+    await w.find('[data-find="1"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '' })
+    expect(treeLines(w)).not.toContain('6 Radio One SID 1 (0x0001)')
+    w.unmount()
+  })
+
+  it('unpacks the streams with "Expand all", and none with "Collapse all"', async () => {
+    const asked = serveInside()
+    const w = await mountDialog()
+    await w.find('.mux-pids__open-all').trigger('click')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '1' })
+    await w.find('.mux-pids__close-all').trigger('click')
+    expect(w.findAll('.mux-pids__find')).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '' })
+    w.unmount()
+  })
+
+  it('shows the programme that carries streams open on a mux of many services', async () => {
+    const list = Array.from({ length: 10 }, (_, i) => ({ pid: 300 + i, packets: 10 * (i + 1), es: 'h264' }))
+    const services = Object.fromEntries(
+      list.map((p, i) => [String(p.pid), [{ service: `S${i}`, sid: 100 + i, what: 'H264' }]])
+    )
+    const base = mux(1, { inside: inside(1) })
+    serve({ live: false, active: true }, [
+      { ...base, list: [...(base.list ?? []), ...list], services: { ...base.services, ...services } },
+    ])
+    const w = await mountDialog()
+    /* (12 programmes and the null packets) */
+    expect(w.findAll('.mux-pids__group')).toHaveLength(13)
+    expect(treeLines(w).slice(0, 8)).toEqual([
+      '0 PAT (12)',
+      '1 Carrier SID 7 (0x0007)',
+      '2 PMT',
+      '2 DSM-CC (0x0D) (1)',
+      '3 MPE PID 101 (2)',
+      '4 DAB (EDI) Ensemble A',
+      '4 External MPX feed',
+      '1 TV SID 8 (0x0008)',
+    ])
+    /* (the other programmes stay closed) */
+    expect(w.findAll('.mux-pids__pid').filter((r) => r.attributes('data-level') === '2')).toHaveLength(2)
     w.unmount()
   })
 })

@@ -1,0 +1,262 @@
+import { describe, expect, it } from 'vitest'
+import {
+  addInside,
+  findName,
+  insideFinds,
+  insideRows,
+  openStreams,
+  streamUses,
+  type Inside,
+  type InsideSections,
+  type Open,
+} from '../muxInside'
+import { pidTree, type PidLive, type TreeRow } from '../muxPids'
+import { parsePmt, patPrograms } from '../siTables'
+import { PAT, PMT1, PMT2, SDT, inside, mux } from './insideAnswers'
+import { ca, pmt } from './siSections'
+
+const t = (s: string, ...a: string[]) => a.reduce((x, v, i) => x.replace(`{${i}}`, v), s)
+
+const always: Open = () => true
+const lines = (rows: TreeRow[]) =>
+  rows.map((r) => {
+    const what = r.find
+      ? `${r.find.find.title} ${r.find.find.label ?? r.find.find.address}`
+      : r.group
+        ? r.group.name || r.group.key
+        : `pid ${r.pid?.pid}`
+    return `${r.level} ${what}`
+  })
+
+describe('addInside', () => {
+  it('keeps the sections of a stream that is unpacked, and adds those that come', () => {
+    let have: InsideSections = addInside(new Map(), inside(1, true, [PAT, SDT]))
+    expect(have.get(1)?.secs.size).toBe(2)
+    have = addInside(have, inside(2, true, [PMT1]))
+    expect(have.get(1)).toMatchObject({ run: 1 })
+    expect(have.get(1)?.secs.size).toBe(3)
+    /* (an answer without new ones changes nothing) */
+    const same = addInside(have, inside(3, true))
+    expect(same.get(1)?.secs).toBe(have.get(1)?.secs)
+  })
+
+  it('starts a stream that was opened anew empty, and forgets one that is closed', () => {
+    const have = addInside(new Map(), inside(1, true, [PAT, SDT]))
+    const again = inside(2, true, [PAT])
+    again.finds[1].run = 2
+    expect(addInside(have, again).get(1)).toMatchObject({ run: 2 })
+    expect(addInside(have, again).get(1)?.secs.size).toBe(1)
+    expect(addInside(have, inside(2)).size).toBe(0)
+    expect(addInside(have, undefined).size).toBe(0)
+  })
+})
+
+describe('streamUses', () => {
+  it('tells what the PIDs are to the programmes of the PAT, by their maps', () => {
+    const uses = streamUses(patPrograms([PAT]), parsePmt([PMT1, PMT2]), (sid) => `S${sid}`)
+    expect(uses['4096']).toEqual([{ service: 'S1', sid: 1, what: 'PMT' }])
+    expect(uses['4097']).toEqual([{ service: 'S1', sid: 1, what: 'AAC-LATM deu' }])
+    /* (a stream without a name of its own: by its stream type) */
+    expect(uses['5001']).toEqual([{ service: 'S1', sid: 1, what: '', type: 0x06 }])
+    expect(uses['4099']).toEqual([{ service: 'S2', sid: 2, what: 'AAC-LATM' }])
+  })
+
+  it('knows a programme whose map is not read yet by the PID of it, and tells keys and a PCR of its own', () => {
+    const maps = parsePmt([
+      pmt(1, 4200, [{ type: 0x1b, pid: 4097, descs: ca(0x1830, 0x501) }], [...ca(0x0d95, 0x501)]),
+    ])
+    const uses = streamUses(patPrograms([PAT]), maps, () => '')
+    expect(uses['4098']).toEqual([{ service: '', sid: 2, what: 'PMT' }])
+    expect(uses['1281']).toEqual([{ service: '', sid: 1, what: 'ECM 0D95 1830' }])
+    expect(uses['4200']).toEqual([{ service: '', sid: 1, what: 'PCR' }])
+  })
+})
+
+describe('insideFinds', () => {
+  it('is empty without the streams inside', () => {
+    expect(insideFinds(mux(1), null, new Map(), t)).toEqual([])
+  })
+
+  it('hangs a find below the one it was found in, and tells the PID that carries it', () => {
+    const roots = insideFinds(mux(2, { inside: inside(2) }), null, new Map(), t)
+    expect(roots).toHaveLength(1)
+    expect(roots[0]).toMatchObject({ pid: 101, rateText: '', tree: null })
+    expect(roots[0].kids.map((k) => k.find.id)).toEqual([1, 2])
+    expect(roots[0].kids[0].pid).toBe(-1)
+  })
+
+  it('calls a find by its label, and as tvheadend does while that is only its address', () => {
+    const cur = mux(2, { inside: inside(2) })
+    const [, a, b] = (cur.inside as Inside).finds
+    expect(findName(a)).toBe('Ensemble A')
+    a.label = a.address
+    a.name = 'Given name'
+    expect(findName(a)).toBe('Given name')
+    delete a.name
+    expect(findName(a)).toBe('')
+    /* (and puts them in the order of what they are called) */
+    b.label = 'A feed'
+    a.label = 'Z'
+    expect(insideFinds(cur, null, new Map(), t)[0].kids.map((k) => k.find.id)).toEqual([2, 1])
+  })
+
+  it('takes the rate of a find from the answer before', () => {
+    const cur = mux(4, { inside: inside(4) })
+    const from = mux(2, { inside: inside(2) })
+    const roots = insideFinds(cur, from, new Map(), t)
+    /* 250000 bytes a second */
+    expect(roots[0].rateText).toBe('2.0 Mbit/s')
+    /* (not across two runs of its stage) */
+    const again = mux(4, { inside: inside(4) })
+    ;(again.inside as Inside).finds[0].run = 2
+    expect(insideFinds(again, from, new Map(), t)[0].rateText).toBe('')
+  })
+
+  it('makes the tree of a stream that is unpacked of its own tables', () => {
+    const secs = addInside(new Map(), inside(2, true, [PAT, PMT1, PMT2, SDT]))
+    const roots = insideFinds(mux(2, { inside: inside(2, true) }), null, secs, t)
+    const tree = roots[0].kids[0].tree
+    expect(tree?.programs.map((g) => `${g.sid} ${g.name} ${g.pmt}`)).toEqual([
+      '1 Radio One 4096',
+      '2 Radio Two 4098',
+    ])
+    expect(tree?.programs[0].pids.map((p) => `${p.pid} ${p.what}`)).toEqual([
+      '4096 PMT',
+      '4097 AAC-LATM deu',
+      '5001 PES private data (0x06)',
+    ])
+    expect(tree?.programs.every((g) => g.known && g.note === '')).toBe(true)
+    /* (a find that is no stream, or not unpacked, has none) */
+    expect(roots[0].tree).toBeNull()
+    expect(roots[0].kids[1].tree).toBeNull()
+  })
+
+  it('calls a programme as tvheadend does where the stream has no SDT', () => {
+    const secs = addInside(new Map(), inside(2, true, [PAT, PMT1]))
+    const tree = insideFinds(mux(2, { inside: inside(2, true) }), null, secs, t)[0].kids[0].tree
+    expect(tree?.programs.map((g) => g.name)).toEqual(['Eins', 'Zwei'])
+  })
+
+  it('takes the finds of a transponder of BBFrames to the PID they come in', () => {
+    const cur: PidLive = {
+      us: 1e6,
+      packets: 100,
+      nulls: 0,
+      tei: 0,
+      pids: 1,
+      list: [{ pid: 270, packets: 100, bbframes: { frames: 10, hem: 0, dfl_bits: 1000 } }],
+      inside: {
+        us: 1,
+        gen: 0,
+        packets: 100,
+        finds: [{ id: 0, parent: -1, stage: 'gse', title: 'GSE', address: '', out: 'IP', open: true, run: 1 }],
+      },
+    }
+    expect(insideFinds(cur, null, new Map(), t)[0].pid).toBe(270)
+  })
+})
+
+describe('insideRows', () => {
+  const patMux = [
+    { program: 7, pid: 100 },
+    { program: 8, pid: 300 },
+  ]
+  const rowsOf = (cur: PidLive, secs: InsideSections, open: Open) =>
+    insideRows(pidTree(cur, null, t, undefined, patMux), insideFinds(cur, null, secs, t), open)
+
+  it('is the tree of the mux without finds', () => {
+    const rows = rowsOf(mux(2), new Map(), always)
+    expect(rows.some((r) => r.find || r.inside || r.carries)).toBe(false)
+    expect(rows[0]).toMatchObject({ key: 'pat', level: 0, open: true })
+  })
+
+  it('puts the finds below the PID that carries them, and theirs below them', () => {
+    const rows = rowsOf(mux(2, { inside: inside(2) }), new Map(), (_k, _n, kind) => kind !== 'stream')
+    expect(lines(rows)).toEqual([
+      '0 pid 0',
+      '1 Carrier',
+      '2 pid 100',
+      '2 pid 101',
+      '3 MPE PID 101',
+      '4 DAB (EDI) Ensemble A',
+      '4 External MPX feed',
+      '1 TV',
+      '2 pid 200',
+      '0 null',
+    ])
+    const carrier = rows[3]
+    expect(carrier).toMatchObject({ key: 'c:sid:7:101:DSM-CC (0x0D)', kids: 1, open: true })
+    expect(rows[4]).toMatchObject({ key: 'f:0', kids: 2, open: true })
+    /* a stream can be opened, one only told of cannot */
+    expect(rows[5]).toMatchObject({ key: 's:1', kids: 1, open: false })
+    expect(rows[6]).toMatchObject({ key: 'f:2', kids: 0, open: false })
+    expect(rows[1].carries).toBe('MPE')
+    expect(rows[7].carries).toBeUndefined()
+    expect(openStreams(rows)).toEqual([])
+  })
+
+  it('tells of the streams in the row of the programme when its PIDs do not show', () => {
+    const rows = rowsOf(mux(2, { inside: inside(2) }), new Map(), (_k, _n, kind) => kind === 'pat')
+    expect(lines(rows)).toEqual(['0 pid 0', '1 Carrier', '1 TV', '0 null'])
+    expect(rows[1].carries).toBe('MPE')
+  })
+
+  it('asks for a stream whose row is open, and shows its own tree below it', () => {
+    const cur = mux(2, { inside: inside(2, true) })
+    const secs = addInside(new Map(), inside(2, true, [PAT, PMT1, PMT2, SDT]))
+    const asked: string[] = []
+    const rows = rowsOf(cur, secs, (key, _n, kind, programs) => {
+      asked.push(`${kind} ${key} ${programs}`)
+      return true
+    })
+    expect(openStreams(rows)).toEqual([1])
+    expect(lines(rows).slice(4, 17)).toEqual([
+      '3 MPE PID 101',
+      '4 DAB (EDI) Ensemble A',
+      '5 pid 0',
+      '6 Radio One',
+      '7 pid 4096',
+      '7 pid 4097',
+      '7 pid 5001',
+      '6 Radio Two',
+      '7 pid 4098',
+      '7 pid 4099',
+      '5 pid 17',
+      '4 External MPX feed',
+      '1 TV',
+    ])
+    const one = rows[7]
+    expect(one).toMatchObject({ key: 's:1/sid:1', level: 6 })
+    expect(one.inside?.find.id).toBe(1)
+    expect(one.scale).toBeGreaterThan(0)
+    /* (the rows of the mux itself are of no stream) */
+    expect(rows[1].inside).toBeUndefined()
+    expect(asked).toContain('stream s:1 0')
+    expect(asked).toContain('pat s:1/pat 2')
+    expect(asked).toContain('group s:1/sid:1 2')
+    /* (the programme of the mux whose PID carries the streams, and that PID) */
+    expect(asked).toContain('carrier sid:7 2')
+    expect(asked).toContain('group sid:8 2')
+    expect(asked).toContain('carry c:sid:7:101:DSM-CC (0x0D) 0')
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length)
+  })
+
+  it('shows a stream that is asked for and not unpacked yet without rows below it', () => {
+    const rows = rowsOf(mux(2, { inside: inside(2) }), new Map(), always)
+    expect(openStreams(rows)).toEqual([1])
+    expect(lines(rows).slice(4, 7)).toEqual(['3 MPE PID 101', '4 DAB (EDI) Ensemble A', '4 External MPX feed'])
+  })
+
+  it('puts a find of no PID of the mux after its rows', () => {
+    const cur = mux(2, { inside: inside(2) })
+    ;(cur.inside as Inside).finds[0].address = 'pid=999'
+    const rows = rowsOf(cur, new Map(), (_k, _n, kind) => kind !== 'stream')
+    expect(lines(rows).slice(-4)).toEqual([
+      '0 null',
+      '0 MPE PID 101',
+      '1 DAB (EDI) Ensemble A',
+      '1 External MPX feed',
+    ])
+    expect(rows.some((r) => r.carries)).toBe(false)
+  })
+})

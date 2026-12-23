@@ -19,7 +19,10 @@
  * after a click. A service can be played, or taken raw (its PIDs as they
  * come, with a PAT, SDT and EIT of it alone), a PID raw by itself. More
  * views show the tables of the mux - NIT, SDT, EIT of now and next, BAT:
- * the server sends their sections again when they changed.
+ * the server sends their sections again when they changed. The streams
+ * inside the mux - what the stages of sub-muxes find in it, live - stand
+ * below the PID that carries them; one that is a transport stream of its
+ * own is unpacked while its row is open, and shows its own tree there.
  */
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import Dialog from 'primevue/dialog'
@@ -38,7 +41,6 @@ import {
   pidTree,
   rawPidPath,
   rawServicePath,
-  treeRows,
   NULL_PID,
   type KindShare,
   type PidCheck,
@@ -49,6 +51,16 @@ import {
   type TreeGroup,
   type TreeRow,
 } from './muxPids'
+import {
+  addInside,
+  findName,
+  insideFinds,
+  insideRows,
+  openStreams,
+  type FindNode,
+  type InsideSections,
+  type OpenKind,
+} from './muxInside'
 import { idText, parseNit, serviceList, serviceSummary, type NitNetwork, type NitTs } from './nit'
 import {
   addSections,
@@ -101,6 +113,10 @@ const view = ref<'tree' | 'pids' | 'nit' | 'sdt' | 'eit' | 'bat'>('tree')
 const sections = shallowRef<Sections>(new Map())
 let secView = -1
 let secGen = -1
+/* ... and of the streams inside it that are unpacked, with the count of
+ * the answer the last of those came with */
+const insideSecs = shallowRef<InsideSections>(new Map())
+let insideGen = -1
 
 const cur = computed(() => answers.value[answers.value.length - 1] ?? null)
 const from = computed(() => (answers.value.length > 1 ? answers.value[0] : null))
@@ -124,19 +140,35 @@ const order = ref<'sid' | 'rate'>('sid')
  * asked for; a click on a row turns that one over. */
 const FEW_SERVICES = 8
 const FEW_SUBS = 12
+const FEW_FINDS = 24
 const openMode = ref<'auto' | 'all' | 'none'>('auto')
 const turned = ref(new Set<string>())
-const fewServices = computed(() => tree.value.programs.length <= FEW_SERVICES)
 
-function baseOpen(key: string, kids: number): boolean {
-  if (key === 'pat') return true
+/* (a programme whose PIDs carry streams shows them, and that PID the
+ * streams; a find the finds in its output where they are few; a stream is
+ * unpacked when it is asked for - by a click, or by "all") */
+function baseOpen(kind: OpenKind, kids: number, programs: number): boolean {
+  if (kind === 'pat') return true
   if (openMode.value !== 'auto') return openMode.value === 'all'
-  if (key.startsWith('pid:')) return kids <= FEW_SUBS
-  return fewServices.value
+  if (kind === 'table') return kids <= FEW_SUBS
+  if (kind === 'carry' || kind === 'carrier') return true
+  if (kind === 'find') return kids <= FEW_FINDS
+  if (kind === 'stream') return false
+  return programs <= FEW_SERVICES
 }
 
+/* the streams inside the mux, as the stages find them */
+const finds = computed<FindNode[]>(() =>
+  cur.value ? insideFinds(cur.value, from.value, insideSecs.value, t) : []
+)
+
 const treeList = computed<TreeRow[]>(() =>
-  treeRows(tree.value, (key, kids) => baseOpen(key, kids) !== turned.value.has(key), order.value === 'rate')
+  insideRows(
+    tree.value,
+    finds.value,
+    (key, kids, kind, programs) => baseOpen(kind, kids, programs) !== turned.value.has(key),
+    order.value === 'rate'
+  )
 )
 
 function toggle(r: TreeRow) {
@@ -155,14 +187,18 @@ function openAll(open: boolean) {
 /* Play: a service the usual way, or raw - its PIDs as they come with the
  * tables around it; a PID raw by itself. In the external player, as the
  * Play of the tree. */
-function serviceUuid(g: TreeGroup): string | null {
-  return g.sid === undefined ? null : (cur.value?.uuids?.[String(g.sid)] ?? null)
+function serviceUuid(r: TreeRow): string | null {
+  const g = r.group
+  if (!g || g.sid === undefined) return null
+  /* (a programme of a stream inside: the service of its sub-mux) */
+  const uuids = r.inside ? r.inside.find.uuids : cur.value?.uuids
+  return uuids?.[String(g.sid)] ?? null
 }
 
-function playService(g: TreeGroup) {
-  const uuid = serviceUuid(g)
-  if (!uuid) return
-  const title = g.name ? `?title=${encodeURIComponent(g.name)}` : ''
+function playService(r: TreeRow) {
+  const uuid = serviceUuid(r)
+  if (!uuid || !r.group) return
+  const title = r.group.name ? `?title=${encodeURIComponent(r.group.name)}` : ''
   openPlay(`stream/service/${uuid}${title}`)
 }
 
@@ -211,10 +247,37 @@ function groupSummary(g: TreeGroup): string {
   return [made, g.note].filter(Boolean).join(' · ')
 }
 
+/* ... and what its PIDs carry inside them ("carries MPE") */
+function rowSummary(r: TreeRow): string {
+  if (!r.group) return ''
+  return [groupSummary(r.group), r.carries ? t('carries {0}', r.carries) : ''].filter(Boolean).join(' · ')
+}
+
+/* What is to say of a find: what its probe tells, and why it shows nothing
+ * below it. */
+/* where it is, but for a PID - the row above tells that one */
+function findAddress(n: FindNode): string {
+  return /^pid=\d+$/.test(n.find.address) ? '' : n.find.address
+}
+
+function findInfo(r: TreeRow): string {
+  const n = r.find
+  if (!n) return ''
+  const f = n.find
+  const parts = [f.info ?? '']
+  if (f.told) parts.push(t('nothing here unpacks it'))
+  else if (f.failed) parts.push(t('its stage does not open'))
+  else if (f.busy) parts.push(t('too many streams are unpacked at once'))
+  else if (f.stream && r.open && !f.open) parts.push(t('unpacking…'))
+  else if (f.stream && f.open && !f.ts?.packets) parts.push(t('no packets yet'))
+  return parts.filter(Boolean).join(' · ')
+}
+
 /* the length of a bar: the largest group that carries something is the
- * full length (the null packets can be more: full too) */
-function barWidth(share: number): string {
-  const max = tree.value.max
+ * full length (the null packets can be more: full too); a row of a stream
+ * inside by the largest of that stream (scale) */
+function barWidth(share: number, scale?: number): string {
+  const max = scale ?? tree.value.max
   if (share <= 0 || max <= 0) return '0'
   return `${Math.min(100, Math.max(0.5, (100 * share) / max)).toFixed(1)}%`
 }
@@ -270,13 +333,24 @@ function stopLive() {
 
 async function poll(uuid: string, id: number) {
   try {
-    const a = await apiCall<PidLive>('mpegts/mux/pids', { uuid, view: secView, gen: secGen })
+    const a = await apiCall<PidLive>('mpegts/mux/pids', {
+      uuid,
+      view: secView,
+      gen: secGen,
+      /* with the streams inside: those whose rows are open are unpacked */
+      inside: 1,
+      open: openStreams(treeList.value).join(','),
+      igen: insideGen,
+    })
     if (id !== run) return
     /* (another view than the one asked with: all its sections came) */
     if (typeof a.view === 'number' && a.view !== secView) {
       sections.value = new Map()
+      insideSecs.value = new Map()
       secView = a.view
     }
+    insideSecs.value = addInside(insideSecs.value, a.inside)
+    if (a.inside) insideGen = a.inside.gen
     if (a.sections) sections.value = addSections(sections.value, a.sections)
     if (typeof a.gen === 'number') secGen = a.gen
     /* no view (too many, the mux taken by another one) */
@@ -306,6 +380,8 @@ function start() {
   sections.value = new Map()
   secView = -1
   secGen = -1
+  insideSecs.value = new Map()
+  insideGen = -1
   openMode.value = 'auto'
   turned.value = new Set()
   state.value = 'live'
@@ -538,7 +614,7 @@ function pct(v: number): string {
                     <td class="mux-pids__num">{{ r.group.rateText }}</td>
                     <td class="mux-pids__num">{{ pct(r.group.share) }}</td>
                     <td>
-                      <div class="mux-pids__bar" :style="{ width: barWidth(r.group.share) }">
+                      <div class="mux-pids__bar" :style="{ width: barWidth(r.group.share, r.scale) }">
                         <span
                           v-for="k in r.group.kinds"
                           :key="k.kind"
@@ -551,20 +627,26 @@ function pct(v: number): string {
                     </td>
                     <td />
                     <td class="mux-pids__num">{{ r.group.cc || '' }}</td>
-                    <td class="mux-pids__muted">{{ groupSummary(r.group) }}</td>
+                    <!-- (it breaks between what it lists, not within "AAC-LATM") -->
+                    <td class="mux-pids__muted">
+                      <span v-for="(part, i) in rowSummary(r).split(' · ')" :key="i"
+                        >{{ i ? ' · ' : '' }}<span class="mux-pids__nowrap">{{ part }}</span></span
+                      >
+                    </td>
                     <td class="mux-pids__acts">
                       <template v-if="r.group.type === 'service' && r.group.known && r.group.sid !== undefined">
                         <button
-                          v-if="serviceUuid(r.group)"
+                          v-if="serviceUuid(r)"
                           type="button"
                           class="mux-pids__act mux-pids__play"
                           :title="t('Play this service')"
                           :aria-label="t('Play this service')"
-                          @click.stop="playService(r.group)"
+                          @click.stop="playService(r)"
                         >
                           <Play :size="14" :stroke-width="2" />
                         </button>
                         <button
+                          v-if="!r.inside"
                           type="button"
                           class="mux-pids__act mux-pids__raw"
                           :title="
@@ -579,6 +661,40 @@ function pct(v: number): string {
                         </button>
                       </template>
                     </td>
+                  </tr>
+                  <tr
+                    v-else-if="r.find"
+                    class="mux-pids__find"
+                    :class="{ 'mux-pids__find--leaf': !r.kids, 'mux-pids__find--stream': r.find.find.stream }"
+                    :data-level="r.level"
+                    :data-find="r.find.find.id"
+                    @click="toggle(r)"
+                  >
+                    <td class="mux-pids__name mux-pids__find-name" :style="{ '--lvl': r.level }">
+                      <button
+                        v-if="r.kids"
+                        type="button"
+                        class="mux-pids__toggle"
+                        :aria-expanded="r.open"
+                        :aria-label="r.open ? t('Collapse') : t('Expand')"
+                        @click.stop="toggle(r)"
+                      >
+                        <ChevronDown v-if="r.open" :size="14" :stroke-width="2" />
+                        <ChevronRight v-else :size="14" :stroke-width="2" />
+                      </button>
+                      <span v-else class="mux-pids__toggle-space" />
+                      <span class="mux-pids__stage">{{ r.find.find.title }}</span>
+                      <span v-if="findName(r.find.find)" class="mux-pids__title">{{ findName(r.find.find) }}</span>
+                      <span v-if="!r.find.find.stream && r.kids" class="mux-pids__muted">({{ r.kids }})</span>
+                    </td>
+                    <td class="mux-pids__nowrap mux-pids__muted">{{ findAddress(r.find) }}</td>
+                    <td class="mux-pids__num">{{ r.find.rateText }}</td>
+                    <!-- (what its probe tells is a line of its own length: it
+                         takes the columns a find has nothing for) -->
+                    <td colspan="5" class="mux-pids__muted mux-pids__find-info" :title="findInfo(r)">
+                      {{ findInfo(r) }}
+                    </td>
+                    <td class="mux-pids__acts" />
                   </tr>
                   <tr
                     v-else-if="r.pid"
@@ -605,7 +721,9 @@ function pct(v: number): string {
                         <ChevronRight v-else :size="14" :stroke-width="2" />
                       </button>
                       <span v-else class="mux-pids__toggle-space" />
-                      <span :class="{ 'mux-pids__title': r.level === 0 }">{{ r.pid.what || '–' }}</span>
+                      <span class="mux-pids__what" :class="{ 'mux-pids__title': r.level === 0 }">{{
+                        r.pid.what || '–'
+                      }}</span>
                       <span v-if="r.kids" class="mux-pids__muted">({{ r.kids }})</span>
                       <span
                         v-if="r.pid.shared"
@@ -621,7 +739,11 @@ function pct(v: number): string {
                     <td class="mux-pids__num">{{ r.pid.rateText }}</td>
                     <td class="mux-pids__num">{{ pct(r.pid.share) }}</td>
                     <td>
-                      <div v-if="!r.pid.ref" class="mux-pids__bar" :style="{ width: barWidth(r.pid.share) }">
+                      <div
+                        v-if="!r.pid.ref"
+                        class="mux-pids__bar"
+                        :style="{ width: barWidth(r.pid.share, r.scale) }"
+                      >
                         <span
                           class="mux-pids__seg"
                           :class="`mux-pids__seg--${r.pid.kind}`"
@@ -635,7 +757,7 @@ function pct(v: number): string {
                     <td>{{ r.pid.what.startsWith(r.pid.content) ? '' : r.pid.content }}</td>
                     <td class="mux-pids__acts">
                       <button
-                        v-if="!r.pid.ref"
+                        v-if="!r.pid.ref && !r.inside"
                         type="button"
                         class="mux-pids__act mux-pids__raw"
                         :title="t('Raw: this PID alone, as it comes')"
@@ -1058,6 +1180,31 @@ function pct(v: number): string {
   width: 18%;
   min-width: 140px;
 }
+/* a stream a stage found: the row of a find, the stage as a label */
+.mux-pids__find {
+  cursor: pointer;
+}
+.mux-pids__find--leaf {
+  cursor: default;
+}
+.mux-pids__find:not(.mux-pids__find--leaf):hover {
+  background: color-mix(in srgb, var(--tvh-primary) var(--tvh-hover-strength), transparent);
+}
+.mux-pids__find-info {
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mux-pids__stage {
+  display: inline-block;
+  padding: 0 6px;
+  border: 1px solid var(--tvh-border);
+  border-radius: 9px;
+  font-size: 0.85em;
+  line-height: 1.5;
+  color: var(--tvh-text-muted);
+}
 .mux-pids__group {
   cursor: pointer;
 }
@@ -1071,6 +1218,15 @@ function pct(v: number): string {
 .mux-pids__name {
   padding-left: calc(8px + var(--lvl, 0) * 1.3rem) !important;
   white-space: nowrap;
+}
+/* (what a PID is can be a line of its own: the BBFrames of a demodulator;
+ * it breaks, the columns after it stay where they are) */
+.mux-pids__what {
+  display: inline-block;
+  /* (the button before it and the count after it stay in the cell) */
+  max-width: min(26rem, calc(100% - 4rem));
+  white-space: normal;
+  vertical-align: middle;
 }
 .mux-pids__name > * + * {
   margin-left: var(--tvh-space-1);
