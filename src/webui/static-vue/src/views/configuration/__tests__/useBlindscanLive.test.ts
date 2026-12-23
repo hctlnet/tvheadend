@@ -240,6 +240,53 @@ describe('BlindscanLive, its readings', () => {
     w.unmount()
   })
 
+  /* the best C/N shown for the second tuner, and the lock a sweep message carries */
+  const bestCnr = (w: VueWrapper) => /best ([-\d.]+ dB|–) · level/.exec(w.text())?.[1]
+  const second = (state: string, cnr?: number, freq = 11494000) => ({
+    lock: { tuner: 'T2', state, freq, sr: 4000000, cnr },
+  })
+
+  it('ignores the second tuner readings of sweeps from the previous polarisation', async () => {
+    server()
+    const w = await open()
+    await click(w, 'Start')
+    sweep(second('locked', 1240))
+    await flushPromises()
+    expect(bestCnr(w)).toBe('12.4 dB')
+    await w.findAll('select')[1].setValue('V')
+    expect(bestCnr(w)).toBe('–')
+    /* the server still sweeps H until it has picked up the new window */
+    sweep({ pol: 'H', ...second('locked', 1240) })
+    await flushPromises()
+    expect(bestCnr(w)).toBe('–')
+    sweep({ pol: 'V', ...second('searching') })
+    sweep({ pol: 'V', ...second('locked', 910) })
+    await flushPromises()
+    expect(bestCnr(w)).toBe('9.1 dB')
+    w.unmount()
+  })
+
+  it('restarts the best C/N of the second tuner when it locks to another carrier', async () => {
+    server()
+    const w = await open()
+    await click(w, 'Start')
+    sweep(second('locked', 1240))
+    await flushPromises()
+    expect(bestCnr(w)).toBe('12.4 dB')
+    await w.findAll('.bsl-bar--lock input')[0].setValue('11500')
+    await click(w, 'Lock again')
+    expect(calls(LIVE)[1][1]).toMatchObject({ lock: 1, lock_freq: 11500000, lock_sr: 4000000 })
+    /* a sweep that was already in flight still reports the previous carrier */
+    sweep(second('locked', 1240))
+    sweep(second('locked', 600, 11500000))
+    await flushPromises()
+    expect(bestCnr(w)).toBe('6.0 dB')
+    sweep(second('locked', 550, 11500000))
+    await flushPromises()
+    expect(bestCnr(w)).toBe('6.0 dB')
+    w.unmount()
+  })
+
   it('the floor of the last blindscan: of the polarisation shown', async () => {
     server()
     const w = await open({ references: { H: floorOf(-200), V: floorOf(-500) } })

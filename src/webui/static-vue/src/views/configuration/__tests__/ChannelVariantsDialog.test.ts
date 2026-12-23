@@ -292,6 +292,18 @@ describe('ChannelVariantsDialog', () => {
     return w
   }
 
+  it('can be mounted closed and loads nothing until it is opened', async () => {
+    const w = mount(ChannelVariantsDialog, {
+      props: { visible: false },
+      global: { plugins: [PrimeVue], stubs: { Dialog: DIALOG_PASSTHROUGH_STUB } },
+    })
+    await flushPromises()
+    expect(stubs.apiMock).not.toHaveBeenCalled()
+    await w.setProps({ visible: true })
+    await flushPromises()
+    expect(w.findAll('.cv-item')).toHaveLength(1)
+  })
+
   it('shows the groups that are sure, the first one with its services', async () => {
     const w = await open()
     expect(w.findAll('.cv-item')).toHaveLength(1)
@@ -515,6 +527,18 @@ describe('ChannelVariantsDialog', () => {
     await searchFor(w, 'orf2w')
     expect(w.find('.cv-found').exists()).toBe(true)
     await w.findAll('.cv-item__name')[1].trigger('click')
+    expect(w.find('.cv-found').exists()).toBe(false)
+    expect((w.find('.cv-add-text').element as HTMLInputElement).value).toBe('')
+  })
+
+  it('clears the service search when it is closed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await open()
+    await searchFor(w, 'orf2w')
+    expect(w.find('.cv-found').exists()).toBe(true)
+    await w.setProps({ visible: false })
+    await w.setProps({ visible: true })
+    await flushPromises()
     expect(w.find('.cv-found').exists()).toBe(false)
     expect((w.find('.cv-add-text').element as HTMLInputElement).value).toBe('')
   })

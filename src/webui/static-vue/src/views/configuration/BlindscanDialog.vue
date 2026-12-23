@@ -834,10 +834,16 @@ const pickMux = computed<GraphMux | null>(() => {
     c && c.freqMhz === p.freqMhz && c.pol === p.pol && muxes.value.find((m) => m.uuid === c.uuid)
   return chosen || (pickMuxes.value[0] ?? null)
 })
-/* one of some over each other chosen in the panel */
+/* A mux selected in the panel where several overlap. The pick moves to the
+ * frequency of that mux, as it does for a click on the mux in its lane: a
+ * tune request does not name a mux, the server tunes the one nearest to the
+ * requested frequency. */
 function chooseMux(uuid: string) {
   const p = pick.value
-  if (p) p.mux = { uuid, freqMhz: p.freqMhz, pol: p.pol }
+  const m = muxes.value.find((x) => x.uuid === uuid)
+  if (!p || !m) return
+  p.freqMhz = Math.round(m.freq) / 1000
+  p.mux = { uuid, freqMhz: p.freqMhz, pol: p.pol }
 }
 
 /* why there is no tune with what the panel has, '' there is: a frequency

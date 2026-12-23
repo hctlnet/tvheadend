@@ -441,6 +441,35 @@ describe('BlindscanDialog mux away', () => {
     }
   )
 
+  it('moves the pick to the mux selected in the panel, so a tune goes to that mux', async () => {
+    /* the carrier was found closer to the ignored twin than to the active transponder */
+    const s = twins(11493500)
+    ;(s.results.A as { pols: { H: { carriers: Row[] } } }).pols.H.carriers[0].freq = 11493600
+    const w = await mountDialog(s)
+    const vm = w.vm as unknown as LaneVm & { found: Array<{ mux: unknown }> }
+    vm.setPick(11493600, 'H', vm.found[0], vm.found[0].mux)
+    await flushPromises()
+    const panel = w.find('.bs-pick-panel')
+    const freq = panel.find('input[type="number"]')
+    expect(vm.pickMux?.uuid).toBe('twin')
+    expect((freq.element as HTMLInputElement).value).toBe('11493.6')
+    await w.find('.bs-pick-mux select').setValue('m1')
+    expect(vm.pickMux?.uuid).toBe('m1')
+    expect((freq.element as HTMLInputElement).value).toBe('11494')
+    await panel
+      .findAll('button')
+      .find((b) => b.text().includes('Tune and scan'))
+      ?.trigger('click')
+    await flushPromises()
+    /* the server tunes the mux nearest to this frequency, which is the selected one */
+    expect(calls('mpegts/network/blindscan_tune')).toHaveLength(1)
+    expect(calls('mpegts/network/blindscan_tune')[0]).toMatchObject({
+      freq: 11494000,
+      pol: 'H',
+      sr: 27500000,
+    })
+  })
+
   it('the mux picked is that of the place it was picked at', async () => {
     const s = twins(11494500)
     s.muxes.push({ ...s.muxes[0], uuid: 'm2', name: '11538H', frequency: 11538000 })

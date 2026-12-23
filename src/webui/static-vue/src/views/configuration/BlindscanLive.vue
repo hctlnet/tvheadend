@@ -80,7 +80,10 @@ const best = ref<number | null>(null)
 const lock = shallowRef<LiveLock | null>(null)
 const lockSrK = ref(props.srHz ? Math.round(props.srHz / 1000) : 27500)
 const lockFreqMhz = ref(Number(props.freqMhz.toFixed(3)))
+/* the best C/N the second tuner has reported, and the carrier (frequency
+ * and symbol rate) it was measured on */
 const bestCnr = ref<number | null>(null)
+let bestCnrOf = ''
 
 const lo = computed(() => (centerMhz.value - spanMhz.value / 2) * 1000)
 const hi = computed(() => (centerMhz.value + spanMhz.value / 2) * 1000)
@@ -98,6 +101,14 @@ const { running, status, failed, lockError, ...live } = useBlindscanLive({
   valid: () => !windowProblem.value,
   onLock: (l) => {
     lock.value = l
+    /* The best value belongs to one carrier. It starts over when the lock
+     * reports a different one, so a sweep that was still in flight when the
+     * second tuner was retuned cannot carry the old carrier's C/N over. */
+    const carrier = l?.freq ? `${l.freq} ${l.sr ?? 0}` : ''
+    if (carrier !== bestCnrOf) {
+      bestCnrOf = carrier
+      bestCnr.value = null
+    }
     if (l?.state === 'locked' && typeof l.cnr === 'number')
       bestCnr.value = bestCnr.value === null ? l.cnr : Math.max(bestCnr.value, l.cnr)
   },
@@ -120,6 +131,8 @@ watch([centerMhz, spanMhz, pol], () => {
   live.windowChanged()
 })
 
+/* Reset what has accumulated for the current window: the hold curve and
+ * both best values. */
 function resetHold() {
   hold.value = null
   best.value = null

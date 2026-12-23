@@ -61,6 +61,8 @@ export function useBlindscanLive(o: {
   valid: () => boolean
   /* a sweep of the window */
   onSweep: (sweep: LiveSweep) => void
+  /* the state of the second tuner, reported with each sweep of the window
+   * (null if there is none) */
   onLock: (lock: LiveLock | null) => void
 }) {
   const { t } = useI18n()
@@ -216,8 +218,12 @@ export function useBlindscanLive(o: {
       )
       return
     }
+    /* The server keeps sweeping the previous window until it has picked up
+     * the new one. Those messages are dropped as a whole: neither the sweep
+     * nor the readings of the second tuner belong to the current window. */
+    if (!sweepFits(msg, o.window())) return
     o.onLock(msg.lock ?? null)
-    if (!msg.freq || !msg.level || !sweepFits(msg, o.window())) return
+    if (!msg.freq || !msg.level) return
     failed.value = false
     status.value = t('{0} ms a sweep, {1}', String(msg.ms ?? ''), msg.frontend ?? '')
     o.onSweep(msg)
