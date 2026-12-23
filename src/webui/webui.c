@@ -1510,7 +1510,9 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
         tvhdebug(LS_WEBUI, "Stop the capture %s, client hung up", hc->hc_url_orig);
         break;
       }
-      if (!started && now - since > sec2mono(grace)) {
+      /* (some seconds more than a tuner is given: where another tuner
+       * takes the mux too, that one is tried then, with a time of its own) */
+      if (!started && now - since > sec2mono(grace + 5)) {
         tvhwarn(LS_WEBUI, "Stop the capture %s, timeout (%d secs) waiting for the stream to start",
                 hc->hc_url_orig, grace);
         break;
@@ -1534,8 +1536,11 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
       break;
 
     case SMT_GRACE:
-      if (sm->sm_code > grace)
-        grace = sm->sm_code;
+      /* a tuner begins: the time it is given counts from now */
+      if (!started) {
+        grace = MAX(sm->sm_code, 5);
+        since = mclk();
+      }
       break;
 
     case SMT_START:
