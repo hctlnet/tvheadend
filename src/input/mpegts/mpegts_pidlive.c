@@ -563,6 +563,39 @@ pidlive_services ( mpegts_mux_t *mm, htsmsg_t **rcs, htsmsg_t *uuids )
   return pids;
 }
 
+/* What the programmes of the mux carry that tvheadend has a sub-mux of:
+ * SID -> the networks the NITs of those sub-muxes named at their last
+ * scan, each once - what the tree shows beside such a sub-mux. NULL none */
+static htsmsg_t *
+pidlive_carried ( mpegts_mux_t *mm )
+{
+  htsmsg_t *m = NULL, *l;
+  htsmsg_field_t *f;
+  mpegts_mux_t *sub;
+  mpegts_service_t *svc;
+  const char *name;
+  char sid[8];
+
+  MPEGTS_SUBMUX_FOREACH(sub, mm) {
+    name = sub->mm_provider_network_name;
+    if (name == NULL || name[0] == '\0' || (svc = mpegts_submux_carrier(sub)) == NULL)
+      continue;
+    snprintf(sid, sizeof(sid), "%d", service_id16(svc));
+    if (m == NULL)
+      m = htsmsg_create_map();
+    if ((l = htsmsg_get_list(m, sid)) == NULL) {
+      htsmsg_add_msg(m, sid, htsmsg_create_list());
+      l = htsmsg_get_list(m, sid);
+    }
+    HTSMSG_FOREACH(f, l)
+      if (!strcmp(htsmsg_field_get_str(f) ?: "", name))
+        break;
+    if (f == NULL)
+      htsmsg_add_str(l, NULL, name);
+  }
+  return m;
+}
+
 /*
  * The live view of the PIDs of the mux uuid: started by the first question,
  * kept on by those that follow (stop: ended). The statistics since it
@@ -570,7 +603,9 @@ pidlive_services ( mpegts_mux_t *mm, htsmsg_t **rcs, htsmsg_t *uuids )
  * one answer to the next - with "services" (the PIDs of the services of
  * the mux), "tuner" (the input it runs on), "running" (data came),
  * "error" (why it does not run), "rcs" (the PIDs of the signalling of a
- * return channel), "uuids" (SID -> the UUID of its service) and
+ * return channel), "uuids" (SID -> the UUID of its service), "carried"
+ * (pidlive_carried(): what the sub-muxes carried in its programmes are
+ * called) and
  * "sections": the sections of the tables the view keeps (pidlive_tables),
  * in hex, that came or changed since the answer the page has (view, gen:
  * "view" and "gen" of that answer; -1 none - all of them). inside: with
@@ -588,7 +623,7 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
   htsmsg_t *m;
   const char *err = NULL;
   char buf[256];
-  htsmsg_t *rcs = NULL, *l = NULL, *uuids;
+  htsmsg_t *rcs = NULL, *l = NULL, *uuids, *carried;
   pidlive_sec_t *s;
   char *hex;
   int code;
@@ -628,6 +663,8 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen,
   uuids = htsmsg_create_map();
   htsmsg_add_msg(m, "services", pidlive_services(mm, &rcs, uuids));
   htsmsg_add_msg(m, "uuids", uuids);
+  if ((carried = pidlive_carried(mm)) != NULL)
+    htsmsg_add_msg(m, "carried", carried);
   if (rcs)
     htsmsg_add_msg(m, "rcs", rcs);
   /* the tables: the sections the page has not got (another view than the

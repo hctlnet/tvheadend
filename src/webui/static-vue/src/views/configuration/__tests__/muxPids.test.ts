@@ -211,6 +211,17 @@ describe('pidTree', () => {
     expect(tree.net).toBeNull()
   })
 
+  it('tells what a programme carries is called, where tvheadend has sub-muxes of that', () => {
+    const cur = mux(10)
+    cur.carried = { '10': ['RGE MURCIA', 'RGE VALENCIA'], '20': ['RGE-LA RIOJA'] }
+    expect(pidTree(cur, null, t).programs.map((g) => [g.name, g.inner])).toEqual([
+      ['Ten', 'RGE MURCIA, RGE VALENCIA'],
+      ['Twenty', 'RGE-LA RIOJA'],
+    ])
+    /* (none carried, or a server that does not tell) */
+    expect(pidTree(mux(10), null, t).programs.map((g) => g.inner)).toEqual(['', ''])
+  })
+
   it('orders the PIDs of a service: PMT, picture, sound, keys', () => {
     const ten = pidTree(mux(10), null, t).programs[0]
     expect(ten.pids.map((p) => p.what)).toEqual(['PMT', 'H264', 'AC3 deu', 'ECM 0D95'])

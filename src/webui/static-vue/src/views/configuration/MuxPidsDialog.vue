@@ -253,7 +253,16 @@ function groupName(g: TreeGroup): string {
   if (g.type === 'other') return t('PIDs of no table')
   if (g.type === 'null') return t('Null packets')
   if (!g.known && g.sid !== undefined) return t('Programme {0}', idText(g.sid))
-  return g.name || t('(no name)')
+  /* (a carrier without a name of its own: by what it carries, as the tree
+   * calls the sub-mux that stands for it) */
+  return g.name || g.inner || t('(no name)')
+}
+
+/* ... and that the name is not its own */
+function groupNameTitle(g: TreeGroup): string | undefined {
+  return g.type === 'service' && g.known && !g.name && g.inner
+    ? t('It has no name of its own: the network of the transport stream it carries')
+    : undefined
 }
 
 /* the PID column of a group: the PMT of a programme, else how many PIDs */
@@ -666,7 +675,7 @@ function pct(v: number): string {
                         <ChevronRight v-else :size="14" :stroke-width="2" />
                       </button>
                       <span v-else class="mux-pids__toggle-space" />
-                      <span class="mux-pids__title">{{ groupName(r.group) }}</span>
+                      <span class="mux-pids__title" :title="groupNameTitle(r.group)">{{ groupName(r.group) }}</span>
                       <span v-if="r.group.known && r.group.sid !== undefined" class="mux-pids__muted">{{
                         t('SID {0}', idText(r.group.sid))
                       }}</span>
@@ -755,6 +764,12 @@ function pct(v: number): string {
                       <span v-else class="mux-pids__toggle-space" />
                       <span v-if="r.find.find.title" class="mux-pids__stage">{{ r.find.find.title }}</span>
                       <span v-if="findName(r.find.find)" class="mux-pids__title">{{ findName(r.find.find) }}</span>
+                      <span
+                        v-if="r.find.find.network"
+                        class="mux-pids__network"
+                        :title="t('The network its NIT named at the last scan')"
+                        >{{ r.find.find.network }}</span
+                      >
                       <span v-if="!r.find.find.stream && r.kids" class="mux-pids__muted">({{ r.kids }})</span>
                     </td>
                     <td class="mux-pids__nowrap mux-pids__muted">{{ findAddress(r.find) }}</td>
@@ -1340,6 +1355,11 @@ function pct(v: number): string {
 }
 .mux-pids__title {
   font-weight: 600;
+}
+/* the network of the sub-mux tvheadend has of a find: beside its name, as
+ * the tree shows it beside a sub-mux */
+.mux-pids__network {
+  color: var(--tvh-text-muted);
 }
 .mux-pids__toggle {
   display: inline-flex;

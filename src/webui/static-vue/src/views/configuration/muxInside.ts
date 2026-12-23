@@ -66,9 +66,11 @@ export interface InsideFind {
   units?: number
   bytes?: number
   /* (a stream) the sub-mux tvheadend has of it, what that is called by
-   * itself, and the services of it by SID: their UUIDs and names */
+   * itself, the network its NIT named at its last scan, and the services
+   * of it by SID: their UUIDs and names */
   mux?: string
   name?: string
+  network?: string
   uuids?: Record<string, string>
   names?: Record<string, string>
   /* (unpacked) its PIDs, and the sections of its PAT, SDT and programme

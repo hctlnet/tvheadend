@@ -611,6 +611,35 @@ describe('MuxPidsDialog', () => {
     w.unmount()
   })
 
+  it('calls a carrier without a name by the network of the stream in it, and tells that at the stream too', async () => {
+    let told = true
+    stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return {}
+      if (params.op === 'check') return { live: false, active: true }
+      if (params.op === 'stop') return {}
+      const ins = inside(1)
+      const cur = mux(1, { inside: ins })
+      /* (the carrier, SID 7, has no name of its own) */
+      for (const uses of Object.values(cur.services ?? {})) for (const u of uses) if (u.sid === 7) u.service = ''
+      if (told) {
+        ins.finds[1].network = 'RGE MURCIA'
+        cur.carried = { '7': ['RGE MURCIA'] }
+      }
+      return { ...cur, view: 1, gen: 0 }
+    })
+    const w = await mountDialog()
+    expect(treeLines(w)).toContain('1 RGE MURCIA SID 7 (0x0007)')
+    expect(treeLines(w)).not.toContain('1 (no name) SID 7 (0x0007)')
+    expect(w.find('[data-find="1"] .mux-pids__network').text()).toBe('RGE MURCIA')
+    w.unmount()
+    /* tvheadend has no sub-mux of it, or that one no network: no name */
+    told = false
+    const none = await mountDialog()
+    expect(treeLines(none)).toContain('1 (no name) SID 7 (0x0007)')
+    expect(none.find('[data-find="1"] .mux-pids__network').exists()).toBe(false)
+    none.unmount()
+  })
+
   it('unpacks a stream when its row is opened, and shows its programmes with their PIDs', async () => {
     const asked = serveInside()
     const w = await mountDialog()

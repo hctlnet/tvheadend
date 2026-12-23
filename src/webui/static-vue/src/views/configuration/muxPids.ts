@@ -45,6 +45,9 @@ export interface PidLive extends TsContent {
   rcs?: number[]
   /* SID -> the UUID of its service */
   uuids?: Record<string, string>
+  /* SID -> what the sub-muxes carried in that programme are called: the
+   * networks their NITs named at their last scan */
+  carried?: Record<string, string[]>
   /* the streams inside the mux (muxInside.ts), or why there are none */
   inside?: Inside
   inside_error?: string
@@ -371,6 +374,9 @@ export interface TreeGroup {
   /* a programme: its name ('' none) and SID */
   name: string
   sid?: number
+  /* ... and what it carries is called, where tvheadend has sub-muxes of
+   * that: their networks ('' none) - a carrier mostly has no name itself */
+  inner: string
   /* ... the PID of its PMT - the one the PAT names, without that the one
    * tvheadend knows (-1 none) -, whether tvheadend has a service of it,
    * and what is odd about it ('' nothing): "not in the PAT" */
@@ -573,6 +579,7 @@ export function pidTree(
       type: g.type === 'tables' ? 'other' : g.type,
       name: g.name,
       sid: g.sid,
+      inner: g.sid !== undefined ? (cur.carried?.[String(g.sid)] ?? []).join(', ') : '',
       pmt: g.type === 'service' ? pmt : -1,
       known: g.known,
       note: note(g, pmt),

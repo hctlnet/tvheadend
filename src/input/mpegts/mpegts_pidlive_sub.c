@@ -1565,11 +1565,12 @@ plsub_find_mux ( const plsub_find_t *sf, mpegts_mux_t *mm )
  * statistics of its PIDs ("ts", as the mux has them), the sections of its
  * PAT, SDT and programme maps that came or changed since the answer with
  * gen ("sections"; "run": how often it was opened - another one: all are
- * new), and what tvheadend has of it: its sub-mux ("mux", and "name":
- * what that is called by itself) and the services of that ("uuids",
- * "names" by SID). A find that came through the descrambler of a service
- * tells the SID of that ("via"). "through_full": there are more streams to
- * look at so than the view takes. "through": the streams that are looked at
+ * new), and what tvheadend has of it: its sub-mux ("mux", "name": what
+ * that is called by itself, "network": the network its NIT named at its
+ * last scan) and the services of that ("uuids", "names" by SID). A find
+ * that came through the descrambler of a service tells the SID of that
+ * ("via"). "through_full": there are more streams to look at so than the
+ * view takes. "through": the streams that are looked at
  * so, or were - each with the service ("sid"), its first PID ("pid"),
  * "stage", "title" and "address", what the look does ("state": "wait" for
  * the first descrambled packet, "open" - they come -, "nokey" - none came,
@@ -1651,6 +1652,8 @@ mpegts_pidlive_sub_msg ( mpegts_pidlive_sub_t *ss, mpegts_mux_t *mm, const char 
       mpegts_submux_own_label(sub, buf, sizeof(buf));
       if (buf[0])
         htsmsg_add_str(e, "name", buf);
+      if (sub->mm_provider_network_name && sub->mm_provider_network_name[0])
+        htsmsg_add_str(e, "network", sub->mm_provider_network_name);
       if (sf->sf_open) {
         uuids = htsmsg_create_map();
         names = htsmsg_create_map();
