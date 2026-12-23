@@ -323,7 +323,7 @@ mpegts_service_ancillary_text ( unsigned id, char *buf, size_t len )
  * ":r<ids>" for one with an RCS content descriptor - not told here) as a
  * text; 0 if it has none. *end: where the entry ends; *ssu, *hbbtv (may be
  * NULL): set when it is that */
-static size_t
+size_t
 mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t len,
                              int *ssu, int *hbbtv )
 {

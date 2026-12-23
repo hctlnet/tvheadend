@@ -172,6 +172,29 @@ api_mpegts_network_scan
   return 0;
 }
 
+/* the live view of the PIDs of a mux (mpegts_pidlive.c): "check" whether
+ * one would move a dish, else its statistics now - the first question
+ * starts it, "stop" ends it */
+static int
+api_mpegts_mux_pids
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid, *what;
+
+  if (!(uuid = htsmsg_get_str(args, "uuid")))
+    return EINVAL;
+  what = htsmsg_get_str(args, "op") ?: "";
+  tvh_mutex_lock(&global_lock);
+  if (strcmp(what, "check") == 0)
+    *resp = mpegts_pidlive_check(uuid);
+  else
+    *resp = mpegts_pidlive_poll(uuid, strcmp(what, "stop") == 0,
+                                htsmsg_get_s64_or_default(args, "view", -1),
+                                htsmsg_get_s64_or_default(args, "gen", -1));
+  tvh_mutex_unlock(&global_lock);
+  return *resp ? 0 : ENOENT;
+}
+
 #if ENABLE_CONSTCW
 /* the constant key of a service as it is typed: a BISS-1 session word (12
  * hex digits; the fourth and the eighth byte of the control word are the
@@ -621,6 +644,7 @@ api_mpegts_init ( void )
     { "mpegts/network/blindscan_result", ACCESS_ADMIN, api_mpegts_network_blindscan_result, NULL },
 #endif
     { "mpegts/mux/grid",           ACCESS_ADMIN, api_idnode_grid,  api_mpegts_mux_grid },
+    { "mpegts/mux/pids",           ACCESS_ADMIN, api_mpegts_mux_pids, NULL },
     { "mpegts/mux/class",          ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_mux_class },
     { "mpegts/service/grid",       ACCESS_ADMIN, api_idnode_grid,  api_mpegts_service_grid },
     { "mpegts/service/class",      ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_service_class },

@@ -679,6 +679,8 @@ struct mpegts_mux
    * input thread feeds them under mi_output_lock (mpegts_pidstats.h)
    */
   struct mpegts_pidstats *mm_pidstats;
+  /* ... and those of a live view of the page (mpegts_pidlive.c), the same way */
+  struct mpegts_pidstats *mm_pidstats_live;
   char    *mm_charset;
   int      mm_pmt_ac3;
   int      mm_eit_tsid_nocheck;
@@ -1420,6 +1422,15 @@ void mpegts_submux_create_instance ( mpegts_mux_t *mm );
  * it made of the mux, -1 it was stopped before its end)
  */
 htsmsg_t *mpegts_network_scan_pidstats_end ( mpegts_mux_t *mm, int summary );
+htsmsg_t *mpegts_pidstats_msg ( struct mpegts_pidstats *ps, int n );
+
+/*
+ * What the PIDs of a mux carry, live (mpegts_pidlive.c): the page asks
+ * every second, a measurement no page asks for ends
+ */
+htsmsg_t *mpegts_pidlive_poll ( const char *uuid, int stop, int64_t view, int64_t gen );
+htsmsg_t *mpegts_pidlive_check ( const char *uuid );
+void mpegts_pidlive_done ( void );
 void mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found );
 
 /* of a sub-mux: the title of the stage that makes it ("" none); what the
@@ -1446,6 +1457,8 @@ char *mpegts_submux_chain_no_key ( const char *text );
 int  mpegts_service_pmt_lists ( const mpegts_service_t *s, uint16_t pid );
 int  mpegts_service_hbbtv ( const mpegts_service_t *ms );
 int  mpegts_service_lists_pid ( const mpegts_service_t *ms, int pid, int type );
+size_t mpegts_service_stream_note ( const char *p, const char **end, char *buf, size_t len,
+                                   int *ssu, int *hbbtv );
 int  mpegts_service_ait_pid ( const mpegts_service_t *ms, int pid );
 int  mpegts_service_ait_pid_add ( mpegts_service_t *ms, int pid );
 int  mpegts_service_ait_pids_keep ( mpegts_service_t *ms );

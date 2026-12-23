@@ -130,6 +130,7 @@ import {
 } from 'vue'
 import Button from 'primevue/button'
 import {
+  Activity,
   ChevronDown,
   ChevronRight,
   HelpCircle,
@@ -147,6 +148,7 @@ import {
 } from 'lucide-vue-next'
 import IdnodeEditor from '@/components/IdnodeEditor.vue'
 import BlindscanDialog from './BlindscanDialog.vue'
+import MuxPidsDialog from './MuxPidsDialog.vue'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import IdnodePickEntityDialog from '@/components/IdnodePickEntityDialog.vue'
 import ActionMenu from '@/components/ActionMenu.vue'
@@ -1978,6 +1980,18 @@ function openInfo(r: FlatRow) {
   infoVisible.value = true
 }
 
+/* the live view of the PIDs of a mux or sub-mux */
+const pidsVisible = ref(false)
+const pidsUuid = ref<string | null>(null)
+const pidsName = ref('')
+
+function openPids(r: FlatRow) {
+  if (!r.node) return
+  pidsUuid.value = r.node.row.uuid
+  pidsName.value = r.node.row.name || r.node.label || ''
+  pidsVisible.value = true
+}
+
 /* The constant key (BISS) of a service: asked for by its row - where its
  * PMT names BISS or a key is kept - or, for any one service selected, by
  * the menu (a BISS feed need not name a CA system at all). The server
@@ -2887,6 +2901,18 @@ onMounted(() => {
               <button
                 v-if="r.node"
                 type="button"
+                class="mux-tree__pids"
+                :disabled="r.node.row.enabled !== 1"
+                :title="r.node.row.enabled === 1 ? t('What its PIDs carry, live') : t('The mux is not enabled')"
+                :aria-label="t('PIDs')"
+                @click.stop="openPids(r)"
+                @dblclick.stop
+              >
+                <Activity :size="15" :stroke-width="2" />
+              </button>
+              <button
+                v-if="r.node"
+                type="button"
                 class="mux-tree__scan"
                 :disabled="!!scanBlocked(r)"
                 :title="scanBlocked(r) || t('Scan this mux')"
@@ -2971,6 +2997,7 @@ onMounted(() => {
     @close="netClassPickerVisible = false"
   />
   <ServiceStreamsDialog v-model:visible="infoVisible" :uuid="infoUuid" />
+  <MuxPidsDialog v-model:visible="pidsVisible" :uuid="pidsUuid" :name="pidsName" />
   <ServiceMapperDialog
     v-model:visible="mapperOpen"
     :preselect="mapperPreselect"
@@ -3189,6 +3216,7 @@ onMounted(() => {
 .mux-tree__play,
 .mux-tree__info-btn,
 .mux-tree__key,
+.mux-tree__pids,
 .mux-tree__addsub {
   display: inline-flex;
   align-items: center;
@@ -3207,12 +3235,14 @@ onMounted(() => {
 .mux-tree__play:hover,
 .mux-tree__info-btn:hover,
 .mux-tree__key:hover,
+.mux-tree__pids:hover:not(:disabled),
 .mux-tree__addsub:hover {
   color: var(--tvh-primary);
   background: color-mix(in srgb, var(--tvh-primary) var(--tvh-hover-strength), transparent);
 }
 
-.mux-tree__scan:disabled {
+.mux-tree__scan:disabled,
+.mux-tree__pids:disabled {
   opacity: 0.35;
   cursor: default;
 }
@@ -3221,6 +3251,7 @@ onMounted(() => {
 .mux-tree__play:focus-visible,
 .mux-tree__info-btn:focus-visible,
 .mux-tree__key:focus-visible,
+.mux-tree__pids:focus-visible,
 .mux-tree__addsub:focus-visible {
   outline: 2px solid var(--tvh-focus);
 }
