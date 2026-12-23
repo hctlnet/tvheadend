@@ -500,10 +500,10 @@ struct mpegts_mux
   int                     mm_own_pat_ver;   /* the versions the services were listed by, -1 none yet */
   int                     mm_own_sdt_ver;
   /* an SDT actual under another TSID than the PAT has (dvb_sdt_other_tsid):
-   * the one that is looked at, what its sections named so far, and the one
+   * the one that is looked at, what its sections named so far beside the
+   * services of the PAT (those are marked: s_dvb_sdt_cand), and the one
    * that is taken as the SDT of the stream; MPEGTS_TSID_NONE none */
   uint32_t                mm_sdt_cand_tsid;
-  int                     mm_sdt_cand_in;   /* services of the PAT it named */
   int                     mm_sdt_cand_out;  /* services it named that the PAT has not */
   uint32_t                mm_sdt_alias_tsid;
   int                     mm_tsid_accept_zero_value;
@@ -833,6 +833,7 @@ struct mpegts_service
   time_t   s_dvb_last_seen;
   time_t   s_dvb_check_seen;
   uint8_t  s_dvb_own_listed;                // MM_OWN_PAT, MM_OWN_SDT: the tables of this tune that list it
+  uint8_t  s_dvb_sdt_cand;                  // named by the SDT actual of another TSID that is looked at (dvb_sdt_other_tsid)
   int      s_dvb_listed;                    // MS_LISTED_...: what the last scan with both tables whole found
   char    *s_stream_logo;                   // the file of the station logo its stream sent (mpegts_logo.c)
 

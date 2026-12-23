@@ -291,6 +291,7 @@ mpegts_mux_instance_start
   LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
     s->s_dvb_check_seen = s->s_dvb_last_seen;
     s->s_dvb_own_listed = 0;
+    s->s_dvb_sdt_cand = 0;
   }
   mm->mm_own_tables = 0;
   mm->mm_own_pat_ver = mm->mm_own_sdt_ver = -1;
