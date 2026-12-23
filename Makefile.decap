@@ -60,13 +60,11 @@ LIBDVBDAB_TB   = $(LIBDVBDAB).tar.gz
 LIBDVBDAB_URL  = https://github.com/hctlnet/libdvbdab/archive/refs/tags/v$(LIBDVBDAB_VER).tar.gz
 LIBDVBDAB_SHA1 = 9689d976f1437123099bae46523a03af26e77844
 
-# (a commit of main after 0.8.0: nip names a service by its 3GPP service
-# description, and as the host calls it)
-TVHDECAP_REF   = b610aa307cd43a7e4271da7e623ffcf86d0a3047
-TVHDECAP       = tvh-decap-$(TVHDECAP_REF)
+TVHDECAP_VER   = 0.9.0
+TVHDECAP       = tvh-decap-$(TVHDECAP_VER)
 TVHDECAP_TB    = $(TVHDECAP).tar.gz
-TVHDECAP_URL   = https://github.com/hctlnet/tvh-decap/archive/$(TVHDECAP_REF).tar.gz
-TVHDECAP_SHA1  = a224d63c0a42236547510ba9eaef10bf76e4315f
+TVHDECAP_URL   = https://github.com/hctlnet/tvh-decap/archive/refs/tags/v$(TVHDECAP_VER).tar.gz
+TVHDECAP_SHA1  = 4ead7eb549778ef7566fbd604fc5518e04a744d6
 
 DECAPAIR_VER   = 0.1.0
 DECAPAIR       = tvh-decap-air-$(DECAPAIR_VER)
