@@ -82,8 +82,57 @@ carried in them, and the services of each mux.
   in it.
 - The PID or address of a sub-mux is edited in its cell.
 - A filter finds muxes and services.
+- If a transponder carries nothing but a single GSE stream, its row says so
+  and shows what the last scan found in that stream.
 
 The tabs *Networks*, *Muxes* and *Services* keep their lists.
+
+Live PID view
+-------------
+
+The *PIDs* button in the row of a mux or sub-mux opens a live view of its
+transport stream:
+
+- A tree built from the tables of the mux: the PAT with its programmes
+  (PMT PID, name and streams), the CAT with its EMM PIDs, the other tables,
+  PIDs that no table references, and null packets. Every row shows its
+  bitrate and its share of the mux. A second view lists all PIDs in a flat
+  table.
+- Decoded tables: NIT and BAT with their descriptors, SDT, EIT
+  present/following, TDT and TOT.
+- Nested streams: whatever the sub-mux stages find inside the mux is listed
+  under the PID that carries it. A nested transport stream is unpacked
+  while its row is expanded and shows its own tree. This also works behind
+  the descrambler if Tvheadend has the key. A carrier that is read as
+  BBFrames shows its input streams.
+- A service can be played from its row or downloaded as a raw stream: its
+  PIDs as they are broadcast, with a PAT, SDT and EIT reduced to that
+  service. A single PID can be downloaded as well.
+
+The view tunes the mux with the weight of a user-initiated scan, so it never
+takes a tuner away from a viewer. It does not move a dish on its own: if the
+mux can only be received by moving one, it asks for confirmation first.
+
+Capture files
+-------------
+
+The data that a mux carries below its transport stream can be downloaded as
+a capture file (pcap) for a packet analyser such as Wireshark, either through
+a link in the live PID view (a few seconds) or by URL:
+
+    /stream/mux/<uuid>?pcap=<chain>&secs=<seconds>
+
+- A chain that ends in IP datagrams returns those datagrams. It uses the
+  same syntax as the chain of a sub-mux (`mpe pid=102`, `gse`,
+  `bbf-ts / mpe pid=512`). `only=multicast` drops unicast datagrams.
+- A chain that ends in `frames` returns the baseband frames, each wrapped in
+  a synthetic UDP datagram: `frames`, `frames stream=<n>` for one input
+  stream, `t2mi pid=4096 / frames`. Wireshark decodes them as DVB-S2
+  baseband frames once its `dvb_s2_udp` heuristic is enabled.
+
+Without `secs` the capture runs until the client disconnects, so it can be
+piped into Wireshark as a live capture. Captures require admin rights,
+because the chain can open any stage.
 
 Radio from the air
 ------------------
@@ -119,7 +168,21 @@ which has the fixes this work needed.
 - **Blindscan:** the spectrum of a DVB-S network, the carriers in it next to
   the known transponders, and a tune at a carrier that takes its parameters
   from the demodulator, from a dialog in the mux tree. Blind tuning also
-  serves the normal scan and narrow carriers.
+  serves the normal scan and narrow carriers. A known transponder that no
+  longer locks can be deleted or set to ignored from that dialog.
+- **Live view:** sweeps one window of the spectrum continuously, as an aid
+  for aligning a dish by hand. It shows the level of a carrier above the
+  noise floor, a max-hold trace, the curve from the last blindscan, and the
+  C/N reported by a second tuner that locks to the carrier at the same time.
+- **MODCODs:** the MODCODs seen on a transponder during the last 30 days
+  (for an ACM/VCM carrier, the list reported by the tuner with their shares)
+  and the C/N required by the most demanding one, which the mux tree shows
+  next to the provider.
+
+The blindscan and the live view also work with cards whose tuners have no
+selectable RF input (two tuners behind each connector, linked as master and
+slave), such as the TBS 6508. The time allowed for a blind tune and for a
+spectrum can be set per tuner.
 
 Without the driver Tvheadend works as before. A build with its headers also
 runs on other drivers.
