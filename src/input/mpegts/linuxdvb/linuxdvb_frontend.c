@@ -2286,7 +2286,7 @@ linuxdvb_frontend_monitor ( void *aux )
   uint32_t other = 0;
 #if ENABLE_LINUXDVB_NEUMO
   uint32_t other_freq = 0;
-  int again, was_held;
+  int again, was_held, searching = 0;
 #endif
   uint32_t period = MINMAX(lfe->lfe_status_period, 250, 8000);
 #if DVB_VER_ATLEAST(5,10)
@@ -2421,6 +2421,9 @@ linuxdvb_frontend_monitor ( void *aux )
     if (lfe->lfe_locked && lfe->lfe_freq > 0) {
       tvhwarn(LS_LINUXDVB, "%s - %s", buf, retune ? "retune" : "retune nodata");
       linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
+#if ENABLE_LINUXDVB_NEUMO
+      searching = 1;
+#endif
       mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
       lfe->lfe_locked = 1;
     }
@@ -2430,6 +2433,7 @@ linuxdvb_frontend_monitor ( void *aux )
     tvhdebug(LS_LINUXDVB, "%s - no lock any more (%s), searching again", buf,
              (fe_status & FE_TIMEDOUT) ? "no carrier" : "no packets");
     linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
+    searching = 1;
     mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
     lfe->lfe_locked = 1;
   }
@@ -2439,6 +2443,7 @@ linuxdvb_frontend_monitor ( void *aux )
              ((dvb_mux_t *)mmi->mmi_mux)->lm_tuning.u.dmc_fe_qpsk.symbol_rate);
     lfe->lfe_other_retry = mclk() + sec2mono(2);
     linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
+    searching = 1;
     mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
     lfe->lfe_locked = 1;
   }
@@ -2555,10 +2560,15 @@ linuxdvb_frontend_monitor ( void *aux )
 
 
 #if ENABLE_LINUXDVB_NEUMO
-  /* (not while the tuner searches anew: the driver answers this query only
-   * when the search has ended, and the timer thread would wait for it) */
-  if (lfe->lfe_locked && status == SIGNAL_GOOD && lfe->lfe_matype_tries > 0)
-    linuxdvb_frontend_matype(lfe, mm);
+  /* (not while the tuner searches anew - the status is the one from before
+   * this tune, the driver answers this query only when the search has
+   * ended, and the timer thread would wait for it - and not of another
+   * carrier it locked in place of that of the mux) */
+  if (lfe->lfe_locked && status == SIGNAL_GOOD && !searching && !other &&
+      !lfe->lfe_other_hold) {
+    if (lfe->lfe_matype_tries > 0)
+      linuxdvb_frontend_matype(lfe, mm);
+  }
 #endif
 
   tvh_mutex_lock(&mmi->tii_stats_mutex);
