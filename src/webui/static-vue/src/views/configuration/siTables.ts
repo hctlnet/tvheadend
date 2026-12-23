@@ -167,6 +167,27 @@ export function parseSdt(sections: string[]): SdtService[] {
   )
 }
 
+/* the ids an SDT of the mux (table 0x42) tells of the transport stream it
+ * comes in */
+export interface SdtIds {
+  tsid: number
+  onid: number
+}
+
+/* What the SDTs of the mux tell of its transport stream: its id and its
+ * original network, once for each pair. A stream has one; one that was put
+ * together anew may bring the SDT of the stream it was made of, under the
+ * ids of that one. */
+export function sdtActualIds(sections: string[]): SdtIds[] {
+  const out: SdtIds[] = []
+  for (const b of sections.map(hexBytes)) {
+    if (b.length < 11 || b[0] !== 0x42) continue
+    const ids = { tsid: u16(b, 3), onid: u16(b, 8) }
+    if (!out.some((x) => x.tsid === ids.tsid && x.onid === ids.onid)) out.push(ids)
+  }
+  return out.sort((a, b) => a.tsid - b.tsid || a.onid - b.onid)
+}
+
 const RUNNING = ['', 'not running', 'starts soon', 'pausing', 'running', 'off-air']
 
 /* a running status as a word ('' undefined) */

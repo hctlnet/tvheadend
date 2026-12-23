@@ -79,9 +79,11 @@ import {
   patPrograms,
   patTsid,
   runningText,
+  sdtActualIds,
   sectionsOf,
   utcText,
   type EitService,
+  type SdtIds,
   type SdtService,
 } from './siTables'
 import { usePidLive } from './usePidLive'
@@ -376,6 +378,32 @@ const sdtActual = computed(() => sdt.value.filter((s) => s.actual))
 const sdtOther = ref(false)
 const sdtRows = computed<SdtService[]>(() => (sdtOther.value ? sdt.value : sdtActual.value))
 const sdtOthers = computed(() => sdt.value.length - sdtActual.value.length)
+/* The ids the SDT of this transport stream tells of it, and beside them
+ * those it is expected to tell: the transport stream id of the PAT, and
+ * the original network the NIT of the network has for that transport
+ * stream (none where the NIT does not list it, or under more than one). An
+ * SDT with another transport stream id is not the one of the stream by its
+ * ids, and its services are taken only when it names all of the PAT. */
+const sdtIds = computed(() => sdtActualIds(sdtSecs.value))
+const sdtExpected = computed(() => {
+  const tsid = patTsid(patSecs.value)
+  const listed = networks.value.filter((n) => n.actual).flatMap((n) => n.ts)
+  const onids = [...new Set(listed.filter((x) => x.tsid === tsid).map((x) => x.onid))]
+  return { tsid, onid: onids.length === 1 ? onids[0] : undefined }
+})
+const sdtExpectedText = computed(() => {
+  const e = sdtExpected.value
+  return [
+    e.tsid === undefined ? '' : t('TSID {0} by the PAT', idText(e.tsid)),
+    e.onid === undefined ? '' : t('ONID {0} by the NIT', idText(e.onid)),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+})
+function sdtIdsDiffer(ids: SdtIds): boolean {
+  const e = sdtExpected.value
+  return (e.tsid !== undefined && e.tsid !== ids.tsid) || (e.onid !== undefined && e.onid !== ids.onid)
+}
 
 /* the EIT: what runs now and next, with the names the SDT gives */
 const eit = computed(() => parseEit(eitSecs.value))
@@ -950,8 +978,23 @@ function pct(v: number): string {
         :sort-order="1"
         class="mux-pids__table mux-pids__sdt"
       >
-        <template v-if="sdtOthers" #header>
-          <label class="mux-pids__check">
+        <template v-if="sdtOthers || sdtIds.length" #header>
+          <p v-for="ids in sdtIds" :key="`${ids.tsid}.${ids.onid}`" class="mux-pids__sdt-ids">
+            {{ t('This SDT tells of its transport stream: TSID {0} · ONID {1}', idText(ids.tsid), idText(ids.onid)) }}
+            <span
+              v-if="sdtExpectedText"
+              class="mux-pids__sdt-expected"
+              :class="sdtIdsDiffer(ids) ? 'mux-pids__warn' : 'mux-pids__muted'"
+            >
+              ·
+              {{
+                sdtIdsDiffer(ids)
+                  ? t('not as expected: {0}', sdtExpectedText)
+                  : t('expected: {0}', sdtExpectedText)
+              }}
+            </span>
+          </p>
+          <label v-if="sdtOthers" class="mux-pids__check">
             <input v-model="sdtOther" type="checkbox" class="mux-pids__sdt-other" />
             {{ t('Also the services of other transport streams ({0})', String(sdtOthers)) }}
           </label>
@@ -1283,6 +1326,10 @@ function pct(v: number): string {
 .mux-pids__time {
   flex-basis: 100%;
   color: var(--tvh-text-muted);
+}
+.mux-pids__sdt-ids {
+  margin: 0 0 var(--tvh-space-1);
+  font-weight: normal;
 }
 .mux-pids__check {
   display: inline-flex;

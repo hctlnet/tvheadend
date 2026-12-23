@@ -337,6 +337,56 @@ describe('MuxPidsDialog', () => {
     w.unmount()
   })
 
+  /* ASTRA, network 0x85: TS 1101 of the original network 1 (as ASTRA_NIT below) */
+  const NIT_1101 = '40f0270085c70000f00740054153545241f013044d0001f00d430b011273250192860220000200000000'
+
+  async function sdtHead(sections: string[]) {
+    serve({ live: false, active: true }, [muxAnswer(1, sections)])
+    const w = await mountDialog()
+    await w
+      .findAll('button')
+      .find((b) => b.text().startsWith('SDT'))!
+      .trigger('click')
+    return w
+  }
+
+  it('tells the ids of the SDT beside those the PAT and the NIT make expected', async () => {
+    const w = await sdtHead([NIT_1101, pat([[0, 16]]), sdt(0x42, 1101, 1, [{ sid: 10, name: 'Ten' }])])
+    const ids = w.findAll('.mux-pids__sdt-ids')
+    expect(ids).toHaveLength(1)
+    expect(ids[0].text()).toContain('TSID 1101 (0x044D) · ONID 1 (0x0001)')
+    const expected = ids[0].find('.mux-pids__sdt-expected')
+    expect(expected.text()).toContain('expected: TSID 1101 (0x044D) by the PAT · ONID 1 (0x0001) by the NIT')
+    expect(expected.classes()).toContain('mux-pids__muted')
+    expect(expected.classes()).not.toContain('mux-pids__warn')
+    w.unmount()
+  })
+
+  it('marks an SDT that tells another transport stream or original network than expected', async () => {
+    const w = await sdtHead([NIT_1101, pat([[0, 16]]), sdt(0x42, 3238, 5, [{ sid: 10, name: 'Ten' }])])
+    const ids = w.find('.mux-pids__sdt-ids')
+    expect(ids.text()).toContain('TSID 3238 (0x0CA6) · ONID 5 (0x0005)')
+    const expected = ids.find('.mux-pids__sdt-expected')
+    expect(expected.text()).toContain('not as expected: TSID 1101 (0x044D) by the PAT · ONID 1 (0x0001) by the NIT')
+    expect(expected.classes()).toContain('mux-pids__warn')
+    w.unmount()
+  })
+
+  it('expects of the SDT only what has come: no original network without a NIT that lists the stream', async () => {
+    /* (the SDT alone: nothing is expected of it) */
+    let w = await sdtHead([sdt(0x42, 1101, 9, [{ sid: 10, name: 'Ten' }])])
+    expect(w.find('.mux-pids__sdt-ids').text()).toContain('TSID 1101 (0x044D) · ONID 9 (0x0009)')
+    expect(w.find('.mux-pids__sdt-expected').exists()).toBe(false)
+    w.unmount()
+    /* (with the PAT: its transport stream id, and no original network) */
+    w = await sdtHead([pat([[0, 16]]), sdt(0x42, 1101, 9, [{ sid: 10, name: 'Ten' }])])
+    const expected = w.find('.mux-pids__sdt-expected')
+    expect(expected.text()).toContain('expected: TSID 1101 (0x044D) by the PAT')
+    expect(expected.text()).not.toContain('ONID')
+    expect(expected.classes()).toContain('mux-pids__muted')
+    w.unmount()
+  })
+
   it('shows what runs now and next, with the names of the SDT', async () => {
     const sections = [
       sdt(0x42, 1101, 1, [{ sid: 10, name: 'Ten' }]),
