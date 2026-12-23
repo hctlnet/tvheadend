@@ -54,6 +54,7 @@ struct mpegts_pcap {
   pcap_link_t          pc_link[PCAP_CHAIN_MAX];
   decap_gs_source_t   *pc_gs;                      /* the mux gives BBFrames ... */
   decap_iq_source_t   *pc_iq;                      /* ... samples: in the packets of a PID */
+  int                  pc_multicast;               /* of the datagrams those to many only */
   int                  pc_frames;                  /* the frames are asked for ... */
   int                  pc_stream;                  /* ... of this stream (PCAP_FRAMES_ALL: of all) */
   uint16_t             pc_ident;
@@ -146,6 +147,15 @@ pcap_frame ( mpegts_pcap_t *pc, const decap_unit_t *u )
   pcap_record(pc, h, sizeof(h), u->data, u->len);
 }
 
+/* a datagram to many: to a multicast group, or the broadcast address */
+static int
+pcap_to_many ( const uint8_t *d, size_t len )
+{
+  if (len >= 20 && (d[0] >> 4) == 4)
+    return (d[16] & 0xf0) == 0xe0 || (d[16] & d[17] & d[18] & d[19]) == 0xff;
+  return len >= 40 && (d[0] >> 4) == 6 && d[24] == 0xff;
+}
+
 /* a unit for the stage index of the chain; after the last one: a record */
 static void
 pcap_unit ( mpegts_pcap_t *pc, int index, const decap_unit_t *u )
@@ -157,7 +167,7 @@ pcap_unit ( mpegts_pcap_t *pc, int index, const decap_unit_t *u )
   if (pc->pc_out == NULL || u->len == 0)
     return;
   if (!pc->pc_frames) {
-    if (u->len <= PCAP_SNAPLEN)
+    if (u->len <= PCAP_SNAPLEN && (!pc->pc_multicast || pcap_to_many(u->data, u->len)))
       pcap_record(pc, NULL, 0, u->data, u->len);
   } else if (u->len <= PCAP_SNAPLEN - PCAP_FRAME_HEAD) {
     pcap_frame(pc, u);
@@ -304,6 +314,15 @@ mpegts_pcap_packets ( mpegts_pcap_t *pc, const uint8_t *tsb, size_t len, sbuf_t 
     pc->pc_stage[0]->feed(pc->pc_inst[0], &u);
   }
   pc->pc_out = NULL;
+}
+
+int
+mpegts_pcap_only_multicast ( mpegts_pcap_t *pc )
+{
+  if (pc->pc_frames)
+    return -1;
+  pc->pc_multicast = 1;
+  return 0;
 }
 
 uint64_t

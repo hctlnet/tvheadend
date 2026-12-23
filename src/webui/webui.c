@@ -1586,7 +1586,8 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
  * Subscribe to a mux for a capture of the IP datagrams a chain of stages
  * gives from it ("pcap": the chain, as of a sub-mux - "mpe pid=102"), as a
  * capture file; of its baseband frames with a chain that ends with "frames".
- * The PIDs are those the chain needs. "secs": so long.
+ * The PIDs are those the chain needs. "secs": so long; "only=multicast": no
+ * datagrams to single hosts.
  */
 static int
 http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const char *chain)
@@ -1609,6 +1610,16 @@ http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const 
   mpegts_pid_init(&pids);
   if ((pc = mpegts_pcap_open(mm, chain, &pids, err, sizeof(err))) == NULL) {
     tvhwarn(LS_WEBUI, "No capture %s: %s", hc->hc_url_orig, err);
+    mpegts_pid_done(&pids);
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  /* only=multicast: of the datagrams those to a multicast group or to the
+   * broadcast address */
+  if ((str = http_arg_get(&hc->hc_req_args, "only")) &&
+      (strcmp(str, "multicast") || mpegts_pcap_only_multicast(pc))) {
+    tvhwarn(LS_WEBUI, "No capture %s: \"only\" takes \"multicast\", with a chain that ends with datagrams",
+            hc->hc_url_orig);
+    mpegts_pcap_close(pc);
     mpegts_pid_done(&pids);
     return HTTP_STATUS_BAD_REQUEST;
   }

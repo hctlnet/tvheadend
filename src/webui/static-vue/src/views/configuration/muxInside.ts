@@ -240,12 +240,15 @@ function fileName(parts: string[]): string {
 
 /* The capture of the IP datagrams of a find, as the server gives it
  * ("stream/mux/…?pcap=<chain>": a pcap file of raw IP): the chain is the
- * stages from the mux in view down to the find. null: the find gives no
+ * stages from the mux in view down to the find. Of the datagrams those to
+ * many - to a multicast group, to the broadcast address: what a carrier
+ * sends to all who receive it, not the traffic of single hosts behind it
+ * (the address without "only" has that too). null: the find gives no
  * datagrams, is told only, or has no chain. */
 export function capturePath(uuid: string, finds: InsideFind[], f: InsideFind, secs = CAPTURE_SECS): string | null {
   if (f.out !== 'IP' || f.told) return null
   const chain = findChain(finds, f)
-  return chain ? chainPath(uuid, chain, secs) : null
+  return chain ? `${chainPath(uuid, chain, secs)}&only=multicast` : null
 }
 
 /* ... and what its file is called: the mux and the find */

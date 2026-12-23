@@ -665,7 +665,7 @@ describe('MuxPidsDialog', () => {
     serveInside()
     const w = await mountDialog()
     const link = w.find('[data-find="0"] a.mux-pids__capture')
-    expect(link.attributes('href')).toContain('stream/mux/m1?pcap=mpe%20pid%3D101&secs=10')
+    expect(link.attributes('href')).toContain('stream/mux/m1?pcap=mpe%20pid%3D101&secs=10&only=multicast')
     expect(link.attributes('download')).toBe('11273H MPE PID 101.pcap')
     /* (a transport stream, a find that is told only: none) */
     expect(w.find('[data-find="1"] a.mux-pids__capture').exists()).toBe(false)

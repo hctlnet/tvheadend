@@ -48,6 +48,12 @@ typedef struct mpegts_pcap mpegts_pcap_t;
 mpegts_pcap_t *mpegts_pcap_open
   ( mpegts_mux_t *mm, const char *chain, mpegts_apids_t *pids, char *err, size_t errlen );
 
+/* Of the datagrams only those to many are written from now on - to a
+ * multicast group, to the broadcast address: what is sent to all who
+ * receive the carrier, not the traffic of single hosts behind it. -1: the
+ * capture is one of frames */
+int mpegts_pcap_only_multicast ( mpegts_pcap_t *pc );
+
 /* the head of a capture file */
 void mpegts_pcap_head ( sbuf_t *out );
 

@@ -872,7 +872,7 @@ function pct(v: number): string {
                         class="mux-pids__act mux-pids__capture"
                         :href="captureUrl(r.find.find)"
                         :download="captureName(name, r.find.find)"
-                        :title="t('Capture: its IP packets of {0} seconds, as a pcap file', String(CAPTURE_SECS))"
+                        :title="t('Capture: its multicast and broadcast IP packets of {0} seconds, as a pcap file', String(CAPTURE_SECS))"
                         :aria-label="t('Capture its IP packets')"
                         @click.stop
                       >
