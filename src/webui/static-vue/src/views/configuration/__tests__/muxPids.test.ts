@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   NULL_PID,
   catEmm,
+  pidFrames,
   pidRows,
   pidText,
   pidTotals,
@@ -10,8 +11,10 @@ import {
   rawServicePath,
   treeRows,
   useText,
+  withoutFrames,
   type PidLive,
 } from '../muxPids'
+import { carrier } from './insideAnswers'
 
 const t = (s: string, ...a: string[]) => a.reduce((x, v, i) => x.replace(`{${i}}`, v), s)
 
@@ -551,3 +554,77 @@ describe('the raw streams', () => {
     expect(rawPidPath('abc', 257)).toBe('stream/mux/abc?pids=257&title=PID%20257')
   })
 })
+
+describe('a transponder read as BBFrames', () => {
+  it('tells of the frames in the line over the table, not of the PID they are packed in', () => {
+    const f = pidFrames(carrier(10), null, t)
+    expect(f?.pid).toBe(270)
+    expect(f?.line).toBe('BBFrames 2000/s · data 100.0 Mbit/s · TS, multistream · 3 input streams · 10 s measured')
+    /* (a mux of TS packets has none) */
+    expect(pidFrames(at(10), null, t)).toBeNull()
+  })
+
+  it('has its input streams with what each takes of its data', () => {
+    const f = pidFrames(carrier(10), null, t)
+    expect(f?.streams).toEqual([
+      { isi: 12, rateText: '60.0 Mbit/s', share: 60 },
+      { isi: 13, rateText: '30.0 Mbit/s', share: 30 },
+      { isi: 20, rateText: '10.0 Mbit/s', share: 10 },
+    ])
+    expect(f?.max).toBe(60)
+  })
+
+  it('takes the rates from the answer before, an input stream that came since from its start', () => {
+    const cur = carrier(10)
+    const from = carrier(5)
+    const b = from.list?.[0].bbframes
+    if (b) {
+      b.isis = [12, 20]
+      b.isi_bits = [5 * 60e6, 5 * 10e6]
+    }
+    const f = pidFrames(cur, from, t)
+    expect(f?.line).toContain('BBFrames 2000/s · data 100.0 Mbit/s')
+    expect(f?.streams.map((x) => `${x.isi} ${x.rateText} ${x.share}`)).toEqual([
+      '12 60.0 Mbit/s 60',
+      '13 60.0 Mbit/s 60',
+      '20 10.0 Mbit/s 10',
+    ])
+  })
+
+  it('is one stream where the frames name none, or their MATYPE-2 counts the frames', () => {
+    const single = carrier(10)
+    Object.assign(single.list?.[0].bbframes ?? {}, { matype: 0xb0, hem: 20000, isis: undefined, isi_bits: undefined })
+    const f = pidFrames(single, null, t)
+    expect(f?.line).toBe('BBFrames 2000/s · data 100.0 Mbit/s · GSE-HEM · high efficiency mode · 10 s measured')
+    expect(f?.streams).toEqual([{ isi: -1, rateText: '100.0 Mbit/s', share: 100 }])
+    const counter = carrier(10)
+    Object.assign(counter.list?.[0].bbframes ?? {}, { isis: undefined, isi_bits: undefined, isi_counter: 200 })
+    const c = pidFrames(counter, null, t)
+    expect(c?.line).toContain('MATYPE-2 counts the frames (200 values): one stream')
+    expect(c?.streams.map((x) => x.isi)).toEqual([-1])
+  })
+
+  it('has no rates of the input streams from a server that does not count them', () => {
+    const old = carrier(10)
+    delete old.list?.[0].bbframes?.isi_bits
+    expect(pidFrames(old, null, t)?.streams.map((x) => x.share)).toEqual([0, 0, 0])
+  })
+
+  it('leaves the PID of the packing out of the tree, and names it in the list of the PIDs', () => {
+    const cur = carrier(10)
+    const plain = withoutFrames(cur)
+    expect(plain).toMatchObject({ packets: 0, pids: 0, list: [] })
+    const tree = pidTree(plain, null, t)
+    expect(tree).toMatchObject({ tables: [], programs: [], other: null, nulls: null, usage: [] })
+    expect(pidRows(cur, null, t)[0].content).toMatch(/^packed by the driver · BBFrames of the demodulator: 2000\/s/)
+    /* (what else came stays) */
+    const more = carrier(10)
+    more.list?.push({ pid: 300, packets: 100, es: 'h264' })
+    more.packets += 100
+    more.pids = 2
+    expect(withoutFrames(more)).toMatchObject({ packets: 100, pids: 1 })
+    expect(pidTree(withoutFrames(more), null, t).other?.pids.map((p) => p.pid)).toEqual([300])
+    expect(withoutFrames(at(10))).toEqual(at(10))
+  })
+})
+

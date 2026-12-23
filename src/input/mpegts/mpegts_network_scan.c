@@ -583,10 +583,20 @@ mpegts_pidstats_msg ( mpegts_pidstats_t *ps, int n )
         htsmsg_add_s32(b, "matype", top[i].bb.matype);
       /* a MATYPE-2 that counts the frames: how many values it had, no
        * input streams */
-      if (top[i].bb.isi_counter)
+      if (top[i].bb.isi_counter) {
         htsmsg_add_s32(b, "isi_counter", top[i].bb.isi_values);
-      else
+      } else if (top[i].bb.isi_values) {
+        /* the input streams, and the bits of the data fields of each (in
+         * their order) */
+        htsmsg_t *bits = htsmsg_create_list();
+        int isi;
+
         pidstats_ids(b, "isis", top[i].bb.isis);
+        for (isi = 0; isi < 256; isi++)
+          if (top[i].bb.isis[isi >> 3] & (1 << (isi & 7)))
+            htsmsg_add_s64(bits, NULL, mpegts_pidstats_isi_bits(ps, isi));
+        htsmsg_add_msg(b, "isi_bits", bits);
+      }
       htsmsg_add_msg(e, "bbframes", b);
     }
     htsmsg_add_msg(l, NULL, e);

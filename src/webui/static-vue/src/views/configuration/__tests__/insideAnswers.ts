@@ -133,3 +133,64 @@ export function mux(secs: number, extra: Partial<PidLive> = {}): PidLive {
     ...extra,
   }
 }
+
+/* A transponder read as BBFrames, after secs seconds: 2000 frames a second
+ * in PID 270 as the driver packs them - multistream, the input streams 12
+ * (TS, 60 Mbit/s), 13 (TS, 30 Mbit/s) and 20 (10 Mbit/s, nothing found in
+ * it); found: the TS of 12 and 13. */
+export function carrier(secs: number, withFinds = true): PidLive {
+  const n = (per: number) => per * secs
+  return {
+    us: secs * 1e6,
+    packets: n(72000),
+    nulls: 0,
+    tei: 0,
+    pids: 1,
+    running: true,
+    list: [
+      {
+        pid: 270,
+        packets: n(72000),
+        bbframes: {
+          frames: n(2000),
+          hem: 0,
+          dfl_bits: n(100e6),
+          matype: 0xd0,
+          isis: [12, 13, 20],
+          isi_bits: [n(60e6), n(30e6), n(10e6)],
+        },
+      },
+    ],
+    services: {},
+    inside: withFinds
+      ? {
+          us: 5e6 + secs * 1e6,
+          gen: 0,
+          packets: n(72000),
+          finds: [
+            {
+              id: 0,
+              parent: -1,
+              stage: 'bbf-ts',
+              title: 'TS',
+              address: 'stream=13',
+              label: 'ISI 13',
+              out: 'TS',
+              stream: true,
+            },
+            {
+              id: 1,
+              parent: -1,
+              stage: 'bbf-ts',
+              title: 'TS',
+              address: 'stream=12',
+              label: 'ISI 12',
+              info: '8 services',
+              out: 'TS',
+              stream: true,
+            },
+          ],
+        }
+      : undefined,
+  }
+}

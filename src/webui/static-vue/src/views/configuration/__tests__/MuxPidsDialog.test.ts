@@ -16,7 +16,7 @@ vi.mock('@/utils/playUrl', () => playMock)
 
 import MuxPidsDialog from '../MuxPidsDialog.vue'
 import { bat, eit, pat, sdt, tdt, tot } from './siSections'
-import { PAT as ENS_PAT, PMT1, PMT2, SDT as ENS_SDT, inside, mux } from './insideAnswers'
+import { PAT as ENS_PAT, PMT1, PMT2, SDT as ENS_SDT, carrier, inside, mux } from './insideAnswers'
 
 type Row = Record<string, unknown>
 
@@ -597,6 +597,55 @@ describe('MuxPidsDialog', () => {
     ])
     /* (the other programmes stay closed) */
     expect(w.findAll('.mux-pids__pid').filter((r) => r.attributes('data-level') === '2')).toHaveLength(2)
+    w.unmount()
+  })
+
+  it('shows a transponder read as BBFrames by its input streams, not by the PID of the driver', async () => {
+    serve({ live: false, active: true }, [{ ...carrier(10), view: 1, gen: 0 }])
+    const w = await mountDialog()
+    const head = w.find('.mux-pids__head').text()
+    expect(head).toContain('BBFrames 2000/s · data 100.0 Mbit/s · TS, multistream · 3 input streams · 10 s measured')
+    expect(head).not.toContain('null packets')
+    expect(treeLines(w)).toEqual(['0 TS ISI 12', '0 TS ISI 13', '0 ISI 20'])
+    /* what each takes of the carrier, and what is known of it */
+    const one = w.find('[data-find="1"]')
+    expect(one.text()).toContain('60.0 Mbit/s')
+    expect(one.text()).toContain('8 services')
+    expect(one.find('.mux-pids__bar').attributes('style')).toContain('width: 100.0%')
+    expect(w.find('[data-find="0"] .mux-pids__bar').attributes('style')).toContain('width: 50.0%')
+    const none = w.find('[data-find="-1020"]')
+    expect(none.text()).toContain('10.0 Mbit/s')
+    expect(none.text()).toContain('nothing here unpacks it')
+    expect(none.find('.mux-pids__toggle').exists()).toBe(false)
+    /* (no kinds to tell of) */
+    expect(w.find('.mux-pids__usage-bar').exists()).toBe(false)
+    /* the frames as the driver passes them: from the line over the table */
+    expect(w.findAll('.mux-pids__tree .mux-pids__raw')).toHaveLength(0)
+    await w.find('.mux-pids__raw-frames').trigger('click')
+    expect(playMock.openPlay).toHaveBeenLastCalledWith('stream/mux/m1?pids=270&title=PID%20270')
+    /* the list of the PIDs has the one they are packed in */
+    const pids = w.findAll('.mux-pids__view').find((b) => b.text() === 'PIDs')
+    await pids?.trigger('click')
+    expect(w.text()).toContain('packed by the driver · BBFrames of the demodulator: 2000/s')
+    w.unmount()
+  })
+
+  it('unpacks an input stream of BBFrames when its row is opened', async () => {
+    const asked: Row[] = []
+    stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return {}
+      if (params.op === 'check') return { live: false, active: true }
+      if (params.op === 'stop') return {}
+      asked.push(params)
+      return { ...carrier(asked.length), view: 1, gen: 0 }
+    })
+    const w = await mountDialog()
+    expect(asked[0]).toMatchObject({ inside: 1, open: '' })
+    await w.find('[data-find="1"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '1' })
+    expect(w.find('[data-find="1"]').text()).toContain('unpacking…')
     w.unmount()
   })
 })

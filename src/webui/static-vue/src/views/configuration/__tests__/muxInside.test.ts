@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   addInside,
   findName,
+  frameFinds,
   insideFinds,
   insideRows,
   openStreams,
@@ -10,9 +11,9 @@ import {
   type InsideSections,
   type Open,
 } from '../muxInside'
-import { pidTree, type PidLive, type TreeRow } from '../muxPids'
+import { pidFrames, pidTree, withoutFrames, type Frames, type PidLive, type TreeRow } from '../muxPids'
 import { parsePmt, patPrograms } from '../siTables'
-import { PAT, PMT1, PMT2, SDT, inside, mux } from './insideAnswers'
+import { PAT, PMT1, PMT2, SDT, carrier, inside, mux } from './insideAnswers'
 import { ca, pmt } from './siSections'
 
 const t = (s: string, ...a: string[]) => a.reduce((x, v, i) => x.replace(`{${i}}`, v), s)
@@ -260,3 +261,82 @@ describe('insideRows', () => {
     expect(rows.some((r) => r.carries)).toBe(false)
   })
 })
+
+describe('the input streams of a carrier read as BBFrames', () => {
+  const streams = (cur: PidLive) =>
+    frameFinds(insideFinds(cur, null, new Map(), t), pidFrames(cur, null, t) as Frames, t)
+  const rowsOf = (cur: PidLive, open: Open) =>
+    insideRows(pidTree(withoutFrames(cur), null, t), streams(cur), open, false, true)
+
+  it('are the top of the tree, by ISI: the find that unpacks one, with what the stream takes', () => {
+    const roots = streams(carrier(10))
+    expect(roots.map((r) => `${r.find.title} ${r.find.label} ${r.carrier?.rateText} ${r.carrier?.share}`)).toEqual([
+      'TS ISI 12 60.0 Mbit/s 60',
+      'TS ISI 13 30.0 Mbit/s 30',
+      ' ISI 20 10.0 Mbit/s 10',
+    ])
+    expect(roots.every((r) => r.carrier?.max === 60)).toBe(true)
+    /* (the one nothing was found in is no find of the server) */
+    expect(roots[2].find).toMatchObject({ id: -1020, address: 'stream=20', told: true })
+    expect(roots[0].find.id).toBe(1)
+  })
+
+  it('show without the streams inside too', () => {
+    const roots = streams(carrier(10, false))
+    expect(roots.map((r) => r.find.label)).toEqual(['ISI 12', 'ISI 13', 'ISI 20'])
+    expect(roots.every((r) => r.find.told && r.carrier)).toBe(true)
+  })
+
+  it('are one row for a carrier of one stream, the find of the carrier when there is one', () => {
+    const cur = carrier(10)
+    Object.assign(cur.list?.[0].bbframes ?? {}, { matype: 0xb0, isis: undefined, isi_bits: undefined })
+    ;(cur.inside as Inside).finds = [
+      { id: 0, parent: -1, stage: 'gse', title: 'GSE', address: '', out: 'IP', open: true, run: 1 },
+      { id: 1, parent: 0, stage: 'nip', title: 'DVB-NIP', address: '224.0.0.1:1', label: 'B1', out: 'TS', stream: true },
+    ]
+    const roots = streams(cur)
+    expect(roots).toHaveLength(1)
+    expect(roots[0]).toMatchObject({ carrier: { rateText: '100.0 Mbit/s', share: 100, max: 100 } })
+    expect(roots[0].kids.map((k) => k.find.label)).toEqual(['B1'])
+    cur.inside = undefined
+    expect(streams(cur).map((r) => r.find.label)).toEqual(['Input stream'])
+  })
+
+  it('give the numbers of a stream once, and keep what was found in none of them', () => {
+    const cur = carrier(10)
+    ;(cur.inside as Inside).finds.push(
+      { id: 2, parent: -1, stage: 'gse', title: 'GSE', address: 'stream=12', out: 'IP' },
+      { id: 3, parent: -1, stage: 'gse', title: 'GSE', address: 'stream=99', out: 'IP' }
+    )
+    const roots = streams(cur)
+    expect(roots.map((r) => `${r.find.id} ${r.carrier ? 'numbers' : '-'}`)).toEqual([
+      '1 numbers',
+      '2 -',
+      '0 numbers',
+      '-1020 numbers',
+      '3 -',
+    ])
+  })
+
+  it('are the rows of the tree: no PID of the packing, a stream opens to its own tree', () => {
+    const rows = rowsOf(carrier(10), (_k, _n, kind) => kind !== 'stream')
+    expect(lines(rows)).toEqual(['0 TS ISI 12', '0 TS ISI 13', '0  ISI 20'])
+    expect(rows.map((r) => `${r.key} ${r.kids}`)).toEqual(['s:1 1', 's:0 1', 'f:-1020 0'])
+    expect(openStreams(rowsOf(carrier(10), always))).toEqual([1, 0])
+  })
+
+  it('come before what else the view counted', () => {
+    const cur = carrier(10)
+    cur.list?.push({ pid: 300, packets: 100, es: 'h264' })
+    cur.packets += 100
+    cur.pids = 2
+    expect(lines(rowsOf(cur, always)).slice(0, 5)).toEqual([
+      '0 TS ISI 12',
+      '0 TS ISI 13',
+      '0  ISI 20',
+      '0 other',
+      '1 pid 300',
+    ])
+  })
+})
+

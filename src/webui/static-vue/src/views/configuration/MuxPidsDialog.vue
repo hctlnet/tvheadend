@@ -42,6 +42,8 @@ import {
   rawPidPath,
   rawServicePath,
   NULL_PID,
+  pidFrames,
+  withoutFrames,
   type KindShare,
   type PidCheck,
   type PidKind,
@@ -50,10 +52,12 @@ import {
   type PidTree,
   type TreeGroup,
   type TreeRow,
+  type Frames,
 } from './muxPids'
 import {
   addInside,
   findName,
+  frameFinds,
   insideFinds,
   insideRows,
   openStreams,
@@ -125,10 +129,26 @@ const pat = computed(() => patPrograms(sectionsOf(sections.value, 0x00)))
 const rows = computed<PidRow[]>(() =>
   cur.value ? pidRows(cur.value, from.value, t, emm.value) : []
 )
-const totals = computed(() => (cur.value ? pidTotals(cur.value, from.value, t) : ''))
+/* A transponder read as BBFrames: the frames are what it has - the line
+ * over the table tells of them, the tree shows their input streams. The
+ * PID the driver packs them in stands in the list of the PIDs alone. */
+const frames = computed<Frames | null>(() =>
+  cur.value ? pidFrames(cur.value, from.value, t) : null
+)
+const totals = computed(
+  () => frames.value?.line ?? (cur.value ? pidTotals(cur.value, from.value, t) : '')
+)
 const EMPTY_TREE: PidTree = { tables: [], net: null, programs: [], other: null, nulls: null, usage: [], max: 0 }
 const tree = computed<PidTree>(() =>
-  cur.value ? pidTree(cur.value, from.value, t, emm.value, pat.value) : EMPTY_TREE
+  cur.value
+    ? pidTree(
+        withoutFrames(cur.value),
+        from.value ? withoutFrames(from.value) : null,
+        t,
+        emm.value,
+        pat.value
+      )
+    : EMPTY_TREE
 )
 
 /* The programmes below the PAT: by SID, or the largest first. */
@@ -157,17 +177,20 @@ function baseOpen(kind: OpenKind, kids: number, programs: number): boolean {
   return programs <= FEW_SERVICES
 }
 
-/* the streams inside the mux, as the stages find them */
-const finds = computed<FindNode[]>(() =>
-  cur.value ? insideFinds(cur.value, from.value, insideSecs.value, t) : []
-)
+/* the streams inside the mux, as the stages find them (of BBFrames: as
+ * their input streams) */
+const finds = computed<FindNode[]>(() => {
+  const found = cur.value ? insideFinds(cur.value, from.value, insideSecs.value, t) : []
+  return frames.value ? frameFinds(found, frames.value, t) : found
+})
 
 const treeList = computed<TreeRow[]>(() =>
   insideRows(
     tree.value,
     finds.value,
     (key, kids, kind, programs) => baseOpen(kind, kids, programs) !== turned.value.has(key),
-    order.value === 'rate'
+    order.value === 'rate',
+    !!frames.value
   )
 )
 
@@ -255,9 +278,10 @@ function rowSummary(r: TreeRow): string {
 
 /* What is to say of a find: what its probe tells, and why it shows nothing
  * below it. */
-/* where it is, but for a PID - the row above tells that one */
+/* where it is, but for a PID - the row above tells that one - and an
+ * input stream - its name does */
 function findAddress(n: FindNode): string {
-  return /^pid=\d+$/.test(n.find.address) ? '' : n.find.address
+  return /^(pid|stream)=\d+$/.test(n.find.address) ? '' : n.find.address
 }
 
 function findInfo(r: TreeRow): string {
@@ -513,6 +537,17 @@ function pct(v: number): string {
         </span>
         <span v-if="totals">{{ totals }}</span>
         <span v-else-if="!cur?.error" class="mux-pids__muted">{{ t('Waiting for data…') }}</span>
+        <!-- (the frames of a transponder read as BBFrames, as the driver packs them) -->
+        <button
+          v-if="frames && totals"
+          type="button"
+          class="mux-pids__act mux-pids__raw mux-pids__raw-frames"
+          :title="t('Raw: the BBFrames as the driver passes them (packed in PID {0})', String(frames.pid))"
+          :aria-label="t('Play the BBFrames raw')"
+          @click="playRawPid(frames.pid)"
+        >
+          <Binary :size="14" :stroke-width="2" />
+        </button>
         <span v-if="cur?.error" class="mux-pids__warn">
           {{ t('Not running: {0} (tried again)', cur.error) }}
         </span>
@@ -525,7 +560,13 @@ function pct(v: number): string {
         <template v-else>
           <!-- the whole mux by kind: the bar, and its legend with the numbers -->
           <div class="mux-pids__usage">
-            <div class="mux-pids__usage-bar" role="img" :aria-label="tree.usage.map(kindTitle).join(', ')">
+            <!-- (BBFrames have no kinds: their input streams are the rows) -->
+            <div
+              v-if="tree.usage.length"
+              class="mux-pids__usage-bar"
+              role="img"
+              :aria-label="tree.usage.map(kindTitle).join(', ')"
+            >
               <span
                 v-for="k in tree.usage"
                 :key="k.kind"
@@ -683,15 +724,34 @@ function pct(v: number): string {
                         <ChevronRight v-else :size="14" :stroke-width="2" />
                       </button>
                       <span v-else class="mux-pids__toggle-space" />
-                      <span class="mux-pids__stage">{{ r.find.find.title }}</span>
+                      <span v-if="r.find.find.title" class="mux-pids__stage">{{ r.find.find.title }}</span>
                       <span v-if="findName(r.find.find)" class="mux-pids__title">{{ findName(r.find.find) }}</span>
                       <span v-if="!r.find.find.stream && r.kids" class="mux-pids__muted">({{ r.kids }})</span>
                     </td>
                     <td class="mux-pids__nowrap mux-pids__muted">{{ findAddress(r.find) }}</td>
-                    <td class="mux-pids__num">{{ r.find.rateText }}</td>
+                    <td class="mux-pids__num">{{ r.find.carrier?.rateText ?? r.find.rateText }}</td>
+                    <!-- (an input stream of BBFrames: what it takes of the carrier) -->
+                    <template v-if="r.find.carrier">
+                      <td class="mux-pids__num">{{ pct(r.find.carrier.share) }}</td>
+                      <td>
+                        <div
+                          class="mux-pids__bar"
+                          :style="{ width: barWidth(r.find.carrier.share, r.find.carrier.max) }"
+                        >
+                          <span
+                            class="mux-pids__seg mux-pids__seg--data"
+                            :title="`${pct(r.find.carrier.share) || '0'} % · ${r.find.carrier.rateText}`"
+                          />
+                        </div>
+                      </td>
+                    </template>
                     <!-- (what its probe tells is a line of its own length: it
                          takes the columns a find has nothing for) -->
-                    <td colspan="5" class="mux-pids__muted mux-pids__find-info" :title="findInfo(r)">
+                    <td
+                      :colspan="r.find.carrier ? 3 : 5"
+                      class="mux-pids__muted mux-pids__find-info"
+                      :title="findInfo(r)"
+                    >
                       {{ findInfo(r) }}
                     </td>
                     <td class="mux-pids__acts" />

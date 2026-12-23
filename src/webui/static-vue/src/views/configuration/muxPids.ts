@@ -6,7 +6,7 @@
  * server counts from the start of the view on, the page asks every second
  * and takes the rates from one answer to a later one.
  */
-import { pidContent, rateText, tableNames, type PidStat, type TsContent } from './blindscan'
+import { matypeText, pidContent, rateText, tableNames, type PidStat, type TsContent } from './blindscan'
 import { hexId } from './muxTree'
 import { hexBytes } from './nit'
 import type { FindNode, Inside } from './muxInside'
@@ -195,6 +195,8 @@ export function pidRows(cur: PidLive, from: PidLive | null, t: Translate, emm: E
       const what =
         p.pid === NULL_PID ? [t('null packets')] : pidContent(p, cur.us, t, rcs.has(p.pid), true)
       if (!what.length && KNOWN_PIDS[p.pid]) what.push(KNOWN_PIDS[p.pid])
+      /* (the signal has the frames, the PID is how the driver passes them) */
+      if (p.bbframes) what.unshift(t('packed by the driver'))
       /* (a scrambled payload tells nothing of itself) */
       if (!what.length && p.scrambled) what.push(t('scrambled'))
       const uses = cur.services?.[String(p.pid)] ?? []
@@ -237,6 +239,82 @@ export function pidTotals(cur: PidLive, from: PidLive | null, t: Translate): str
   if (cur.tei) out.push(t('{0} packets with errors', String(cur.tei)))
   out.push(t('{0} s measured', (cur.us / 1e6).toFixed(0)))
   return out.join(' · ')
+}
+
+/*
+ * A transponder read as BBFrames. The driver (Neumo) passes the frames
+ * packed in the TS packets of one PID: that PID, the rate of its packets
+ * and the null packets between them are of the driver. The signal has the
+ * frames, each of an input stream - or of the one stream of the carrier.
+ */
+export interface FrameStream {
+  /* the input stream (-1: the one stream of the carrier) */
+  isi: number
+  /* its data fields: their rate, and % of those of the carrier */
+  rateText: string
+  share: number
+}
+export interface Frames {
+  /* the PID the driver packs the frames in */
+  pid: number
+  /* the line over the table: frames a second, the data in them, what
+   * their MATYPE says, the input streams, the time measured */
+  line: string
+  streams: FrameStream[]
+  /* the largest share of a stream: the full length of the bars */
+  max: number
+}
+
+/* the frames of the answer cur, null: it is no such transponder; the
+ * rates since the answer from (null: since the start) */
+export function pidFrames(cur: PidLive, from: PidLive | null, t: Translate): Frames | null {
+  const p = cur.list?.find((x) => x.bbframes)
+  const b = p?.bbframes
+  if (!p || !b) return null
+  const { base, us } = span(cur, from)
+  const was = base?.list?.find((x) => x.pid === p.pid)?.bbframes
+  const since = (now: number | undefined, before: number | undefined) =>
+    Math.max(0, (now ?? 0) - (before ?? 0))
+  const bits = since(b.dfl_bits, was?.dfl_bits)
+  const isis = b.isi_counter ? [] : (b.isis ?? [])
+  const streams: FrameStream[] = isis.length
+    ? isis.map((isi, i) => {
+        const j = was?.isis?.indexOf(isi) ?? -1
+        const n = since(b.isi_bits?.[i], j >= 0 ? was?.isi_bits?.[j] : 0)
+        return { isi, rateText: rateText(n, us), share: bits > 0 ? (100 * n) / bits : 0 }
+      })
+    : [{ isi: -1, rateText: rateText(bits, us), share: bits > 0 ? 100 : 0 }]
+  const line = [
+    t('BBFrames {0}/s', ((since(b.frames, was?.frames) * 1e6) / Math.max(1, us)).toFixed(0)),
+    t('data {0}', rateText(bits, us)),
+  ]
+  const mt = matypeText(b.matype)
+  if (mt) line.push(mt)
+  if (b.isi_counter)
+    line.push(t('MATYPE-2 counts the frames ({0} values): one stream', String(b.isi_counter)))
+  else if (isis.length) line.push(t('{0} input streams', String(isis.length)))
+  if (b.hem) line.push(t('high efficiency mode'))
+  if (cur.tei) line.push(t('{0} packets with errors', String(cur.tei)))
+  line.push(t('{0} s measured', (cur.us / 1e6).toFixed(0)))
+  return {
+    pid: p.pid,
+    line: line.join(' · '),
+    streams,
+    max: Math.max(0, ...streams.map((x) => x.share)),
+  }
+}
+
+/* an answer without the PID the frames are packed in: what else came, if
+ * anything */
+export function withoutFrames(live: PidLive): PidLive {
+  const p = live.list?.find((x) => x.bbframes)
+  if (!p) return live
+  return {
+    ...live,
+    list: live.list?.filter((x) => x !== p),
+    packets: Math.max(0, live.packets - p.packets),
+    pids: Math.max(0, live.pids - 1),
+  }
 }
 
 /* a PID as the table shows it: decimal and hex */

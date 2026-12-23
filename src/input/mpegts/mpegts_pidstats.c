@@ -58,6 +58,8 @@ typedef struct ps_pid {
 
 struct mpegts_pidstats {
   int       bb_pid;              /* -1 none */
+  uint64_t *bb_isi_bits;         /* the data fields of its multistream frames by
+                                    MATYPE-2 (256), NULL: none came */
   uint16_t  idx[8192];           /* PID -> slot + 1 */
   ps_pid_t  pid[PS_MAX_PIDS];
   int       count;
@@ -169,10 +171,10 @@ ps_isi ( mpegts_pidstats_bb_t *bb, uint8_t isi )
  * adaptation field (t[5] 0x80, t[7] their number from t[8] on); a frame
  * starts with 0xB8, then its BBHEADER */
 static void
-ps_bbframe ( ps_pid_t *p, const uint8_t *t )
+ps_bbframe ( mpegts_pidstats_t *ps, ps_pid_t *p, const uint8_t *t )
 {
   mpegts_pidstats_bb_t *bb = &p->pub.bb;
-  int mode;
+  int mode, dfl;
 
   p->pub.bbframes = 1;
   if (t[5] != 0x80 || t[7] < 11 || t[7] > 180 || t[8] != 0xb8 ||
@@ -182,9 +184,22 @@ ps_bbframe ( ps_pid_t *p, const uint8_t *t )
   if (mode)
     bb->hem++;
   bb->matype = t[9];
-  if (!(t[9] & 0x20))
+  dfl = (t[13] << 8) | t[14];
+  if (!(t[9] & 0x20)) {
     ps_isi(bb, t[10]);
-  bb->dfl_bits += (t[13] << 8) | t[14];
+    /* (what each input stream takes of the transponder) */
+    if (ps->bb_isi_bits == NULL)
+      ps->bb_isi_bits = calloc(256, sizeof(*ps->bb_isi_bits));
+    if (ps->bb_isi_bits)
+      ps->bb_isi_bits[t[10]] += dfl;
+  }
+  bb->dfl_bits += dfl;
+}
+
+uint64_t
+mpegts_pidstats_isi_bits ( const mpegts_pidstats_t *ps, int isi )
+{
+  return ps && ps->bb_isi_bits && isi >= 0 && isi < 256 ? ps->bb_isi_bits[isi] : 0;
 }
 
 void
@@ -196,6 +211,7 @@ mpegts_pidstats_destroy ( mpegts_pidstats_t *ps )
     return;
   for (i = 0; i < ps->count; i++)
     free(ps->pid[i].sec);
+  free(ps->bb_isi_bits);
   free(ps);
 }
 
@@ -351,7 +367,7 @@ ps_packet ( mpegts_pidstats_t *ps, const uint8_t *t )
     return;
   p->pub.packets++;
   if (pid == ps->bb_pid) {
-    ps_bbframe(p, t);
+    ps_bbframe(ps, p, t);
     return;
   }
   if (t[3] & 0xc0)

@@ -295,6 +295,8 @@ export interface PidStat {
     dfl_bits: number
     matype?: number
     isis?: number[]
+    /* ... and the bits of the data fields of each of them, in that order */
+    isi_bits?: number[]
     /* MATYPE-2 counts the frames (its number of values): no input streams */
     isi_counter?: number
   }

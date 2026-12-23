@@ -14,6 +14,7 @@ import { rateText, type TsContent } from './blindscan'
 import {
   pidTree,
   treeRows,
+  type Frames,
   type PidLive,
   type PidTree,
   type PidUse,
@@ -109,6 +110,9 @@ export interface FindNode {
   /* of its output ('' not open, or no answer before to compare with) */
   rateText: string
   tree: PidTree | null
+  /* an input stream of a carrier read as BBFrames: what it takes of the
+   * carrier (max: the largest share of one, the full length of the bars) */
+  carrier?: { rateText: string; share: number; max: number }
 }
 
 function hex4(v: number): string {
@@ -220,6 +224,52 @@ export function insideFinds(
   }
   for (const n of nodes.values()) n.kids.sort(byLabel)
   return roots.sort(byLabel)
+}
+
+/* the input stream an address names ("stream=12", "stream=12;pls=1"), -1
+ * none: the one stream of its carrier */
+function addressStream(address: string): number {
+  const m = /(?:^|;)stream=(\d+)(?:;|$)/.exec(address)
+  return m ? Number(m[1]) : -1
+}
+
+/*
+ * The top of the tree of a carrier read as BBFrames: its input streams,
+ * by ISI. An input stream is the find of the carrier itself that unpacks
+ * it (roots: those of insideFinds()), with what the stream takes of the
+ * carrier; one nothing was found in is a row of its own, so that the tree
+ * shows all the carrier has. What was found in no input stream of the
+ * frames comes after them.
+ */
+export function frameFinds(roots: FindNode[], frames: Frames, t: Translate): FindNode[] {
+  const left = [...roots]
+  const out: FindNode[] = []
+  for (const s of frames.streams) {
+    const carrier = { rateText: s.rateText, share: s.share, max: frames.max }
+    const mine = left.filter((r) => addressStream(r.find.address) === s.isi)
+    for (const r of mine) left.splice(left.indexOf(r), 1)
+    /* (the numbers are of the stream: once) */
+    if (mine.length) out.push({ ...mine[0], carrier }, ...mine.slice(1))
+    else
+      out.push({
+        find: {
+          id: -1000 - s.isi,
+          parent: -1,
+          stage: '',
+          title: '',
+          address: s.isi >= 0 ? `stream=${s.isi}` : '',
+          label: s.isi >= 0 ? `ISI ${s.isi}` : t('Input stream'),
+          out: '',
+          told: true,
+        },
+        pid: -1,
+        kids: [],
+        rateText: '',
+        tree: null,
+        carrier,
+      })
+  }
+  return [...out, ...left]
 }
 
 /* what a row with rows below it is: the PAT, another table, a programme
@@ -336,12 +386,23 @@ function place(
 }
 
 /* The rows of the tree of a mux with the streams inside it (finds: those
- * found in the mux itself). */
-export function insideRows(tree: PidTree, finds: FindNode[], open: Open, bySize = false): TreeRow[] {
+ * found in the mux itself). top: the finds are the input streams of a
+ * carrier read as BBFrames (frameFinds()) - they are what it has, and
+ * come first. */
+export function insideRows(
+  tree: PidTree,
+  finds: FindNode[],
+  open: Open,
+  bySize = false,
+  top = false
+): TreeRow[] {
   const n = tree.programs.length
-  const carriers = carrierKeys(tree, finds)
+  const carriers = top ? new Set<string>() : carrierKeys(tree, finds)
   const rows = treeRows(tree, (k, c) => open(k, c, kindOf(k, carriers), n), bySize)
-  return place(rows, tree, finds, open, bySize, 0, '')
+  if (!top) return place(rows, tree, finds, open, bySize, 0, '')
+  const out: TreeRow[] = []
+  for (const f of finds) addFind(out, f, open, bySize, 0, '')
+  return [...out, ...rows]
 }
 
 /* the streams the rows show unpacked: what the page asks the server for */
