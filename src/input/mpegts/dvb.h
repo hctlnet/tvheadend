@@ -164,6 +164,10 @@ struct lang_str;
  * type, HbbTV among them (ETSI TS 102 796) */
 #define DVB_DESC_APP_SIGNALLING       0x6F
 #define DVB_APP_TYPE_HBBTV            0x0010
+/* the tables a stream of the signalling of a return channel carries
+ * (EN 301 790, DVB-RCS): a tag DVB leaves to users elsewhere - this
+ * meaning holds on a mux with an RCS map (a service of type 0x0E) */
+#define DVB_DESC_RCS_CONTENT          0xA7
 #define DVB_DESC_TRANSPORT_STREAM     0x67
 #define DVB_DESC_DSNG                 0x68
 #define DVB_DESC_PDC                  0x69

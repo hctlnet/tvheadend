@@ -319,7 +319,8 @@ mpegts_service_ancillary_text ( unsigned id, char *buf, size_t len )
 /* the note of a stream of the list (s_pmt_streams: "pid:type" and then,
  * for a stream with a data broadcast id, ":b<id>" and a ".<OUI>" for each
  * maker a software update is for; ":h" for one that signals HbbTV
- * applications; ":a<id>" for one with an ancillary data descriptor) as a
+ * applications; ":a<id>" for one with an ancillary data descriptor;
+ * ":r<ids>" for one with an RCS content descriptor - not told here) as a
  * text; 0 if it has none. *end: where the entry ends; *ssu, *hbbtv (may be
  * NULL): set when it is that */
 static size_t
@@ -934,7 +935,10 @@ const idclass_t mpegts_service_class =
                      "signals HbbTV applications; \":a\" and the "
                      "ancillary_data_identifier (hex) behind an audio "
                      "stream with an ancillary data descriptor, 40 for "
-                     "RDS. The last PMT sets it."),
+                     "RDS; \":r\" and table ids (hex, two digits each) "
+                     "behind one with an RCS content descriptor (the "
+                     "tables of the signalling of a return channel). The "
+                     "last PMT sets it."),
       .opts     = PO_RDONLY | PO_HIDDEN | PO_EXPERT,
       .off      = offsetof(mpegts_service_t, s_pmt_streams),
     },

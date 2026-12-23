@@ -502,6 +502,8 @@ dvb_psi_parse_pmt
   uint32_t data_oui[4];/* ... of a system software update: whose receivers it is for */
   int data_ouis, q, e;
   int hbbtv;           /* it signals HbbTV applications (an AIT) */
+  uint8_t rcs_tables[8];/* the tables an RCS content descriptor names ... */
+  int rcs_ntables;     /* ... how many, -1 no such descriptor */
 
   listed[0] = '\0';
   version = (ptr[2] >> 1) & 0x1f;
@@ -570,6 +572,7 @@ dvb_psi_parse_pmt
     data_id = -1;
     data_ouis = 0;
     hbbtv = 0;
+    rcs_ntables = -1;
 
     ptr += 5;
     len -= 5;
@@ -798,6 +801,14 @@ dvb_psi_parse_pmt
             hbbtv = 1;
         break;
 
+      case DVB_DESC_RCS_CONTENT:
+        /* the tables it carries if it is a stream of the signalling of a
+         * return channel (what the tag means there only) */
+        rcs_ntables = 0;
+        for (q = 0; q < dlen && rcs_ntables < (int)ARRAY_SIZE(rcs_tables); q++)
+          rcs_tables[rcs_ntables++] = ptr[q];
+        break;
+
       default:
         break;
       }
@@ -819,6 +830,14 @@ dvb_psi_parse_pmt
     if (listed_es && ancillary_data >= 0 && listed_len + 5 < sizeof(listed))
       listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":a%02x",
                              ancillary_data);
+    /* (":r" and the ids of the tables, two hex digits each, behind one with
+     * an RCS content descriptor) */
+    if (listed_es && rcs_ntables >= 0 && listed_len + 3 + 2 * rcs_ntables < sizeof(listed)) {
+      listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, ":r");
+      for (q = 0; q < rcs_ntables; q++)
+        listed_len += snprintf(listed + listed_len, sizeof(listed) - listed_len, "%02x",
+                               rcs_tables[q]);
+    }
 
     /* private sections of HbbTV applications: the PMT says so (an
      * application signalling descriptor that names them), or an AIT of
