@@ -1488,10 +1488,25 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
   char *p, *saveptr = NULL;
   mpegts_apids_t pids;
   mpegts_service_t *ms;
-  int res = HTTP_STATUS_SERVICE, i;
+  muxer_config_t *mc;
+  int res = HTTP_STATUS_SERVICE, i, program = 0, program_pmt = 0;
 
   if(http_access_verify(hc, ACCESS_ADVANCED_STREAMING))
     return http_noaccess_code(hc);
+
+  /* program: the stream is cut down to this programme of the mux - its
+   * PAT names it alone, its SDT and EIT tell of it alone (the PIDs are
+   * the caller's to list with "pids"; all else goes out as it came) */
+  if ((str = http_arg_get(&hc->hc_req_args, "program"))) {
+    program = atoi(str);
+    LIST_FOREACH(ms, &mm->mm_services, s_dvb_mux_link)
+      if (program > 0 && service_id16(ms) == program)
+        break;
+    if (ms)
+      program_pmt = ms->s_components.set_pmt_pid;
+    if (program_pmt <= 0 || program_pmt >= 0x1fff)
+      return HTTP_STATUS_BAD_REQUEST;
+  }
 
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
@@ -1527,6 +1542,15 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
   }
 
   if (!profile_chain_raw_open(&prch, mm, qsize, 1)) {
+
+    if (program_pmt && prch.prch_muxer) {
+      mc = &prch.prch_muxer->m_config;
+      mc->u.pass.m_rewrite_pat = 1;
+      mc->u.pass.m_rewrite_sdt = 1;
+      mc->u.pass.m_rewrite_eit = 1;
+      mc->u.pass.m_raw_sid     = program;
+      mc->u.pass.m_raw_pmt_pid = program_pmt;
+    }
 
     s = subscription_create_from_mux(&prch, NULL, weight ?: 10, "HTTP",
                                      prch.prch_flags |
@@ -1833,6 +1857,29 @@ stop_udp_stream(http_connection_t *hc, const char *remain, void *opaque) {
 }
 
 /**
+ * The arguments of a stream its playlist hands on to the URL: the profile,
+ * and of a raw stream of a mux its PIDs and its programme (digits and
+ * commas, or "all"). Returns what starts the next argument.
+ */
+static const char *
+page_playlist_args(http_connection_t *hc, htsbuf_queue_t *hq)
+{
+  static const char *names[] = { "profile", "pids", "program" };
+  const char *delim = "?", *v;
+  int i;
+
+  for (i = 0; i < ARRAY_SIZE(names); i++) {
+    if ((v = http_arg_get(&hc->hc_req_args, names[i])) == NULL || *v == '\0')
+      continue;
+    if (i > 0 && strcmp(v, "all") && v[strspn(v, "0123456789,")] != '\0')
+      continue;
+    htsbuf_qprintf(hq, "%s%s=%s", delim, names[i], v);
+    delim = "&";
+  }
+  return delim;
+}
+
+/**
  * Generate a xspf playlist
  * http://en.wikipedia.org/wiki/XML_Shareable_Playlist_Format
  */
@@ -1841,7 +1888,7 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
 {
   htsbuf_queue_t *hq = &hc->hc_reply;
   char buf[80], hostpath[512];
-  const char *title, *profile, *ticket, *image, *delim = "?";
+  const char *title, *ticket, *image, *delim;
 
   if ((title = http_arg_get(&hc->hc_req_args, "title")) == NULL)
     title = "TVHeadend Stream";
@@ -1853,11 +1900,7 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
      <track>\r\n\
        <title>%s</title>\r\n\
        <location>%s/%s", title, hostpath, remain);
-  profile = http_arg_get(&hc->hc_req_args, "profile");
-  if (profile) {
-    htsbuf_qprintf(hq, "?profile=%s", profile);
-    delim = "&";
-  }
+  delim = page_playlist_args(hc, hq);
   switch (urlauth) {
   case URLAUTH_TICKET:
     ticket = http_arg_get(&hc->hc_req_args, "ticket");
@@ -1905,7 +1948,7 @@ page_m3u(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
 {
   htsbuf_queue_t *hq = &hc->hc_reply;
   char buf[80], hostpath[512];
-  const char *title, *profile, *ticket, *delim = "?";
+  const char *title, *ticket, *delim;
 
   if ((title = http_arg_get(&hc->hc_req_args, "title")) == NULL)
     title = "TVHeadend Stream";
@@ -1914,11 +1957,7 @@ page_m3u(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
 #EXTM3U\r\n\
 #EXTINF:-1,%s\r\n\
 %s/%s", title, hostpath, remain);
-  profile = http_arg_get(&hc->hc_req_args, "profile");
-  if (profile) {
-    htsbuf_qprintf(hq, "?profile=%s", profile);
-    delim = "&";
-  }
+  delim = page_playlist_args(hc, hq);
   switch (urlauth) {
   case URLAUTH_TICKET:
     ticket = http_arg_get(&hc->hc_req_args, "ticket");
