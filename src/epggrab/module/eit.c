@@ -1130,7 +1130,7 @@ static int _eit_process_event
        * one of the channel is that of the default variant */
       if ((variant = channel_variant_of(ch, (service_t *)svc)) != NULL) {
         _eit_process_event_variant(mod, ch, variant, &ev, ptr0, local);
-        if (strcmp(variant, channel_variant_default(ch)))
+        if (!channel_variant_is_default(ch, (service_t *)svc))
           continue;
       }
       if (_eit_process_event_one(mod, tableid, sect, svc, ch,

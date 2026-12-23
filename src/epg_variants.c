@@ -250,6 +250,76 @@ epg_variant_event_find(channel_t *ch, const char *variant, time_t start)
   return RB_FIND(&v->events, &skel, link, epg_variant_event_cmp);
 }
 
+int
+epg_variant_has_events
+  (channel_t *ch, const char *variant, time_t start, time_t stop)
+{
+  epg_variant_t *v = epg_variant_find(ch, variant, 0);
+  const epg_variant_event_t *ev;
+
+  if (v == NULL)
+    return 0;
+  RB_FOREACH(ev, &v->events, link) {
+    if (ev->start >= stop)
+      break;
+    if (ev->stop > start)
+      return 1;
+  }
+  return 0;
+}
+
+const epg_variant_event_t *
+epg_variant_event_match
+  (channel_t *ch, const char *variant, uint16_t eid, const lang_str_t *title,
+   time_t start, time_t stop, time_t window, const epg_variant_event_t *latest)
+{
+  epg_variant_t *v = epg_variant_find(ch, variant, 0);
+  const epg_variant_event_t *ev, *best = NULL;
+  const lang_str_ele_t *t;
+  const char *s;
+  const time_t len = stop - start;
+  time_t part, most = 0;
+
+  if (v == NULL)
+    return NULL;
+  if (eid) {
+    /* An event that was moved may still be in the list at its old time as
+     * well. The event that was stored last is the current one. If that is
+     * not known, the event nearest to the given start is chosen. */
+    if (latest && latest->eid == eid &&
+        llabs((int64_t)latest->start - start) <= window)
+      return latest;
+    RB_FOREACH(ev, &v->events, link)
+      if (ev->eid == eid && llabs((int64_t)ev->start - start) <= window &&
+          (best == NULL || llabs((int64_t)ev->start - start) <
+                           llabs((int64_t)best->start - start)))
+        best = ev;
+    if (best)
+      return best;
+  }
+  /* Match by title only among the events that overlap the given time,
+   * because the same title may be shown again at another time. */
+  RB_FOREACH(ev, &v->events, link) {
+    if (ev->stop <= start)
+      continue;
+    if (ev->start >= stop)
+      break;
+    if (llabs((int64_t)ev->start - start) > window ||
+        labs((long)(ev->stop - ev->start - len)) > len / 5)
+      continue;
+    t = ev->title ? RB_FIRST(ev->title) : NULL;
+    s = t ? lang_str_get(title, t->lang) : NULL;
+    if (s == NULL || strcasecmp(s, t->str))
+      continue;
+    part = MIN(ev->stop, stop) - MAX(ev->start, start);
+    if (part > most) {
+      most = part;
+      best = ev;
+    }
+  }
+  return best;
+}
+
 void
 epg_variant_dvr_conf(channel_t *ch, htsmsg_t *conf)
 {
@@ -270,11 +340,14 @@ epg_variant_dvr_conf(channel_t *ch, htsmsg_t *conf)
  * *************************************************************************/
 
 /* Event IDs say nothing here: a broadcaster may give the same programme
- * another ID in each variant, and another programme the same */
+ * another ID in each variant, and another programme the same. The end time
+ * is compared as well, because a variant may show the same programme for
+ * longer */
 static int
 epg_variant_event_equal(const epg_variant_event_t *a, const epg_variant_event_t *b)
 {
-  return lang_str_compare(a->title, b->title) == 0 &&
+  return a->stop == b->stop &&
+         lang_str_compare(a->title, b->title) == 0 &&
          lang_str_compare(a->subtitle, b->subtitle) == 0 &&
          lang_str_compare(a->summary, b->summary) == 0 &&
          lang_str_compare(a->description, b->description) == 0;
@@ -667,14 +740,24 @@ epg_variant_renamed
   for (i = 0; i < count; i++) {
     if (v[i] == NULL)
       continue;
-    o = NULL;
-    EPG_VARIANT_FOREACH(o, ch)
-      if (o != v[i] && !strcmp(o->name, to[i]))
-        break;
-    for (j = 0; o && j < count && v[j] != o; j++);
-    if (o && j == count) {
-      /* joined a variant that keeps its name: the list of that one is it */
+    /* Look for a list that already has the new name: the list of a
+     * variant that was given this name earlier in this call, or the list
+     * of a variant that keeps its name. A list that is still waiting for
+     * its own new name does not count. */
+    for (j = 0; j < i && (v[j] == NULL || strcmp(to[j], to[i])); j++);
+    o = j < i ? v[j] : NULL;
+    if (o == NULL)
+      EPG_VARIANT_FOREACH(o, ch) {
+        if (o == v[i] || strcmp(o->name, to[i]))
+          continue;
+        for (j = 0; j < count && v[j] != o; j++);
+        if (j == count)
+          break;
+      }
+    if (o) {
+      /* The variant joins that one, whose list is kept. */
       epg_variant_destroy(v[i]);
+      v[i] = NULL;
       continue;
     }
     free(v[i]->name);

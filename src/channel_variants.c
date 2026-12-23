@@ -134,6 +134,14 @@ channel_variant_of(const channel_t *ch, const service_t *s)
   return def && !strempty(s->s_variant) ? s->s_variant : def;
 }
 
+int
+channel_variant_is_default(const channel_t *ch, const service_t *s)
+{
+  const char *def = channel_variant_default(ch);
+
+  return def == NULL || strempty(s->s_variant) || !strcmp(s->s_variant, def);
+}
+
 channel_t *
 channel_variant_channel(const service_t *s)
 {
@@ -965,7 +973,7 @@ variant_apply_left(variant_apply_t *a, channel_t *ch, int remove_empty)
   const char **from = tvh_calloc(a->left_count + 1, sizeof(*from));
   const char **to = tvh_calloc(a->left_count + 1, sizeof(*to));
   channel_t *ch2;
-  const char *variant;
+  const char *variant, *def;
   int i, j, n;
 
   for (i = 0; i < a->left_count; i++) {
@@ -983,7 +991,13 @@ variant_apply_left(variant_apply_t *a, channel_t *ch, int remove_empty)
       }
     }
     if (LIST_FIRST(&ch2->ch_services) == NULL && ch2 != ch) {
-      dvr_channel_merged(ch2, ch, variant, from, to, n);
+      /* A timer without a variant name recorded the default variant of
+       * that channel. ch_variant_active still names it, because the channel
+       * has not been refreshed since its services left, so pass the name
+       * that variant has now. A channel without variants has no default:
+       * all its services count as the same. */
+      def = channel_variant_renamed_to(ch2->ch_variant_active, from, to, n);
+      dvr_channel_merged(ch2, ch, def ?: variant, from, to, n);
       /* (not while it is recorded from) */
       if (remove_empty && !dvr_channel_in_use(ch2)) {
         channel_delete(ch2, 1);
