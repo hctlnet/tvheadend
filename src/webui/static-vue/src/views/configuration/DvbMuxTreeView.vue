@@ -221,6 +221,7 @@ import {
   isOneRow,
   isSubMux,
   MUX_FIELDS,
+  muxHead,
   muxSearchText,
   nodeAddress,
   nodeInfo,
@@ -249,6 +250,7 @@ import {
   tuningLabel,
   type DecapStage,
   type IdFormat,
+  type MuxHead,
   type MuxRow,
   type MuxTreeNode,
   type ServiceRow,
@@ -1984,11 +1986,14 @@ function openInfo(r: FlatRow) {
 const pidsVisible = ref(false)
 const pidsUuid = ref<string | null>(null)
 const pidsName = ref('')
+/* what the view is headed by: the carrier, and the way down to a sub-mux */
+const pidsHead = ref<MuxHead | null>(null)
 
 function openPids(r: FlatRow) {
   if (!r.node) return
   pidsUuid.value = r.node.row.uuid
   pidsName.value = r.node.row.name || r.node.label || ''
+  pidsHead.value = r.net ? muxHead(trees.value[r.net.uuid] ?? [], r.node.row.uuid, r.net, pidFormat.value) : null
   pidsVisible.value = true
 }
 
@@ -2997,7 +3002,7 @@ onMounted(() => {
     @close="netClassPickerVisible = false"
   />
   <ServiceStreamsDialog v-model:visible="infoVisible" :uuid="infoUuid" />
-  <MuxPidsDialog v-model:visible="pidsVisible" :uuid="pidsUuid" :name="pidsName" />
+  <MuxPidsDialog v-model:visible="pidsVisible" :uuid="pidsUuid" :name="pidsName" :head="pidsHead" />
   <ServiceMapperDialog
     v-model:visible="mapperOpen"
     :preselect="mapperPreselect"

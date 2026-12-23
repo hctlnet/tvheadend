@@ -66,6 +66,7 @@ import {
   type OpenKind,
 } from './muxInside'
 import { idText, parseNit, serviceList, serviceSummary, type NitNetwork, type NitTs } from './nit'
+import type { MuxHead } from './muxTree'
 import {
   addSections,
   eventText,
@@ -88,6 +89,9 @@ const { t, tn } = useI18n()
 const props = defineProps<{
   uuid: string | null
   name: string
+  /* what the view is headed by (the tree knows): the carrier, and the way
+   * from it down to a sub-mux; none: the name alone */
+  head?: MuxHead | null
   visible: boolean
 }>()
 const emit = defineEmits<{ 'update:visible': [value: boolean] }>()
@@ -443,7 +447,25 @@ watch(
 
 onBeforeUnmount(stopLive)
 
-const header = computed(() => (props.name ? t('PIDs of {0}', props.name) : t('PIDs')))
+/* The head: the carrier - its position, its place in the band, its symbol
+ * rate, the network its NIT names - and below it, for a sub-mux, the way
+ * down to that. The network of the mux in view is the one its NIT names
+ * now, once that has come; till then, and for the levels above it, the one
+ * the last scan kept. */
+const liveNetwork = computed(() => networks.value.find((n) => n.actual)?.name || '')
+const header = computed(() => {
+  const h = props.head
+  if (!h) return props.name || t('PIDs')
+  const network = h.way.length ? h.network : liveNetwork.value || h.network
+  return [...h.carrier, network].filter(Boolean).join(' · ')
+})
+const way = computed(() => {
+  const levels = props.head?.way ?? []
+  return levels.map((w, i) => {
+    const network = i === levels.length - 1 ? liveNetwork.value || w.network : w.network
+    return network ? `${w.text} · ${network}` : w.text
+  })
+})
 
 function nitOther(ts: NitTs): string {
   return ts.descs.map((d) => (d.text ? `${d.name}: ${d.text}` : d.name)).join('; ')
@@ -467,6 +489,9 @@ function pct(v: number): string {
     :style="{ width: '1240px', maxWidth: 'calc(100vw - 32px)', maxHeight: '90vh' }"
     :breakpoints="{ '768px': '100vw' }"
   >
+    <ol v-if="way.length" class="mux-pids__way" :aria-label="t('The way to this sub-mux')">
+      <li v-for="(w, i) in way" :key="i">{{ w }}</li>
+    </ol>
     <div v-if="state === 'checking'" class="mux-pids__muted">{{ t('Loading…') }}</div>
     <div v-else-if="state === 'confirm'" class="mux-pids__confirm">
       <p>
@@ -1024,6 +1049,24 @@ function pct(v: number): string {
 </template>
 
 <style scoped>
+/* the way to a sub-mux: a line below the title, each level after a mark */
+.mux-pids__way {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--tvh-space-2);
+  margin: 0 0 var(--tvh-space-3);
+  padding: 0;
+  list-style: none;
+  font-size: var(--tvh-text-sm);
+  color: var(--tvh-text-muted);
+}
+.mux-pids__way li::before {
+  content: '›';
+  margin-right: var(--tvh-space-2);
+}
+.mux-pids__way li:last-child {
+  color: var(--tvh-text);
+}
 .mux-pids__head {
   display: flex;
   flex-wrap: wrap;

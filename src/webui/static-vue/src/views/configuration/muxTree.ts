@@ -1267,6 +1267,57 @@ export function pathTo(nodes: MuxTreeNode[], uuid: string): string[] | null {
   return null
 }
 
+/* the nodes from the top of a tree down to the mux uuid, that one last -
+ * the levels without a mux on the way among them; null: not in the tree */
+export function nodesTo(nodes: MuxTreeNode[], uuid: string): MuxTreeNode[] | null {
+  for (const n of nodes) {
+    if (!n.virtual && n.row.uuid === uuid) return [n]
+    const below = nodesTo(n.children, uuid)
+    if (below) return [n, ...below]
+  }
+  return null
+}
+
+/* an orbital position in degrees, east positive, as the NIT view writes
+ * one: "19.2°E", "30°W"; '' none */
+export function orbitalText(deg: number | undefined): string {
+  if (deg === undefined || !Number.isFinite(deg)) return ''
+  return `${Number(Math.abs(deg).toFixed(1))}°${deg < 0 ? 'W' : 'E'}`
+}
+
+/* What a view of a mux is headed by. The carrier at the top of its tree:
+ * where that is (the orbital position of its network; a network without
+ * one by its name), its place in the band as the tree labels it
+ * ("12583.14V"; a carrier of a radio with what it is called), its symbol
+ * rate (kSym/s) - and, apart, the network its NIT named. For a sub-mux the
+ * way from the carrier down to it: each level as the tree calls it, with
+ * its type and - where the label does not say it - its address, and the
+ * network the NIT of that level named. */
+export interface MuxHead {
+  carrier: string[]
+  network: string
+  way: { text: string; network: string }[]
+}
+
+export function muxHead(
+  nodes: MuxTreeNode[],
+  uuid: string,
+  net: { name: string; orbital?: number },
+  pids: IdFormat = 'dec',
+): MuxHead | null {
+  const line = nodesTo(nodes, uuid)
+  if (!line) return null
+  const top = line[0]
+  const sr = top.row.symbolrate ? `SR ${Math.round(top.row.symbolrate / 1000)}` : ''
+  const carrier = [orbitalText(net.orbital) || net.name, top.label, top.called ?? '', sr].filter(Boolean)
+  const way = line.slice(1).map((n) => {
+    const address = nodeAddress(n, pids)
+    const more = [nodeType(n), address && !n.label.includes(address) ? address : ''].filter(Boolean).join(', ')
+    return { text: more ? `${n.label} (${more})` : n.label, network: n.row.pnetwork_name || '' }
+  })
+  return { carrier, network: top.row.pnetwork_name || '', way }
+}
+
 /* the number of muxes in the tree (not the virtual nodes) */
 export function countMuxes(nodes: MuxTreeNode[]): number {
   let n = 0

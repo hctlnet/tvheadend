@@ -464,6 +464,68 @@ describe('MuxPidsDialog', () => {
     w.unmount()
   })
 
+  it('is headed by the name of the mux where the tree told no more', async () => {
+    serve({ live: false, active: true }, [answer(1)])
+    const w = await mountDialog()
+    expect(w.find('.dialog-stub').attributes('header')).toBe('11273H')
+    expect(w.find('.mux-pids__way').exists()).toBe(false)
+    w.unmount()
+  })
+
+  /* ASTRA, network 0x85: TS 1101 on 11273.25 MHz H */
+  const ASTRA_NIT = '40f0270085c70000f00740054153545241f013044d0001f00d430b011273250192860220000200000000'
+
+  it('is headed by the carrier: its position, frequency, symbol rate and the network its NIT names', async () => {
+    serve({ live: false, active: true }, [answer(1), { ...answer(2), view: 3, gen: 1, sections: [ASTRA_NIT] }])
+    const w = mount(MuxPidsDialog, {
+      props: {
+        visible: true,
+        uuid: 'm1',
+        name: '11273H',
+        head: { carrier: ['19.2°E', '11273H', 'SR 22000'], network: 'Kept', way: [] },
+      },
+      global: { plugins: [PrimeVue], stubs: { Dialog: DIALOG_PASSTHROUGH_STUB } },
+    })
+    await flushPromises()
+    /* the network the last scan kept, till the NIT of the mux has come */
+    expect(w.find('.dialog-stub').attributes('header')).toBe('19.2°E · 11273H · SR 22000 · Kept')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(w.find('.dialog-stub').attributes('header')).toBe('19.2°E · 11273H · SR 22000 · ASTRA')
+    expect(w.find('.mux-pids__way').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('tells the way down to a sub-mux below the carrier, the network of each level its own', async () => {
+    serve({ live: false, active: true }, [answer(1), { ...answer(2), view: 3, gen: 1, sections: [ASTRA_NIT] }])
+    const w = mount(MuxPidsDialog, {
+      props: {
+        visible: true,
+        uuid: 'm1',
+        name: '12583.14V PID 8008 T2MI 4096',
+        head: {
+          carrier: ['30°W', '12583.14V', 'SR 16900'],
+          network: 'ABERTIS',
+          way: [
+            { text: 'PID 8008 (TS in a PID)', network: '' },
+            { text: 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096)', network: 'RGE2' },
+          ],
+        },
+      },
+      global: { plugins: [PrimeVue], stubs: { Dialog: DIALOG_PASSTHROUGH_STUB } },
+    })
+    await flushPromises()
+    const way = () => w.findAll('.mux-pids__way li').map((x) => x.text())
+    expect(w.find('.dialog-stub').attributes('header')).toBe('30°W · 12583.14V · SR 16900 · ABERTIS')
+    expect(way()).toEqual(['PID 8008 (TS in a PID)', 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096) · RGE2'])
+    /* the NIT in view is the one of the sub-mux: it names the last level */
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(w.find('.dialog-stub').attributes('header')).toBe('30°W · 12583.14V · SR 16900 · ABERTIS')
+    expect(way()).toEqual(['PID 8008 (TS in a PID)', 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096) · ASTRA'])
+    w.unmount()
+  })
+
   /* a mux whose PID 101 carries MPE with a DAB ensemble (find 1): the
    * server unpacks the ensemble while the page asks for it */
   function serveInside() {

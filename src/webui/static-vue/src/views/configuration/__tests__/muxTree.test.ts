@@ -18,6 +18,9 @@ import {
   serviceTypeTitle,
   levelText,
   MUX_FIELDS,
+  muxHead,
+  nodesTo,
+  orbitalText,
   scanLockText,
   scanResultText,
   caidList,
@@ -1517,5 +1520,73 @@ describe('networkGroup', () => {
     expect(networkGroup('dvb_network_sdr')).toBe('sdr')
     /* (a server without the field: all in one) */
     expect(networkGroup(undefined)).toBe('dvb')
+  })
+})
+
+describe('the head of a view of a mux', () => {
+  /* 30W 12583.14V: its service 1008 carries a TS in PID 8008, and that one
+   * a T2-MI PID with a TS of its own */
+  const rows = (): MuxRow[] => [
+    { uuid: 't', name: '12583.14V', symbolrate: 16900000, polarisation: 'V', pnetwork_name: 'ABERTIS' },
+    sub('p', 't', '12583.14V', 'pid-ts pid=8008', 'PID 8008', { parent_service: 1008, symbolrate: 16900000 }),
+    {
+      uuid: 'm',
+      name: '12583.14V PID 8008 T2MI 4096',
+      parent: 'p',
+      chain: 't2mi pid=4096 / bbf-ts',
+      parent_service: 201,
+      sub_name: 'T2MI 4096',
+      sub_type: 'TS in BBFrames',
+      symbolrate: 16900000,
+      pnetwork_name: 'RGE2',
+    },
+  ]
+  const net = { name: '30W', orbital: -30 }
+
+  it('finds the nodes from the top down to a mux', () => {
+    const tree = buildMuxTree(rows(), stageTitle)
+    expect(nodesTo(tree, 'm')?.map((n) => n.key)).toEqual(['t', 'p', 'm'])
+    expect(nodesTo(tree, 't')?.map((n) => n.key)).toEqual(['t'])
+    expect(nodesTo(tree, 'gone')).toBeNull()
+  })
+
+  it('heads a transponder by its position, its place in the band, its symbol rate and its network', () => {
+    expect(muxHead(buildMuxTree(rows(), stageTitle), 't', net)).toEqual({
+      carrier: ['30°W', '12583.14V', 'SR 16900'],
+      network: 'ABERTIS',
+      way: [],
+    })
+  })
+
+  it('heads a sub-mux by its carrier and the way down to it, each level with its type', () => {
+    expect(muxHead(buildMuxTree(rows(), stageTitle), 'm', net)).toEqual({
+      carrier: ['30°W', '12583.14V', 'SR 16900'],
+      network: 'ABERTIS',
+      way: [
+        { text: 'PID 8008 (TS piped in a PID)', network: '' },
+        { text: 'T2MI 4096 (T2-MI · TS in BBFrames, PID 4096)', network: 'RGE2' },
+      ],
+    })
+  })
+
+  it('writes the address of a level as the PIDs are written', () => {
+    const head = muxHead(buildMuxTree(rows(), stageTitle), 'p', net, 'hex')
+    expect(head?.way).toEqual([{ text: 'PID 8008 (TS piped in a PID, PID 0x1F48)', network: '' }])
+  })
+
+  it('heads a mux of a network without a position by the name of the network', () => {
+    const tree = buildMuxTree([{ uuid: 'c', name: '306MHz', symbolrate: 6900000 }], stageTitle)
+    expect(muxHead(tree, 'c', { name: 'Cable' })).toEqual({ carrier: ['Cable', '306MHz', 'SR 6900'], network: '', way: [] })
+  })
+
+  it('has none for a mux that is not in the tree', () => {
+    expect(muxHead(buildMuxTree(rows(), stageTitle), 'gone', net)).toBeNull()
+  })
+
+  it('writes an orbital position as the NIT view does', () => {
+    expect(orbitalText(19.2)).toBe('19.2°E')
+    expect(orbitalText(-30)).toBe('30°W')
+    expect(orbitalText(-0.8)).toBe('0.8°W')
+    expect(orbitalText(undefined)).toBe('')
   })
 })
