@@ -480,6 +480,18 @@ pidlive_pmt_streams ( const char *list, pidlive_es_t *out, int max )
   return n;
 }
 
+/* whether the list has a stream on the PID */
+static int
+pidlive_pmt_lists ( const pidlive_es_t *es, int n, int pid )
+{
+  int i;
+
+  for (i = 0; i < n; i++)
+    if (es[i].pid == pid)
+      return 1;
+  return 0;
+}
+
 /* the PIDs of the services of the mux: PID -> [{ service, sid, what,
  * type, rcs }]; *rcs: the PIDs of the signalling of a return channel
  * (DVB-RCS) - those with an RCS content descriptor on a mux with an RCS
@@ -512,6 +524,10 @@ pidlive_services ( mpegts_mux_t *mm, htsmsg_t **rcs, htsmsg_t *uuids )
     nes = pidlive_pmt_streams(ms->s_pmt_streams, es, PIDLIVE_ES_MAX);
     pidlive_use(pids, ms->s_components.set_pmt_pid, svc, sid, "PMT", -1, NULL);
     TAILQ_FOREACH(st, &ms->s_components.set_all, es_link) {
+      /* (the PCR on the PID of a stream the PMT lists: that stream, told
+       * below - as the PCR on the PID of a picture is not told either) */
+      if (st->es_type == SCT_PCR && pidlive_pmt_lists(es, nes, st->es_pid))
+        continue;
       if (st->es_pid > 0 && st->es_pid < 0x1fff)
         seen[st->es_pid >> 3] |= 1 << (st->es_pid & 7);
       if (st->es_type == SCT_CA) {
