@@ -7,7 +7,9 @@ import {
   insideRows,
   openStreams,
   streamUses,
+  throughText,
   type Inside,
+  type InsideThrough,
   type InsideSections,
   type Open,
 } from '../muxInside'
@@ -259,6 +261,73 @@ describe('insideRows', () => {
       '1 External MPX feed',
     ])
     expect(rows.some((r) => r.carries)).toBe(false)
+  })
+})
+
+describe('a stream looked at through the descrambler of its programme', () => {
+  const patMux = [
+    { program: 7, pid: 100 },
+    { program: 8, pid: 300 },
+  ]
+  const look = (extra: Partial<InsideThrough> = {}): InsideThrough => ({
+    sid: 7,
+    pid: 101,
+    stage: 'pid-ts',
+    title: 'TS in a PID',
+    address: 'pid=101',
+    state: 'wait',
+    finds: 0,
+    looks: 0,
+    ...extra,
+  })
+  const withLook = (th: InsideThrough, finds = false): PidLive => {
+    const cur = mux(2, { inside: inside(2) })
+    const ins = cur.inside as Inside
+    if (!finds) ins.finds = []
+    ins.through = [th]
+    return cur
+  }
+  const rowsOf = (cur: PidLive) =>
+    insideRows(pidTree(cur, null, t, undefined, patMux), insideFinds(cur, null, new Map(), t), always)
+
+  it('says what the look does while it has no find', () => {
+    expect(throughText(look(), t)).toBe('waiting for the key of programme 7')
+    expect(throughText(look({ state: 'nokey', why: 'No descrambler' }), t)).toBe(
+      'no key for programme 7, asked again in a while (No descrambler)'
+    )
+    expect(throughText(look({ state: 'failed' }), t)).toBe('programme 7 does not start')
+    expect(throughText(look({ state: 'open' }), t)).toBe('programme 7 is descrambled, looking what is in it')
+    expect(throughText(look({ state: 'open', looks: 1 }), t)).toBe(
+      'programme 7 is descrambled, no stream found in it'
+    )
+    /* (its finds tell the rest) */
+    expect(throughText(look({ state: 'open', finds: 1, looks: 1 }), t)).toBe('')
+  })
+
+  it('is a row below the PID of the stream, and opens the programme for it', () => {
+    const rows = rowsOf(withLook(look({ state: 'nokey' })))
+    expect(lines(rows).slice(0, 5)).toEqual([
+      '0 pid 0',
+      '1 Carrier',
+      '2 pid 100',
+      '2 pid 101',
+      '3  Through the descrambler',
+    ])
+    expect(rows[3]).toMatchObject({ kids: 1, open: true })
+    expect(rows[4]).toMatchObject({ kids: 0, open: false })
+    expect(rows[4].find?.find.info).toBe('no key for programme 7, asked again in a while')
+    /* (it is no stream the programme carries: nothing to tell in its row) */
+    expect(rows[1].carries).toBeUndefined()
+    expect(openStreams(rows)).toEqual([])
+  })
+
+  it('gives way to the finds of the look', () => {
+    const cur = withLook(look({ state: 'open', finds: 1, looks: 1 }), true)
+    ;(cur.inside as Inside).finds[0].via = 7
+    const rows = rowsOf(cur)
+    expect(lines(rows).some((l) => l.includes('Through the descrambler'))).toBe(false)
+    expect(rows.find((r) => r.find?.find.id === 0)?.find?.find.via).toBe(7)
+    expect(rows[1].carries).toBe('MPE')
   })
 })
 

@@ -512,6 +512,43 @@ describe('MuxPidsDialog', () => {
     w.unmount()
   })
 
+  it('tells of a stream that is looked at through the descrambler of its programme', async () => {
+    let state: 'nokey' | 'open' = 'nokey'
+    stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return {}
+      if (params.op === 'check') return { live: false, active: true }
+      if (params.op === 'stop') return {}
+      const ins = inside(1)
+      const look = { sid: 7, pid: 101, stage: 'mpe', title: 'MPE', address: 'pid=101', looks: 1 }
+      if (state === 'nokey') {
+        ins.finds = []
+        ins.through = [{ ...look, state, why: 'No descrambler', finds: 0 }]
+      } else {
+        ins.finds[0].via = 7
+        ins.through = [{ ...look, state, finds: 1 }]
+        ins.through_full = true
+      }
+      return { ...mux(1, { inside: ins }), view: 1, gen: 0 }
+    })
+    const none = await mountDialog()
+    /* no key: a row below the PID says so */
+    expect(treeLines(none)).toContain('3 Through the descrambler')
+    expect(none.find('[data-find="-2000"]').text()).toContain(
+      'no key for programme 7, asked again in a while (No descrambler)'
+    )
+    expect(none.find('[data-find="-2000"] .mux-pids__toggle').exists()).toBe(false)
+    expect(none.text()).not.toContain('More scrambled streams than the view looks into')
+    none.unmount()
+    /* the key came: the find stands there, and says how it was read */
+    state = 'open'
+    const w = await mountDialog()
+    expect(treeLines(w)).not.toContain('3 Through the descrambler')
+    expect(w.find('[data-find="0"]').text()).toContain('descrambled through programme 7')
+    /* (the server took fewer streams than there are) */
+    expect(w.text()).toContain('More scrambled streams than the view looks into')
+    w.unmount()
+  })
+
   it('unpacks a stream when its row is opened, and shows its programmes with their PIDs', async () => {
     const asked = serveInside()
     const w = await mountDialog()

@@ -918,6 +918,29 @@ mpegts_submux_chain_service ( mpegts_mux_t *parent, const char *text )
   return sid;
 }
 
+/* the first stage of the chain of a sub-mux - the one that takes what its
+ * parent gives - and the address of that stage; NULL: no sub-mux, or its
+ * chain is none for its parent */
+const decap_stage_t *
+mpegts_submux_first_stage ( const mpegts_mux_t *sub, char *address, size_t len )
+{
+  const decap_stage_t *stage[SUBMUX_CHAIN_MAX];
+  const decap_stage_t *st = NULL;
+  mpegts_mux_t *parent = mpegts_submux_parent(sub);
+  submux_chain_t c;
+  char err[160];
+
+  if (parent == NULL || !mpegts_mux_is_submux(sub))
+    return NULL;
+  submux_chain_parse(&c, sub->mm_sub_chain);
+  if (submux_chain_resolve(&c, mpegts_decap_mux_kind(parent), stage, err, sizeof(err)) == 0) {
+    st = stage[0];
+    strlcpy(address, c.sc_address[0] ?: "", len);
+  }
+  submux_chain_free(&c);
+  return st;
+}
+
 /* A sub-mux given its chain by hand - made through the API, or its chain
  * changed: as a scan has it, its PIDs are taken through the service whose
  * PMT lists them (0: as they are), the name the parent gave the old stream

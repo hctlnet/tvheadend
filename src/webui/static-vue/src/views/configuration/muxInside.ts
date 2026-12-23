@@ -8,7 +8,10 @@
  * multicast groups, a DAB ensemble in one of them. A find that is a
  * transport stream of its own is unpacked while its row is open: its PIDs
  * come as those of the mux do, with its PAT, its SDT and its programme
- * maps, and show as a tree of their own below it.
+ * maps, and show as a tree of their own below it. A stream of a scrambled
+ * programme is looked at through the descrambler of that programme: what
+ * that look does - it waits for the key, there is none - is a row below
+ * the PID until a find of it stands there.
  */
 import { rateText, type TsContent } from './blindscan'
 import {
@@ -52,6 +55,8 @@ export interface InsideFind {
   stream?: boolean
   /* told only: nothing here unpacks it */
   told?: boolean
+  /* found through the descrambler of a programme: its SID */
+  via?: number
   /* its stage did not open; too many streams are unpacked at once */
   failed?: boolean
   busy?: boolean
@@ -72,6 +77,25 @@ export interface InsideFind {
   sections?: string[]
 }
 
+/* a stream of a scrambled programme that is looked at through the
+ * descrambler of that programme (or was, and is again after a rest) */
+export interface InsideThrough {
+  sid: number
+  /* the PID of the stream (its first) */
+  pid: number
+  stage: string
+  title: string
+  address: string
+  /* the look waits for the first descrambled packet; they come; none came
+   * (no key), it is tried again after a rest; the programme did not start */
+  state: 'wait' | 'open' | 'nokey' | 'failed'
+  /* what tvheadend said of it */
+  why?: string
+  /* its finds now, and how often its probe looked and closed */
+  finds: number
+  looks: number
+}
+
 export interface Inside {
   /* the clock of the answer, microseconds */
   us: number
@@ -81,6 +105,10 @@ export interface Inside {
   /* the mux did not start for it */
   failed?: boolean
   finds: InsideFind[]
+  through?: InsideThrough[]
+  /* there are more streams to look at through a descrambler than the view
+   * takes at once */
+  through_full?: boolean
 }
 
 /* the sections the page has of the streams that are unpacked, by find,
@@ -179,6 +207,20 @@ export function findName(f: InsideFind): string {
   return (f.label && f.label !== f.address ? f.label : '') || f.name || ''
 }
 
+/* What a look through the descrambler of a programme says while no find
+ * of it shows: '' for one whose finds do. */
+export function throughText(th: InsideThrough, t: Translate): string {
+  const sid = String(th.sid)
+  const why = th.why ? ` (${th.why})` : ''
+  if (th.state === 'wait') return t('waiting for the key of programme {0}', sid)
+  if (th.state === 'nokey') return t('no key for programme {0}, asked again in a while', sid) + why
+  if (th.state === 'failed') return t('programme {0} does not start', sid) + why
+  if (th.finds) return ''
+  return th.looks
+    ? t('programme {0} is descrambled, no stream found in it', sid)
+    : t('programme {0} is descrambled, looking what is in it', sid)
+}
+
 function byLabel(a: FindNode, b: FindNode): number {
   const text = (n: FindNode) => findName(n.find) || n.find.address
   return (
@@ -222,6 +264,28 @@ export function insideFinds(
     if (up) up.kids.push(n)
     else roots.push(n)
   }
+  /* (a look through a descrambler that has nothing to show yet: a row of
+   * its own at the PID, as a find would be) */
+  ;(inside.through ?? []).forEach((th, i) => {
+    const info = throughText(th, t)
+    if (!info) return
+    roots.push({
+      find: {
+        id: -2000 - i,
+        parent: -1,
+        stage: '',
+        title: '',
+        address: `pid=${th.pid}`,
+        label: t('Through the descrambler'),
+        info,
+        out: '',
+      },
+      pid: th.pid,
+      kids: [],
+      rateText: '',
+      tree: null,
+    })
+  })
   for (const n of nodes.values()) n.kids.sort(byLabel)
   return roots.sort(byLabel)
 }
@@ -308,7 +372,7 @@ function treePids(tree: PidTree | null): Set<number> {
 
 /* what the finds are, the same ones once: "MPE, DAB (ETI-NA)" */
 function titles(finds: FindNode[]): string {
-  return [...new Set(finds.map((f) => f.find.title))].join(', ')
+  return [...new Set(finds.map((f) => f.find.title).filter(Boolean))].join(', ')
 }
 
 /* a find, and below it - open - the finds in its output; a stream has its
@@ -365,8 +429,8 @@ function place(
   const out: TreeRow[] = []
   for (const r of rows) {
     if (r.group) {
-      const carried = r.group.pids.flatMap((p) => byPid.get(p.pid) ?? [])
-      out.push(carried.length ? { ...r, carries: titles(carried) } : r)
+      const carries = titles(r.group.pids.flatMap((p) => byPid.get(p.pid) ?? []))
+      out.push(carries ? { ...r, carries } : r)
       continue
     }
     const here = r.pid && !r.pid.ref && !r.kids && !placed.has(r.pid.pid) ? byPid.get(r.pid.pid) : undefined

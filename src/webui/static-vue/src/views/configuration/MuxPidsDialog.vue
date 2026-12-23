@@ -289,6 +289,7 @@ function findInfo(r: TreeRow): string {
   if (!n) return ''
   const f = n.find
   const parts = [f.info ?? '']
+  if (f.via !== undefined) parts.push(t('descrambled through programme {0}', String(f.via)))
   if (f.told) parts.push(t('nothing here unpacks it'))
   else if (f.failed) parts.push(t('its stage does not open'))
   else if (f.busy) parts.push(t('too many streams are unpacked at once'))
@@ -534,6 +535,9 @@ function pct(v: number): string {
         <span v-if="cur?.tuner">{{ cur.tuner }}</span>
         <span v-if="noTuner && !cur?.running" class="mux-pids__warn">
           {{ t('No tuner takes the mux now: the view waits for one') }}
+        </span>
+        <span v-if="cur?.inside?.through_full" class="mux-pids__warn">
+          {{ t('More scrambled streams than the view looks into through the descrambler at once: some are not shown') }}
         </span>
         <span v-if="totals">{{ totals }}</span>
         <span v-else-if="!cur?.error" class="mux-pids__muted">{{ t('Waiting for data…') }}</span>
