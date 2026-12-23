@@ -173,6 +173,8 @@ struct linuxdvb_frontend
   uint32_t                  lfe_snr_multiplier;
   uint32_t                  lfe_grace_period;
   uint32_t                  lfe_narrow_grace;   /* Neumo: seconds a scan of a narrow carrier gets on top */
+  uint32_t                  lfe_blind_wait;     /* Neumo: seconds a blind tune of a blindscan has to lock */
+  uint32_t                  lfe_spectrum_wait;  /* Neumo: seconds the spectrum of one slice of a blindscan may take */
 
   /*
    * Neumo DVB driver support
@@ -189,6 +191,7 @@ struct linuxdvb_frontend
   int                       lfe_supports_bbframes;  /* the driver puts out the BBFrames of a transponder */
   int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
   int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
+  int64_t                   lfe_modcod_next;        /* mclk: the MODCODs read next (0: not at this tune) */
   int64_t                   lfe_card_id;            /* card_mac_address: the same for the demods of a card */
 
   /*
@@ -691,6 +694,12 @@ void linuxdvb_satconf_destroy ( linuxdvb_satconf_t *ls, int delconf );
 /* the element a mux is tuned through (the first of its network) */
 linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mux );
+
+/* the MODCODs of a carrier (Neumo driver) are read so many seconds after
+ * a tune, then every so many while it receives */
+#define LINUXDVB_MODCOD_FIRST 3
+#define LINUXDVB_MODCOD_EVERY 10
+
 int linuxdvb_satconf_get_priority
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
 
@@ -800,6 +809,22 @@ int linuxdvb_frontend_rf_input_others ( linuxdvb_frontend_t *lfe );
 /* a blindscan has the demod of the tuner, or its RF input alone */
 int linuxdvb_frontend_blindscan_busy ( linuxdvb_frontend_t *lfe );
 
+/* lfe and lfe2 are frontends of one demod (its devices are one) */
+int linuxdvb_frontend_same_demod
+  ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 );
+
+/* lfe2 listens to the cable of lfe: a tuner on its RF input (a Neumo card
+ * with several), or - tuners that have no RF input to choose - its master
+ * or slave tuner, or a slave of its master */
+int linuxdvb_frontend_shares_input
+  ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 );
+
+/* the seconds a blind tune of a blindscan has to lock on the tuner (the
+ * setting of its master for a slave); global_lock */
+#define LINUXDVB_BLIND_WAIT 6
+#define LINUXDVB_SPECTRUM_WAIT 60
+int linuxdvb_frontend_blind_wait ( linuxdvb_frontend_t *lfe );
+
 /* the tuner gives its own reservation of the RF input back (its devices
  * close, the driver frees it when the frontend thread sleeps) / opens its
  * device again for the next try */
@@ -813,6 +838,11 @@ int linuxdvb_satconf_rf_input_fits
 #if ENABLE_LINUXDVB_NEUMO
 int linuxdvb_frontend_blindscan_open ( linuxdvb_frontend_t *lfe );
 void linuxdvb_frontend_blindscan_close ( linuxdvb_frontend_t *lfe, int rf_input );
+/* the second tuner of a live view of a blindscan: gives its demod back, and
+ * what it locked to (its search has ended) */
+void linuxdvb_frontend_live_close ( linuxdvb_frontend_t *lfe );
+int linuxdvb_frontend_live_found
+  ( linuxdvb_frontend_t *lfe, char *buf, size_t len, uint32_t *sr, uint32_t *ifreq );
 
 /* where a blindscan stands in the RF path of its element, between two
  * calls of the functions below (it waits without global_lock in between);
@@ -833,6 +863,10 @@ int linuxdvb_satconf_blindscan_rotor
   ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe,
     linuxdvb_blindscan_path_t *st, int *again );
 void linuxdvb_satconf_blindscan_rotor_done ( linuxdvb_satconf_ele_t *lse );
+/* ... a live view leaves the dish where it stands (with global_lock): it
+ * begins without the move, where the dish stands is not known from then on */
+void linuxdvb_satconf_blindscan_stay ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe );
+void linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls );
 /* the RF path of a satconf element for a frequency and polarisation (RF
  * input, DiSEqC switch or Unicable command, voltage, tone) as a tune sets it
  * up, without tuning: 0 with the frequency to give the demodulator (kHz) in

@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest'
 import {
   aboveFloor,
   contentLines,
+  esn0FromAbove,
+  sweepFloor,
   rateText,
   stageFinds,
   subMuxesOf,
@@ -610,5 +612,67 @@ describe('settleTunes', () => {
     expect(tunesByNetwork.n.gone.state).toBe('unknown')
     expect(tunesByNetwork.n.done).toMatchObject({ state: 'ok', text: 'locked' })
     delete tunesByNetwork.n
+  })
+})
+
+describe('the live view', () => {
+  it('finds the peak and the 10th percentile of a sweep', async () => {
+    const { livePeak, liveP10 } = await import('../blindscan')
+    expect(livePeak([1, 2, 3], [-700, -500, -600])).toEqual({ freq: 2, level: -500 })
+    expect(livePeak([], [])).toBeNull()
+    const lv = Array.from({ length: 20 }, (_, i) => -1000 + i * 10)
+    expect(liveP10(lv)).toBe(-980)
+    expect(liveP10([])).toBeNull()
+  })
+
+  it('holds the highest level of each bucket across sweeps that move', async () => {
+    const { holdMerge } = await import('../blindscan')
+    let h = holdMerge(null, [10, 20, 30, 40], [-5, -3, -9, -1], 0, 40, 4)
+    expect(h).toEqual([-Infinity, -5, -3, -1])
+    h = holdMerge(h, [12.5, 22.5, 32.5], [-4, -7, -2], 0, 40, 4)
+    expect(h).toEqual([-Infinity, -4, -3, -1])
+    /* another number of buckets starts anew */
+    expect(holdMerge(h, [5], [-8], 0, 40, 2)).toEqual([-8, -Infinity])
+  })
+})
+
+describe('the level of a carrier in a sweep', () => {
+  it('is the mean power of the points in its band', async () => {
+    const { bandMean } = await import('../blindscan')
+    expect(bandMean([1, 2, 3], [-1000, -1000, -1000], 2, 5)).toBeCloseTo(-1000, 6)
+    /* -10 dB and -20 dB: the mean of 0.1 and 0.01 */
+    expect(bandMean([1, 2, 9], [-1000, -2000, 0], 1.5, 0.5)).toBeCloseTo(
+      1000 * Math.log10(0.055),
+      6
+    )
+    expect(bandMean([1, 2], [-1000, -1000], 10, 1)).toBeNull()
+  })
+})
+
+describe('the C/N of a carrier by the spectrum', () => {
+  it('takes the level above the floor as signal and noise over noise', () => {
+    /* 3.01 dB above: as much signal as noise, 0 dB */
+    expect(esn0FromAbove(3.0103)!).toBeCloseTo(0, 2)
+    /* 6.6 dB above (11817.7V through the BigDish, 15.12.): some 5.5 dB */
+    expect(esn0FromAbove(6.6)!).toBeCloseTo(5.53, 1)
+    /* far above: the same within a tenth */
+    expect(esn0FromAbove(20)!).toBeCloseTo(19.96, 1)
+  })
+  it('gives nothing for a carrier not above the floor', () => {
+    expect(esn0FromAbove(0)).toBeNull()
+    expect(esn0FromAbove(-1)).toBeNull()
+    expect(esn0FromAbove(null)).toBeNull()
+  })
+})
+
+describe('the floor of a sweep', () => {
+  it('is its deepest 2 MHz, each taken as power', () => {
+    const freq = [10000, 10500, 11000, 11500, 12000, 12500, 13000, 13500]
+    /* 10-12 MHz: a carrier; 12-14 MHz: half gap (-56 dB), half -50 dB - as power some -52.0 dB */
+    const level = [-4500, -4500, -4500, -4500, -5600, -5600, -5000, -5000]
+    expect(sweepFloor(freq, level)!).toBeCloseTo(-5203, -1)
+  })
+  it('gives nothing for an empty sweep', () => {
+    expect(sweepFloor([], [])).toBeNull()
   })
 })

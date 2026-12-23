@@ -19,6 +19,7 @@
 
 #include "tvheadend.h"
 #include "linuxdvb_private.h"
+#include "input/mpegts/dvb_modcod.h"
 #include "config.h"
 #include "notify.h"
 #include "atomic.h"
@@ -125,7 +126,7 @@ linuxdvb_frontend_blindscan_busy ( linuxdvb_frontend_t *lfe )
     if (lfe2->lfe_blindscan == NULL)
       continue;
     if (lfe_group(lfe, lfe2) ||
-        (lfe2->lfe_blindscan_rf && linuxdvb_frontend_same_rf_input(lfe, lfe2)))
+        (lfe2->lfe_blindscan_rf && linuxdvb_frontend_shares_input(lfe, lfe2)))
       return 1;
   }
   return 0;
@@ -525,6 +526,35 @@ const idclass_t linuxdvb_frontend_dvbs_class =
       .def.u32  = 25,
       .off      = offsetof(linuxdvb_frontend_t, lfe_narrow_grace),
     },
+    {
+      .type     = PT_U32,
+      .id       = "blind_wait",
+      .name     = N_("Time for a blind tune (seconds)"),
+      .desc     = N_("A blind tune of the blindscan page gets this many "
+                     "seconds to find its carrier: the second tuner of "
+                     "the live view tunes again when it has not locked "
+                     "by then, and the scan of a carrier a blindscan "
+                     "found waits longer by what this exceeds 6 s. "
+                     "Raise it for a tuner whose driver searches long "
+                     "(a Si2183: up to 15 s). The slave tuners of this "
+                     "tuner use its value."),
+      .opts     = PO_ADVANCED,
+      .def.u32  = LINUXDVB_BLIND_WAIT,
+      .off      = offsetof(linuxdvb_frontend_t, lfe_blind_wait),
+    },
+    {
+      .type     = PT_U32,
+      .id       = "spectrum_wait",
+      .name     = N_("Time for a spectrum (seconds)"),
+      .desc     = N_("A blindscan waits this long for the spectrum of "
+                     "one band and polarisation (of one slice through "
+                     "Unicable) before it gives up. Raise it for a "
+                     "tuner that sweeps slowly (a Si2183 takes about "
+                     "60 s for a whole band)."),
+      .opts     = PO_ADVANCED,
+      .def.u32  = LINUXDVB_SPECTRUM_WAIT,
+      .off      = offsetof(linuxdvb_frontend_t, lfe_spectrum_wait),
+    },
 #endif
     {
       .id       = "networks",
@@ -821,6 +851,9 @@ linuxdvb_frontend_rf_satconf ( linuxdvb_frontend_t *lfe )
 /* what a scan gets with a lock: the grace without the time a narrow
  * carrier is given to be found (it was found) */
 static int linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm );
+#if ENABLE_LINUXDVB_NEUMO
+static int linuxdvb_frontend_blind_extra ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm );
+#endif
 static int
 linuxdvb_frontend_get_grace_locked ( mpegts_input_t *mi, mpegts_mux_t *mm )
 {
@@ -835,6 +868,8 @@ linuxdvb_frontend_get_grace_locked ( mpegts_input_t *mi, mpegts_mux_t *mm )
       lfe2 = linuxdvb_frontend_master(lfe);
     r -= (lfe2 ?: lfe)->lfe_narrow_grace;
   }
+  /* (nor the time a blind tune of a blindscan is given longer) */
+  r -= linuxdvb_frontend_blind_extra(lfe, mm);
 #endif
   return r;
 }
@@ -868,6 +903,9 @@ linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
       lfe2 = linuxdvb_frontend_master(lfe);
     r += (lfe2 ?: lfe)->lfe_narrow_grace;
   }
+  /* a tune a blindscan asked for searches its carrier blind: the time the
+   * tuner is given for that above the usual one (a slow driver) on top */
+  r += linuxdvb_frontend_blind_extra(lfe, mm);
 #endif
   return r;
 }
@@ -893,6 +931,51 @@ linuxdvb_frontend_linked ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
 {
   return linuxdvb_frontend_slave_of(lfe, lfe2) || linuxdvb_frontend_slave_of(lfe2, lfe) ||
          (lfe->lfe_master && lfe2->lfe_master && !strcmp(lfe->lfe_master, lfe2->lfe_master));
+}
+
+int
+linuxdvb_frontend_same_demod ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
+{
+  return lfe_group(lfe, lfe2);
+}
+
+/* lfe2 listens to the cable of lfe. The RF input of a Neumo card tells it;
+ * a tuner without one (a card with one input per tuner, a pair of tuners
+ * behind one socket) shares its cable with the tuners it is linked to as
+ * master and slave */
+int
+linuxdvb_frontend_shares_input ( linuxdvb_frontend_t *lfe, linuxdvb_frontend_t *lfe2 )
+{
+  if (lfe == lfe2)
+    return 0;
+  if (linuxdvb_frontend_rf_port(lfe) || linuxdvb_frontend_rf_port(lfe2))
+    return linuxdvb_frontend_same_rf_input(lfe, lfe2);
+  return lfe->lfe_type == DVB_TYPE_S && lfe2->lfe_type == DVB_TYPE_S &&
+         linuxdvb_frontend_linked(lfe, lfe2);
+}
+
+int
+linuxdvb_frontend_blind_wait ( linuxdvb_frontend_t *lfe )
+{
+  linuxdvb_frontend_t *master = lfe->lfe_master ? linuxdvb_frontend_master(lfe) : NULL;
+  uint32_t w = (master ?: lfe)->lfe_blind_wait;
+
+  return w < 1 ? 1 : w > 600 ? 600 : (int)w;
+}
+
+/* what the scan of a tune asked for by a blindscan waits longer: the time
+ * the tuner gives a blind tune above the usual one */
+static int
+linuxdvb_frontend_blind_extra ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+{
+  int w;
+
+  if (mm == NULL || !lfe->lfe_neumo_supported || lfe->lfe_type != DVB_TYPE_S ||
+      !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) ||
+      !dvb_mux_blind_tune((dvb_mux_t *)mm))
+    return 0;
+  w = linuxdvb_frontend_blind_wait(lfe);
+  return w > LINUXDVB_BLIND_WAIT ? w - LINUXDVB_BLIND_WAIT : 0;
 }
 
 /*
@@ -1345,6 +1428,15 @@ linuxdvb_frontend_blindscan_close ( linuxdvb_frontend_t *lfe, int rf_input )
     else
       linuxdvb_frontend_close_fd(lfe, NULL);
   }
+}
+
+/* the second tuner of a live view gives its demod back (global_lock, no
+ * longer reserved): its device closes - the driver frees its reservation of
+ * the RF input as a slave - unless another frontend of the demod uses it */
+void
+linuxdvb_frontend_live_close ( linuxdvb_frontend_t *lfe )
+{
+  linuxdvb_frontend_demod_close(lfe);
 }
 #endif
 
@@ -1968,6 +2060,75 @@ linuxdvb_frontend_matype ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
 
 #if ENABLE_LINUXDVB_NEUMO
 /*
+ * The MODCODs of the carrier (Neumo driver, DVB-S/S2), to the transponder
+ * (dvb_mux_modcods_seen): of an ACM/VCM or multistream carrier the list the
+ * driver counts since the tune from the PL headers - frames it cannot
+ * decode too - (DTV_MODCOD_LIST: driver numbers, shares per mille); of one
+ * with constant coding - DVB-S, or DVB-S2 with CCM in its MATYPE - whose
+ * list stays empty, the MODCOD it locked to (DTV_MAIN_MODCOD), else that of
+ * its tuning. An empty list of another is no answer yet. Asked only while
+ * the tuner receives: during a search the driver answers when it has ended
+ */
+static void
+linuxdvb_frontend_modcods ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+{
+  struct dtv_modcod_entry entries[128];
+  struct dtv_property props[4];
+  struct dtv_properties cmdseq = { .num = 4, .props = props };
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+  uint8_t codes[128];
+  uint16_t fracs[128];
+  int i, n = 0, code, sum = 0;
+
+  if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return;
+  memset(props, 0, sizeof(props));
+  props[0].cmd = DTV_DELIVERY_SYSTEM;
+  props[1].cmd = DTV_MAIN_MODCOD;
+  props[2].cmd = DTV_MODCOD_LIST;
+  props[2].u.modcod_list.entries = entries;
+  props[2].u.modcod_list.num_entries = ARRAY_SIZE(entries);
+  props[3].cmd = DTV_MATYPE;
+  if (linuxdvb_fe_get_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &cmdseq))
+    return;
+  if (props[0].u.data != SYS_DVBS && props[0].u.data != SYS_DVBS2)
+    return;
+  for (i = 0; i < (int)props[2].u.modcod_list.num_entries && i < (int)ARRAY_SIZE(entries); i++) {
+    codes[n] = entries[i].modcod;
+    fracs[n] = entries[i].frac;
+    sum += fracs[n++];
+  }
+  /* (the driver's shares - dummy frames, code 0, among them - can add up
+   * to more than the whole: 15.12. 1024 per mille for one code; taken as
+   * shares of their sum) */
+  if (sum > 1005) {
+    tvhdebug(LS_LINUXDVB, "%s - the driver's MODCOD shares add up to %d per mille",
+             mm->mm_nicename, sum);
+    for (i = 0; i < n; i++)
+      fracs[i] = fracs[i] * 1000 / sum;
+  }
+  if (n > 0) {
+    dvb_mux_modcods_seen(mm, codes, fracs, n, 1);
+    return;
+  }
+  /* (constant coding: DVB-S, or MATYPE-1 bit 4 CCM) */
+  if (props[0].u.data == SYS_DVBS2 &&
+      ((int)props[3].u.data < 0 || props[3].u.data > 0xff || !(props[3].u.data & 0x10)))
+    return;
+  {
+    code = props[1].u.data;
+    if (code <= 0 || code > 0xff || dvb_modcod_find(code) == NULL)
+      code = dvb_modcod_of_tuning(lm->lm_tuning.dmc_fe_delsys, lm->lm_tuning.dmc_fe_modulation,
+                                  lm->lm_tuning.u.dmc_fe_qpsk.fec_inner);
+    if (code < 0)
+      return;
+    codes[n] = code;
+    fracs[n++] = 1000;
+  }
+  dvb_mux_modcods_seen(mm, codes, fracs, n, 0);
+}
+
+/*
  * Linux DVB to TVH conversion helpers for blindscan: the tables of the
  * tune (below, with linuxdvb2tvh_delsys())
  */
@@ -2286,7 +2447,7 @@ linuxdvb_frontend_monitor ( void *aux )
   uint32_t other = 0;
 #if ENABLE_LINUXDVB_NEUMO
   uint32_t other_freq = 0;
-  int again, was_held;
+  int again, was_held, searching = 0;
 #endif
   uint32_t period = MINMAX(lfe->lfe_status_period, 250, 8000);
 #if DVB_VER_ATLEAST(5,10)
@@ -2421,6 +2582,9 @@ linuxdvb_frontend_monitor ( void *aux )
     if (lfe->lfe_locked && lfe->lfe_freq > 0) {
       tvhwarn(LS_LINUXDVB, "%s - %s", buf, retune ? "retune" : "retune nodata");
       linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
+#if ENABLE_LINUXDVB_NEUMO
+      searching = 1;
+#endif
       mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
       lfe->lfe_locked = 1;
     }
@@ -2430,6 +2594,7 @@ linuxdvb_frontend_monitor ( void *aux )
     tvhdebug(LS_LINUXDVB, "%s - no lock any more (%s), searching again", buf,
              (fe_status & FE_TIMEDOUT) ? "no carrier" : "no packets");
     linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
+    searching = 1;
     mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
     lfe->lfe_locked = 1;
   }
@@ -2439,6 +2604,7 @@ linuxdvb_frontend_monitor ( void *aux )
              ((dvb_mux_t *)mmi->mmi_mux)->lm_tuning.u.dmc_fe_qpsk.symbol_rate);
     lfe->lfe_other_retry = mclk() + sec2mono(2);
     linuxdvb_frontend_tune0(lfe, mmi, lfe->lfe_freq);
+    searching = 1;
     mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, ms2mono(50));
     lfe->lfe_locked = 1;
   }
@@ -2555,10 +2721,20 @@ linuxdvb_frontend_monitor ( void *aux )
 
 
 #if ENABLE_LINUXDVB_NEUMO
-  /* (not while the tuner searches anew: the driver answers this query only
-   * when the search has ended, and the timer thread would wait for it) */
-  if (lfe->lfe_locked && status == SIGNAL_GOOD && lfe->lfe_matype_tries > 0)
-    linuxdvb_frontend_matype(lfe, mm);
+  /* (not while the tuner searches anew - the status is the one from before
+   * this tune, the driver answers these queries only when the search has
+   * ended, and the timer thread would wait for it - and not of another
+   * carrier it locked in place of that of the mux) */
+  if (lfe->lfe_locked && status == SIGNAL_GOOD && !searching && !other &&
+      !lfe->lfe_other_hold) {
+    if (lfe->lfe_matype_tries > 0)
+      linuxdvb_frontend_matype(lfe, mm);
+    /* (the MODCODs, now and then while it receives) */
+    if (lfe->lfe_modcod_next && mclk() >= lfe->lfe_modcod_next) {
+      lfe->lfe_modcod_next = mclk() + sec2mono(LINUXDVB_MODCOD_EVERY);
+      linuxdvb_frontend_modcods(lfe, mm);
+    }
+  }
 #endif
 
   tvh_mutex_lock(&mmi->tii_stats_mutex);
@@ -3213,6 +3389,35 @@ linuxdvb2tvh_fec ( int fec )
 {
   return linuxdvb2tvh("fec", fec_tbl, fec, DVB_FEC_NONE);
 }
+
+/* the second tuner of a live view has locked (linuxdvb_blindscan.c): what
+ * the demodulator found - "DVB-S2 PSK/8 3/4" into buf -, its symbol rate
+ * and its frequency at the tuner (kHz). Asked only of a demod that locked:
+ * the driver answers when its search has ended. 0, or -1 */
+int
+linuxdvb_frontend_live_found
+  ( linuxdvb_frontend_t *lfe, char *buf, size_t len, uint32_t *sr, uint32_t *ifreq )
+{
+  struct dtv_property p[5];
+  struct dtv_properties ps = { .num = 5, .props = p };
+  const char *d, *m, *f;
+
+  memset(p, 0, sizeof(p));
+  p[0].cmd = DTV_DELIVERY_SYSTEM;
+  p[1].cmd = DTV_MODULATION;
+  p[2].cmd = DTV_INNER_FEC;
+  p[3].cmd = DTV_SYMBOL_RATE;
+  p[4].cmd = DTV_FREQUENCY;
+  if (linuxdvb_fe_get_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &ps))
+    return -1;
+  d = dvb_delsys2str(linuxdvb2tvh_delsys(p[0].u.data));
+  m = dvb_qam2str(linuxdvb2tvh_modulation(p[1].u.data));
+  f = dvb_fec2str(linuxdvb2tvh_fec(p[2].u.data));
+  snprintf(buf, len, "%s %s %s", d ?: "?", m ?: "?", f ?: "?");
+  *sr = p[3].u.data;
+  *ifreq = p[4].u.data;
+  return 0;
+}
 #endif
 #endif
 
@@ -3746,8 +3951,13 @@ linuxdvb_frontend_tune1
     dvb_mux_t *lm = (dvb_mux_t *)mmi->mmi_mux;
     lm->lm_matype = -1;
     lfe->lfe_matype_tries = lfe->lfe_supports_bbframes && !lm->lm_frames ? 20 : 0;
-  } else
+    /* (the driver counts the MODCODs anew from this tune: a first look
+     * a few seconds after it) */
+    lfe->lfe_modcod_next = mclk() + sec2mono(LINUXDVB_MODCOD_FIRST);
+  } else {
     lfe->lfe_matype_tries = 0;
+    lfe->lfe_modcod_next = 0;
+  }
 #endif
 
   /* Tune */
@@ -3952,6 +4162,8 @@ linuxdvb_frontend_create
   lfe->lfe_snr_multiplier = 100;
   lfe->lfe_grace_period = 5;
   lfe->lfe_narrow_grace = 25;
+  lfe->lfe_blind_wait = LINUXDVB_BLIND_WAIT;
+  lfe->lfe_spectrum_wait = LINUXDVB_SPECTRUM_WAIT;
   lfe = (linuxdvb_frontend_t*)mpegts_input_create0((mpegts_input_t*)lfe, idc, uuid, conf);
   if (!lfe) return NULL;
 

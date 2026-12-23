@@ -20,6 +20,7 @@
 #include "tvheadend.h"
 #include "input.h"
 #include "mpegts_dvb.h"
+#include "dvb_modcod.h"
 #include "queue.h"
 #include "settings.h"
 #include "notify.h"
@@ -526,6 +527,285 @@ dvb_mux_dvbs_class_matype_get ( void *o )
   return &prop_sbuf_ptr;
 }
 
+/* ---- the MODCODs a transponder was seen with (lm_modcods) ---- */
+
+#define DVB_MUX_MODCOD_KEEP (DVB_MUX_MODCOD_DAYS * 86400)
+
+/* the MODCODs seen last longer ago than DVB_MUX_MODCOD_DAYS go: 1 when one did */
+static int
+dvb_mux_modcods_expire ( dvb_mux_t *lm, time_t now )
+{
+  int i, k = 0, gone = 0;
+
+  for (i = 0; i < lm->lm_nmodcods; i++) {
+    if (now - lm->lm_modcods[i].seen > DVB_MUX_MODCOD_KEEP) {
+      gone = 1;
+      continue;
+    }
+    lm->lm_modcods[k++] = lm->lm_modcods[i];
+  }
+  lm->lm_nmodcods = k;
+  return gone;
+}
+
+/* the carrier of the mux is another one than its MODCODs were seen on (its
+ * tuning was edited, a NIT moved it): they go */
+static void
+dvb_mux_modcods_carrier ( dvb_mux_t *lm )
+{
+  const struct dvb_mux_carrier was = lm->lm_modcods_carrier, now = {
+    .freq = lm->lm_tuning.dmc_fe_freq,
+    .sr   = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate,
+    .pol  = lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
+    .pos  = lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos
+  };
+  const uint32_t sr = MIN(was.sr, now.sr);
+
+  lm->lm_modcods_carrier = now;
+  /* (circular: the NIT's L and the H of a blindscan are one side) */
+  if (was.freq == 0 ||
+      (was.pos == now.pos &&
+       (was.pol == now.pol || dvb_polarisation_same_side(was.pol, now.pol)) &&
+       deltaU32(was.freq, now.freq) <= dvb_carrier_tolerance(sr, 250) &&
+       deltaU32(was.sr, now.sr) <= sr / 10))
+    return;
+  if (lm->lm_nmodcods)
+    tvhdebug(LS_MPEGTS, "%s - tuned to another carrier, the MODCODs seen on the old one go",
+             lm->mm_nicename);
+  lm->lm_nmodcods = 0;
+}
+
+static void
+dvb_mux_dvbs_class_changed ( idnode_t *in )
+{
+  dvb_mux_modcods_carrier((dvb_mux_t *)in);
+}
+
+void
+dvb_mux_modcods_seen
+  ( mpegts_mux_t *mm, const uint8_t *codes, const uint16_t *fracs, int n, int list )
+{
+  struct dvb_mux_modcod *e;
+  dvb_mux_t *lm;
+  time_t now = gclk();
+  int i, k, j, save;
+
+  /* (a sub-mux: the carrier is that of its transponder) */
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return;
+  lm = (dvb_mux_t *)mm;
+  dvb_mux_modcods_carrier(lm);
+  save = dvb_mux_modcods_expire(lm, now);
+  /* the tuner's list tells an ACM/VCM carrier: what was taken for one of
+   * constant coding goes; such a carrier is not taken for one of constant
+   * coding again (a list of a tune can still be empty) */
+  for (i = 0; !list && i < lm->lm_nmodcods; i++)
+    if (lm->lm_modcods[i].list) {
+      n = 0;
+      break;
+    }
+  for (i = k = 0; i < lm->lm_nmodcods; i++) {
+    if (list && !lm->lm_modcods[i].list) {
+      save = 1;
+      continue;
+    }
+    lm->lm_modcods[k++] = lm->lm_modcods[i];
+  }
+  lm->lm_nmodcods = k;
+  /* (shares are those of this tune: one it did not see has none now) */
+  for (k = 0; n > 0 && k < lm->lm_nmodcods; k++) {
+    for (i = 0; i < n && codes[i] != lm->lm_modcods[k].code; i++);
+    if (i == n && lm->lm_modcods[k].frac) {
+      if (lm->lm_modcods[k].frac >= 20)
+        save = 1;
+      lm->lm_modcods[k].frac = 0;
+    }
+  }
+  for (i = 0; i < n; i++) {
+    /* (one the table does not know - dummy frames, reserved, VL-SNR, DSS -
+     * says nothing of what the carrier needs) */
+    if (dvb_modcod_find(codes[i]) == NULL)
+      continue;
+    for (k = 0; k < lm->lm_nmodcods && lm->lm_modcods[k].code != codes[i]; k++);
+    if (k == lm->lm_nmodcods) {
+      /* a new one (all places taken: the one seen longest ago makes room) */
+      if (k == DVB_MUX_MODCODS) {
+        for (k = 0, j = 1; j < lm->lm_nmodcods; j++)
+          if (lm->lm_modcods[j].seen < lm->lm_modcods[k].seen)
+            k = j;
+      } else {
+        lm->lm_nmodcods++;
+      }
+      lm->lm_modcods[k].code = codes[i];
+      lm->lm_modcods[k].frac = 0;
+      tvhdebug(LS_MPEGTS, "%s - MODCOD %s seen (%d.%d %%%s)", mm->mm_nicename,
+               dvb_modcod_find(codes[i])->name, fracs[i] / 10, fracs[i] % 10,
+               list ? "" : ", constant coding");
+      save = 1;
+    } else if (abs((int)lm->lm_modcods[k].frac - (int)fracs[i]) >= 20) {
+      save = 1;
+    }
+    e = &lm->lm_modcods[k];
+    e->list = list;
+    e->frac = fracs[i];
+    e->seen = now;
+  }
+  /* written when that changed (a new one, a share 2 % off), else now and
+   * then - not every few seconds - so that the time seen keeps up */
+  if (save || now - lm->lm_modcods_saved >= 6 * 3600) {
+    lm->lm_modcods_saved = now;
+    idnode_changed(&mm->mm_id);
+  }
+}
+
+int
+dvb_mux_cn_need ( const dvb_mux_t *lm, int *from_tuning )
+{
+  const dvb_modcod_t *mc;
+  time_t now = gclk();
+  int i, need = INT_MIN;
+
+  if (from_tuning)
+    *from_tuning = 0;
+  for (i = 0; i < lm->lm_nmodcods; i++)
+    if (now - lm->lm_modcods[i].seen <= DVB_MUX_MODCOD_KEEP &&
+        (mc = dvb_modcod_find(lm->lm_modcods[i].code)) != NULL && mc->need > need)
+      need = mc->need;
+  /* (none seen - the mux never locked: its tuning tells the MODCOD, of an
+   * ACM/VCM carrier only a nominal one) */
+  if (need == INT_MIN &&
+      (mc = dvb_modcod_find(dvb_modcod_of_tuning(lm->lm_tuning.dmc_fe_delsys,
+                                                 lm->lm_tuning.dmc_fe_modulation,
+                                                 lm->lm_tuning.u.dmc_fe_qpsk.fec_inner))) != NULL) {
+    need = mc->need;
+    if (from_tuning)
+      *from_tuning = 1;
+  }
+  return need;
+}
+
+/* the worst MODCOD kept (the one that needs the most C/N), NULL none */
+static const dvb_modcod_t *
+dvb_mux_modcod_worst ( const dvb_mux_t *lm )
+{
+  const dvb_modcod_t *mc, *worst = NULL;
+  int i;
+
+  for (i = 0; i < lm->lm_nmodcods; i++)
+    if ((mc = dvb_modcod_find(lm->lm_modcods[i].code)) != NULL &&
+        (worst == NULL || mc->need > worst->need))
+      worst = mc;
+  return worst;
+}
+
+/* saved as "<code hex>:<per mille>:<time seen>:<l list, c constant coding>"
+ * separated by blanks */
+static const void *
+dvb_mux_dvbs_class_modcods_seen_get ( void *o )
+{
+  const dvb_mux_t *lm = o;
+  size_t l = 0;
+  int i;
+
+  prop_sbuf[0] = '\0';
+  for (i = 0; i < lm->lm_nmodcods && l < PROP_SBUF_LEN; i++)
+    tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%02X:%u:%"PRId64":%c", i ? " " : "",
+                 lm->lm_modcods[i].code, lm->lm_modcods[i].frac, (int64_t)lm->lm_modcods[i].seen,
+                 lm->lm_modcods[i].list ? 'l' : 'c');
+  return &prop_sbuf_ptr;
+}
+
+static int
+dvb_mux_dvbs_class_modcods_seen_set ( void *o, const void *v )
+{
+  dvb_mux_t *lm = o;
+  const char *s = v;
+  unsigned code, frac;
+  int64_t seen;
+  char src;
+  int n = 0, used;
+
+  lm->lm_nmodcods = 0;
+  while (s && n < DVB_MUX_MODCODS &&
+         sscanf(s, " %x:%u:%"SCNd64":%c%n", &code, &frac, &seen, &src, &used) == 4) {
+    if (code < 0x100 && frac <= 1000 && dvb_modcod_find(code)) {
+      lm->lm_modcods[n].code = code;
+      lm->lm_modcods[n].list = src == 'l';
+      lm->lm_modcods[n].frac = frac;
+      lm->lm_modcods[n].seen = seen;
+      n++;
+    }
+    s += used;
+  }
+  lm->lm_nmodcods = n;
+  dvb_mux_modcods_expire(lm, gclk());
+  return 1;
+}
+
+/* the MODCODs kept, the largest share at the last tune first: "QPSK 1/2
+ * 74.0 %, 8PSK 3/5 2.1 %", then those a later tune did not see, with the
+ * date they were seen: "32APSK 3/4 (12.12.)" */
+static const void *
+dvb_mux_dvbs_class_modcods_get ( void *o )
+{
+  const dvb_mux_t *lm = o;
+  int order[DVB_MUX_MODCODS], i, j, t;
+  time_t now = gclk();
+  size_t l = 0;
+  char date[16];
+  struct tm tm;
+
+  for (i = 0; i < lm->lm_nmodcods; i++)
+    order[i] = i;
+  for (i = 1; i < lm->lm_nmodcods; i++)
+    for (j = i; j > 0 && lm->lm_modcods[order[j]].frac > lm->lm_modcods[order[j - 1]].frac; j--) {
+      t = order[j]; order[j] = order[j - 1]; order[j - 1] = t;
+    }
+  prop_sbuf[0] = '\0';
+  for (i = 0; i < lm->lm_nmodcods && l < PROP_SBUF_LEN; i++) {
+    const struct dvb_mux_modcod *e = &lm->lm_modcods[order[i]];
+    const dvb_modcod_t *mc = dvb_modcod_find(e->code);
+    date[0] = '\0';
+    if (e->frac == 0 && localtime_r(&e->seen, &tm)) {
+      if (now - e->seen > 86400)
+        strftime(date, sizeof(date), " (%d.%m.)", &tm);
+      else
+        strftime(date, sizeof(date), " (%H:%M)", &tm);
+    }
+    if (e->frac)
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%s %u.%u %%", i ? ", " : "",
+                   mc ? mc->name : "?", e->frac / 10, e->frac % 10);
+    else
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%s%s", i ? ", " : "", mc ? mc->name : "?", date);
+  }
+  return &prop_sbuf_ptr;
+}
+
+static const void *
+dvb_mux_dvbs_class_modcod_worst_get ( void *o )
+{
+  const dvb_modcod_t *mc = dvb_mux_modcod_worst(o);
+
+  strlcpy(prop_sbuf, mc ? mc->name : "", PROP_SBUF_LEN);
+  return &prop_sbuf_ptr;
+}
+
+/* dB; 0: none known (no MODCOD of the table needs exactly 0.00 dB). A
+ * sub-mux that is not tuned itself (one taken out of the BBFrames or a
+ * stream of its transponder): the MODCODs its frames come in are those of
+ * its transponder, and its tuning is none to go by */
+static const void *
+dvb_mux_dvbs_class_cn_need_get ( void *o )
+{
+  static double need;
+  int n = dvb_mux_own_tune((mpegts_mux_t *)o) ? dvb_mux_cn_need(o, NULL) : INT_MIN;
+
+  need = n == INT_MIN ? 0 : n / 100.0;
+  return &need;
+}
+
 /* tuned for its BBFrames: what is shown and saved is what holds - not what
  * a scan tries until the frames confirmed it (lm_frames_trial) */
 static const void *
@@ -606,6 +886,7 @@ const idclass_t dvb_mux_dvbs_class =
   .ic_super      = &dvb_mux_class,
   .ic_class      = "dvb_mux_dvbs",
   .ic_caption    = N_("DVB-S multiplex"),
+  .ic_changed    = dvb_mux_dvbs_class_changed,
   .ic_properties = (const property_t[]){
     {
       MUX_PROP_STR("delsys", N_("Delivery system"), dvbs, delsys, "DVB-S"),
@@ -700,6 +981,52 @@ const idclass_t dvb_mux_dvbs_class =
                      "for its BBFrames by it."),
       .get      = dvb_mux_dvbs_class_matype_get,
       .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
+    },
+    {
+      .type     = PT_STR,
+      .id       = "modcods",
+      .name     = N_("MODCODs"),
+      .desc     = N_("The modulations and code rates seen on the "
+                     "transponder in the last 30 days, with their share of "
+                     "the frames when each was seen last (a date: not seen "
+                     "for a day). An ACM/VCM carrier: the list of the "
+                     "tuner (Neumo driver), also of frames it could not "
+                     "decode; others: the one the tuner locked to."),
+      .get      = dvb_mux_dvbs_class_modcods_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
+    },
+    {
+      .type     = PT_STR,
+      .id       = "modcod_worst",
+      .name     = N_("Worst MODCOD"),
+      .desc     = N_("Of the MODCODs seen in the last 30 days the one that "
+                     "needs the most C/N."),
+      .get      = dvb_mux_dvbs_class_modcod_worst_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
+    },
+    {
+      .type     = PT_DBL,
+      .id       = "cn_need",
+      .name     = N_("C/N needed"),
+      .desc     = N_("The C/N (Es/N0, dB) the worst MODCOD needs to be "
+                     "received quasi error free, by the ETSI tables, before "
+                     "any margin of the tuner: APSK through the non-linear "
+                     "amplifier of a satellite. None seen yet (the mux never "
+                     "locked): that of the MODCOD of its tuning. 0: none "
+                     "known, and for a sub-mux that is not tuned itself (its "
+                     "transponder tells it)."),
+      .get      = dvb_mux_dvbs_class_cn_need_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
+    },
+    {
+      .type     = PT_STR,
+      .id       = "modcods_seen",
+      .name     = N_("MODCODs seen (saved)"),
+      .desc     = N_("The MODCODs as they are saved: number, share in per "
+                     "mille, time seen."),
+      .get      = dvb_mux_dvbs_class_modcods_seen_get,
+      .set      = dvb_mux_dvbs_class_modcods_seen_set,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_HIDDEN
     },
     {
       .type     = PT_TIME,
@@ -1862,6 +2189,8 @@ dvb_mux_create0
       /* Update the satellite position for the mux setting */
       lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos = ln->mn_satpos;
     }
+    /* (the MODCODs loaded are of the carrier that is loaded) */
+    dvb_mux_modcods_carrier(lm);
   }
 
   return lm;

@@ -24,6 +24,8 @@ import {
   orbitalText,
   scanLockText,
   scanResultText,
+  cnNeedText,
+  cnNeedTitle,
   caidList,
   containsMatch,
   countMuxes,
@@ -805,6 +807,15 @@ describe('how a mux was received at its last scan', () => {
     expect(scanResultText({ uuid: 'a', scan_result: 1, scan_lock: 2 })).toBe('OK')
     expect(scanResultText({ uuid: 'a', scan_result: 3, scan_lock: 2 })).toBe('OK (partial)')
     expect(scanResultText({ uuid: 'a' })).toBe('')
+  })
+
+  it('shows the C/N a satellite mux needs, nothing where no MODCOD was seen', () => {
+    expect(cnNeedText({ cn_need: 7.91 })).toBe('≥ 7.9 dB')
+    expect(cnNeedText({ cn_need: 0 })).toBe('')
+    expect(cnNeedText({})).toBe('')
+    /* where it comes from: the MODCODs seen, else the tuning */
+    expect(cnNeedTitle({ cn_need: 12.93, modcod_worst: '16APSK 4/5' })).toContain('16APSK 4/5, the worst MODCOD')
+    expect(cnNeedTitle({ cn_need: 12.93, modulation: '16APSK', fec: '4/5' })).toContain('by the tuning, 16APSK 4/5')
   })
 
   it('says whether the receiver locked, nothing where none told', () => {

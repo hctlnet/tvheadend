@@ -102,6 +102,11 @@ export interface MuxRow {
    * puts there: the ensemble id of a DAB ensemble as its transport stream id */
   tsid?: number
   onid?: number
+  /* a satellite mux: the C/N (dB) it needs - its worst MODCOD of the last
+   * 30 days, none seen: the MODCOD of its tuning (0 none known) - and that
+   * MODCOD */
+  cn_need?: number
+  modcod_worst?: string
   [key: string]: unknown
 }
 
@@ -117,6 +122,8 @@ export const MUX_FIELDS = [
   'scan_lock', 'scan_signal_scale', 'scan_snr_scale',
   /* (what an IPTV mux is known by) */
   'iptv_muxname', 'iptv_respawn',
+  /* (the C/N a satellite mux needs) */
+  'cn_need', 'modcod_worst',
 ].join(',')
 
 /* a stage of the server (`api/decap/stage/list`): what it takes and gives
@@ -724,6 +731,22 @@ export const SCAN_LOCK_YES = 2
 export function scanResultText(row: MuxRow): string {
   if (row.scan_result === SCAN_RESULT_FAIL && row.scan_lock === SCAN_LOCK_YES) return t('LOCKED')
   return scanResultName(row.scan_result)
+}
+
+/* the C/N a satellite mux needs, after its provider: "≥ 7.9 dB"; '' none
+ * seen (no MODCOD yet) */
+export function cnNeedText(row: Pick<MuxRow, 'cn_need'>): string {
+  return typeof row.cn_need === 'number' && row.cn_need !== 0 ? `≥ ${row.cn_need.toFixed(1)} dB` : ''
+}
+
+/* (none seen - the mux never locked: the server takes the MODCOD of its
+ * tuning) */
+export function cnNeedTitle(row: Pick<MuxRow, 'cn_need' | 'modcod_worst' | 'modulation' | 'fec'>): string {
+  if (row.modcod_worst)
+    return t('C/N needed by {0}, the worst MODCOD of the last 30 days (ETSI, no margin)', row.modcod_worst)
+  if (row.modulation && row.fec)
+    return t('C/N needed by the tuning, {0} {1}: no MODCOD seen yet (ETSI, no margin)', row.modulation, row.fec)
+  return t('C/N needed (ETSI, no margin)')
 }
 
 /* whether the receiver of a mux locked while its last scan ran; '' not told */

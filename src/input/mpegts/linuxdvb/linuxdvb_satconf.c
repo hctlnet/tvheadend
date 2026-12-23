@@ -1656,6 +1656,37 @@ linuxdvb_satconf_blindscan_rotor_done ( linuxdvb_satconf_ele_t *lse )
     lse->lse_rotor->ld_post(lse->lse_rotor, lse->lse_parent, lse);
 }
 
+/* where the dish of the satconf stands is not known: the next tune through
+ * a rotor sends it to its position (an external command finds it there,
+ * or drives it back) */
+void
+linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls )
+{
+  ls->ls_last_orbital_pos = 0;
+  ls->ls_last_rotor_slot = 0;
+  ls->ls_last_queued_pos = 0;
+  ls->ls_last_queued_slot = 0;
+  ls->ls_rotor_arrival = 0;
+}
+
+/*
+ * The live view of a blindscan (linuxdvb_blindscan_live) leaves the dish
+ * where it stands: it is moved by hand meanwhile, past the satconf. It
+ * begins as a blindscan does, without the move (linuxdvb_satconf_
+ * blindscan_rotor): a wait a stopped mux left ends, an external command
+ * that has not answered is not waited for - and from then on where the
+ * dish stands is not known. With global_lock
+ */
+void
+linuxdvb_satconf_blindscan_stay ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe )
+{
+  linuxdvb_satconf_t *ls = lse->lse_parent;
+
+  linuxdvb_rotor_extcmd_cancel(ls);
+  linuxdvb_satconf_end_wait(ls, lfe);
+  linuxdvb_satconf_rotor_unknown(ls);
+}
+
 /*
  * The RF path for a blindscan: as linuxdvb_satconf_ele_tune() sets it up for
  * a mux of this frequency and polarisation, but without a mux and without

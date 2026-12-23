@@ -1044,6 +1044,8 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
     "enabled", "tsid_zero", "pmt_06_ac3", "eit_tsid_nocheck", "prebuffer",
     "ecm_prefetch", "tuning_ok", "tuning_ok_key", "tuning_ok_src",
     "tuning_failed_first", "tuning_failed",
+    /* the MODCODs seen are those of the parent's carrier */
+    "modcods_seen",
   };
   mpegts_network_t *mn = parent->mm_network;
   mpegts_mux_t *sub;

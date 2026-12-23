@@ -146,20 +146,33 @@ export function muxWidth(sr: number): number {
  * side of the LNB as here (dvb_polarisation_same_side()): a change of one
  * belongs into the other */
 export function muxOfCarrier(c: BlindscanCarrier, pol: Pol, muxes: GraphMux[]): GraphMux | null {
-  let best: GraphMux | null = null
-  let bestD = Infinity
+  return muxesOfCarrier(c, pol, muxes)[0] ?? null
+}
+
+/* all the transponders a carrier is by that rule, the nearest one first:
+ * a network may have one twice (as a NIT describes it too, or the same
+ * carrier of a satellite close by, one of them ignored) */
+export function muxesOfCarrier(c: BlindscanCarrier, pol: Pol, muxes: GraphMux[]): GraphMux[] {
+  const out: { m: GraphMux; d: number }[] = []
   for (const m of muxes) {
     if (m.pol !== pol) continue
     const d = Math.abs(m.freq - c.freq)
     const sr = c.sr > 0 && (!m.sr || c.sr < m.sr) ? c.sr : m.sr
     const least = sr > 0 && sr < 1000000 ? sr / 1000 : 1000
     const tol = Math.max(least, muxWidth(sr) / 2)
-    if (d <= tol && d < bestD) {
-      best = m
-      bestD = d
-    }
+    if (d <= tol) out.push({ m, d })
   }
-  return best
+  return out.sort((a, b) => a.d - b.d).map((x) => x.m)
+}
+
+/* what is at an x of a lane, the rectangle on top - the last one drawn -
+ * first (some pixels beside a narrow one count) */
+export function hitLane<R extends { lane: number; x: number; w: number }>(
+  rects: R[],
+  lane: number,
+  px: number
+): R[] {
+  return rects.filter((r) => r.lane === lane && px >= r.x - 2 && px <= r.x + r.w + 2).reverse()
 }
 
 /* linear between the points (xp ascending), the values at the ends beyond */
@@ -764,4 +777,126 @@ export function stageFinds(rows: MuxRow[], uuid: string, t: Translate): StageFin
     found(r, depth)
   }
   return out
+}
+
+/* ---- the live view (BlindscanLive, mpegts/network/blindscan_live) ---- */
+
+/* what the second tuner of a live view has: state off, waiting (the RF
+ * input is not set up yet), searching, locked, lost, failed; C/N 0.01 dB
+ * and level 0.01 dBm; what it locked to */
+export interface LiveLock {
+  tuner?: string
+  state?: string
+  freq?: number
+  sr?: number
+  cnr?: number
+  level?: number
+  found?: string
+  found_sr?: number
+  found_freq?: number
+  error?: string
+}
+
+/* a message of a live view: a sweep of its window (kHz, levels 0.01 dB of
+ * the driver's scale), or its end (state done, failed,
+ * cancelled, with why) */
+export interface LiveSweep {
+  uuid: string
+  /* the run it is of (the answer to the start has it) */
+  run?: number
+  state: string
+  frontend?: string
+  center?: number
+  span?: number
+  pol?: string
+  ms?: number
+  freq?: number[]
+  level?: number[]
+  lock?: LiveLock
+  error?: string
+}
+
+/* the highest level of a sweep and where it is */
+export function livePeak(freq: number[], level: number[]): { freq: number; level: number } | null {
+  let at = -1
+  for (let i = 0; i < level.length; i++) if (at < 0 || level[i] > level[at]) at = i
+  return at < 0 ? null : { freq: freq[at], level: level[at] }
+}
+
+/* the 10th percentile of the levels: the noise of a window wider than the
+ * carrier in it */
+export function liveP10(level: number[]): number | null {
+  if (!level.length) return null
+  const s = [...level].sort((a, b) => a - b)
+  return s[Math.floor(s.length / 10)]
+}
+
+/* max hold: the highest level of each bucket of the window (lo to hi, kHz)
+ * that any sweep had - the sweeps' points move by a step, the buckets stay.
+ * A bucket no sweep reached is -Infinity */
+export function holdMerge(
+  hold: number[] | null,
+  freq: number[],
+  level: number[],
+  lo: number,
+  hi: number,
+  buckets: number
+): number[] {
+  const out =
+    hold && hold.length === buckets ? [...hold] : new Array<number>(buckets).fill(-Infinity)
+  if (!(hi > lo) || buckets <= 0) return out
+  const width = (hi - lo) / buckets
+  for (let i = 0; i < freq.length; i++) {
+    if (freq[i] < lo || freq[i] > hi) continue
+    const b = Math.min(buckets - 1, Math.floor((freq[i] - lo) / width))
+    if (level[i] > out[b]) out[b] = level[i]
+  }
+  return out
+}
+
+/* The C/N (Es/N0, dB) a carrier has by the spectrum: its level above the
+ * noise floor (dB) is that of signal and noise over noise in its band - the
+ * band of a carrier is flat over its symbol rate, so the signal over the
+ * noise there is Es/N0. No lock needed; it is as good as the floor (one
+ * between carriers holds their skirts: it comes out too low then). null:
+ * nothing above the floor */
+export function esn0FromAbove(aboveDb: number | null): number | null {
+  if (aboveDb === null || !(aboveDb > 0.05)) return null
+  return 10 * Math.log10(Math.pow(10, aboveDb / 10) - 1)
+}
+
+/* the noise floor of a sweep (0.01 dB): its deepest stretch of bin kHz,
+ * each stretch its mean taken as power - the floor as the sweep sees it now
+ * (between carriers: no lower than there); null for a sweep without one */
+export function sweepFloor(freq: number[], level: number[], bin = 2000): number | null {
+  if (!freq.length || freq.length !== level.length) return null
+  const lo = freq[0]
+  const sums = new Map<number, { sum: number; n: number }>()
+  for (let i = 0; i < freq.length; i++) {
+    const b = Math.floor((freq[i] - lo) / bin)
+    const e = sums.get(b) ?? { sum: 0, n: 0 }
+    e.sum += Math.pow(10, level[i] / 1000)
+    e.n++
+    sums.set(b, e)
+  }
+  let min: number | null = null
+  for (const e of sums.values()) {
+    const v = 1000 * Math.log10(e.sum / e.n)
+    if (min === null || v < min) min = v
+  }
+  return min
+}
+
+/* the mean level (0.01 dB) of the points within half (kHz) of f0, taken as
+ * power: the level of a carrier, steadier than its highest point; null
+ * where the sweep has none there */
+export function bandMean(freq: number[], level: number[], f0: number, half: number): number | null {
+  let sum = 0
+  let n = 0
+  for (let i = 0; i < freq.length; i++) {
+    if (Math.abs(freq[i] - f0) > half) continue
+    sum += Math.pow(10, level[i] / 1000)
+    n++
+  }
+  return n ? 1000 * Math.log10(sum / n) : null
 }

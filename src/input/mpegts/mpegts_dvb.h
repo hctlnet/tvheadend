@@ -47,6 +47,11 @@ typedef struct dvb_network
 /* the PID the Neumo driver puts the BBFrames of a transponder in */
 #define DVB_BBFRAMES_PID 0x10e
 
+/* the MODCODs a transponder keeps (lm_modcods), and for how long after
+ * they were seen last */
+#define DVB_MUX_MODCODS     24
+#define DVB_MUX_MODCOD_DAYS 30
+
 typedef struct dvb_mux
 {
   mpegts_mux_t;
@@ -147,6 +152,33 @@ typedef struct dvb_mux
   mtimer_t  lm_twin_timer;
 
   /*
+   * DVB-S2/S: the MODCODs seen on the transponder (dvb_modcod.c), each
+   * with its share of the frames (per mille) at the tune that saw it last
+   * - 0 once a later tune did not see it - and the time; from the list of
+   * the tuner (an ACM/VCM or multistream carrier, list 1), else the MODCOD
+   * a carrier of constant coding locked to. Kept DVB_MUX_MODCOD_DAYS days
+   * after they were last seen; the worst of them tells the C/N the
+   * transponder needs (dvb_mux_cn_need). A sub-mux's go to its transponder
+   */
+  struct dvb_mux_modcod {
+    uint8_t  code;
+    uint8_t  list;
+    uint16_t frac;
+    time_t   seen;
+  }         lm_modcods[DVB_MUX_MODCODS];
+  int       lm_nmodcods;
+  time_t    lm_modcods_saved;   /* (when they were last written) */
+  /* the carrier they were seen on (freq 0: not known yet) - a mux tuned to
+   * another one says nothing of it (dvb_mux_modcods_carrier). Not saved:
+   * what is loaded belongs to the tuning it is loaded with */
+  struct dvb_mux_carrier {
+    uint32_t freq;
+    uint32_t sr;
+    int      pol;
+    int      pos;
+  }         lm_modcods_carrier;
+
+  /*
    * Frequencies for Mapping
    */
   uint32_t mm_dvb_satip_dvbt_freq;
@@ -177,6 +209,16 @@ static inline int dvb_mux_blind_gone ( const dvb_mux_t *lm )
  * looks, this is not the last word - unless the mux goes (1: it does) */
 int dvb_mux_blindscan_done ( dvb_mux_t *lm, int result, htsmsg_t *content, int probing );
 
+/* MODCODs the tuner saw on mm (a sub-mux: on its transponder) since the
+ * tune: their driver numbers and shares of the frames (per mille) - list:
+ * the tuner's list of an ACM/VCM carrier, else the one MODCOD of a
+ * carrier of constant coding; merged into those the transponder keeps.
+ * And the C/N it needs: that of its worst MODCOD (0.01 dB, Es/N0 before a
+ * margin of our own); none seen yet (it never locked): that of the MODCOD of
+ * its tuning, *from_tuning set (NULL: not told); INT_MIN when neither */
+void       dvb_mux_modcods_seen
+  ( mpegts_mux_t *mm, const uint8_t *codes, const uint16_t *fracs, int n, int list );
+int        dvb_mux_cn_need ( const dvb_mux_t *lm, int *from_tuning );
 uint32_t   dvb_mux_tuning_key ( const dvb_mux_conf_t *dmc );
 void       dvb_mux_tuning_confirmed ( dvb_mux_t *lm, int src );
 void       dvb_mux_tuning_failed ( dvb_mux_t *lm );

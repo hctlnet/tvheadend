@@ -234,6 +234,8 @@ import {
   scanPending,
   scanQueued,
   scanResultText,
+  cnNeedText,
+  cnNeedTitle,
   SCAN_RESULT_FAIL,
   SCAN_STATE_ACTIVE,
   SCAN_STATE_IPEND,
@@ -2715,6 +2717,10 @@ onMounted(() => {
                 <!-- after the tuning of a transponder, after the name of a sub-mux -->
                 <span v-if="r.node.row.pnetwork_name" class="mux-tree__provider">
                   {{ r.node.row.pnetwork_name }}
+                </span>
+                <!-- the C/N a satellite mux needs (its worst MODCOD), after its provider -->
+                <span v-if="cnNeedText(r.node.row)" class="mux-tree__provider" :title="cnNeedTitle(r.node.row)">
+                  {{ r.node.row.pnetwork_name ? '· ' : '' }}{{ cnNeedText(r.node.row) }}
                 </span>
                 <!-- what it carries, by the last scan of its parent (the cell cuts it, the title has it) -->
                 <span v-if="nodeInfo(r.node)" class="mux-tree__tuning mux-tree__info" :title="infoTitle(r.node)">
