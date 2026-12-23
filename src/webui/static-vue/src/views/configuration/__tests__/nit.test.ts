@@ -3,7 +3,7 @@
  * Copyright (C) 2026 L-S-D
  */
 import { describe, expect, it } from 'vitest'
-import { dvbText, parseNit, serviceList, serviceSummary } from '../nit'
+import { dvbText, latinText, parseNit, plainText, serviceList, serviceSummary } from '../nit'
 
 const desc = (tag: number, body: number[]) => [tag, body.length, ...body]
 const text = (s: string) => [...s].map((c) => c.charCodeAt(0))
@@ -65,6 +65,45 @@ describe('dvbText', () => {
     expect(dvbText(new Uint8Array([0x05, 0xfd]))).toBe('ı')
     expect(dvbText(new Uint8Array([0x10, 0x00, 0x02, 0xb3]))).toBe('ł')
     expect(dvbText(new Uint8Array([0x15, 0xc3, 0x96, 0x31]))).toBe('Ö1')
+  })
+  it('takes the control characters out of a text, in every table', () => {
+    /* a line break, an escape sequence, a tab and a DEL in a name */
+    const bytes = [0x41, 0x0a, 0x42, 0x0d, 0x1b, 0x5b, 0x33, 0x31, 0x6d, 0x09, 0x43, 0x7f, 0x00]
+    expect(dvbText(new Uint8Array(bytes))).toBe('A B [31m C')
+    expect(dvbText(new Uint8Array([0x05, ...bytes]))).toBe('A B [31m C')
+    expect(dvbText(new Uint8Array([0x15, ...bytes]))).toBe('A B [31m C')
+    /* UTF-8: a C1 control (U+0085), and the override of the writing direction (U+202E) */
+    expect(dvbText(new Uint8Array([0x15, 0x41, 0xc2, 0x85, 0x42]))).toBe('AB')
+    expect(dvbText(new Uint8Array([0x15, 0xe2, 0x80, 0xae, 0x41, 0x42]))).toBe('AB')
+    /* (a table the browser does not know falls back to ISO/IEC 6937) */
+    expect(dvbText(new Uint8Array([0x10, 0x00, 0x63, 0x41, 0x0a, 0x42]))).toBe('A B')
+  })
+  it('reads nothing past a text that is cut short', () => {
+    expect(dvbText(new Uint8Array([]))).toBe('')
+    expect(dvbText(new Uint8Array([0x10]))).toBe('')
+    expect(dvbText(new Uint8Array([0x10, 0x00]))).toBe('')
+    expect(dvbText(new Uint8Array([0x15]))).toBe('')
+    expect(dvbText(new Uint8Array([0xc8]))).toBe('')
+    expect(dvbText(new Uint8Array([0x1f]))).toBe('[0 bytes of encoding ?]')
+  })
+})
+
+describe('plainText', () => {
+  it('keeps what can be read, and letters of any script', () => {
+    expect(plainText('  Das Erste HD  ')).toBe('Das Erste HD')
+    expect(plainText('Ö1 Ελληνικά العربية 中文 \u{1F4FA}')).toBe(
+      'Ö1 Ελληνικά العربية 中文 \u{1F4FA}'
+    )
+  })
+  it('reads a line break of any kind as a space, and drops the other control characters', () => {
+    expect(plainText('A\nB\r\nC\tD\u2028E\u2029F')).toBe('A B  C D E F')
+    expect(plainText('A\u0000B\u001bC\u007fD\u0085E\u009fF')).toBe('ABCDEF')
+    expect(plainText('\u202eevil\u202c \u2066x\u2069')).toBe('evil x')
+  })
+  it('reads bytes that are characters each', () => {
+    expect(latinText(new Uint8Array([0x64, 0x65, 0x75]))).toBe('deu')
+    expect(latinText(new Uint8Array([0x64, 0x0a, 0x75, 0x9b]))).toBe('d u')
+    expect(latinText(new Uint8Array([]))).toBe('')
   })
 })
 
@@ -190,5 +229,46 @@ describe('parseNit', () => {
 
   it('ignores what is no NIT', () => {
     expect(parseNit(['42f0', 'zz', ''])).toEqual([])
+  })
+
+  it('takes the control characters out of the names and of a URI', () => {
+    const n = parseNit([
+      section(
+        0x40,
+        1,
+        [
+          ...desc(0x40, text('AST\nRA\u001b')),
+          ...desc(0x7f, [0x13, 0x03, 11, ...text('dvb://1\r\n.2')]),
+          ...desc(0x5b, [...text('d\nu'), 3, ...text('A\tB')]),
+        ],
+        []
+      ),
+    ])[0]
+    expect(n.name).toBe('AST RA')
+    expect(n.descs.map((d) => d.text)).toEqual(['DVB-I (0x03): dvb://1  .2', 'd u: A B'])
+  })
+
+  it('reads a section that is cut short as far as it goes, and none that tells more than it has', () => {
+    const whole = section(
+      0x40,
+      0x85,
+      [...desc(0x40, text('ASTRA'))],
+      [
+        { tsid: 1101, onid: 1, descs: SAT },
+        { tsid: 1102, onid: 1, descs: SAT },
+      ]
+    )
+    /* cut at every byte: no exception, never more than the section has */
+    for (let n = 0; n <= whole.length; n += 2) {
+      const nets = parseNit([whole.slice(0, n)])
+      expect(nets.length <= 1).toBe(true)
+      expect((nets[0]?.ts.length ?? 0) <= 2).toBe(true)
+    }
+    /* a length of the loop of the transport streams that runs over the end */
+    const over = whole.slice(0, 2 * 17) + 'ffff' + whole.slice(2 * 19)
+    expect(parseNit([over])[0].ts.map((x) => x.tsid)).toEqual([1101, 1102])
+    /* a descriptor that says it is longer than the section */
+    const long = section(0x40, 1, [0x40, 0xff, ...text('AB')], [])
+    expect(parseNit([long])[0].name).toBe('AB')
   })
 })

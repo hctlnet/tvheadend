@@ -172,10 +172,38 @@ export function useText(u: PidUse, t: Translate): string {
   return what ? `${head} (${what})` : head
 }
 
-/* the time the rates are taken over: from was asked before cur (same
- * view, data in between), else the whole time since the start */
-function span(cur: PidLive, from: PidLive | null): { base: PidLive | null; us: number } {
-  if (from && from.us < cur.us && from.packets <= cur.packets) return { base: from, us: cur.us - from.us }
+/* whether two answers are of the same view of the server (an answer that
+ * does not tell its view counts as the same) */
+export function sameView(cur: PidLive, from: PidLive): boolean {
+  return cur.view === undefined || from.view === undefined || cur.view === from.view
+}
+
+/* the answer the rates are taken against (null: none, they are those since
+ * the start of the view) and the time they are taken over */
+export interface RateWindow {
+  base: PidLive | null
+  us: number
+}
+
+/*
+ * The window the rates of the answer cur are taken over. from was asked a
+ * few seconds before it. Where both are of the same view and packets came
+ * in between, the rates are those since from. Where both are of the same
+ * view and no packet came, the stream has stopped: every rate is zero, over
+ * the time between the two answers (the server measures the time from the
+ * first packet to the last, which stands still then). Without an answer
+ * before, or with one of another view or of a view that started again, the
+ * rates are those since the start.
+ */
+export function rateWindow(cur: PidLive, from: PidLive | null): RateWindow {
+  if (from && sameView(cur, from)) {
+    if (from.us < cur.us && from.packets <= cur.packets) return { base: from, us: cur.us - from.us }
+    if (from.us === cur.us && from.packets === cur.packets && cur.packets > 0) {
+      const asked =
+        cur.age !== undefined && from.age !== undefined ? (cur.age - from.age) * 1000 : 0
+      return { base: from, us: asked > 0 ? asked : cur.us }
+    }
+  }
   return { base: null, us: cur.us }
 }
 
@@ -183,7 +211,7 @@ function span(cur: PidLive, from: PidLive | null): { base: PidLive | null; us: n
  * since the start), what each carries, its services (emm: the EMM PIDs
  * of the CAT) */
 export function pidRows(cur: PidLive, from: PidLive | null, t: Translate, emm: EmmPids = NO_EMM): PidRow[] {
-  const { base, us } = span(cur, from)
+  const { base, us } = rateWindow(cur, from)
   const before = new Map<number, PidStat>((base?.list ?? []).map((p) => [p.pid, p]))
   const total = cur.packets - (base?.packets ?? 0)
   const rcs = new Set(cur.rcs ?? [])
@@ -207,7 +235,8 @@ export function pidRows(cur: PidLive, from: PidLive | null, t: Translate, emm: E
       if (!what.length && p.scrambled) what.push(t('scrambled'))
       const uses = cur.services?.[String(p.pid)] ?? []
       const cas = emm.get(p.pid) ?? []
-      const named = uses.map((u) => useText(u, t))
+      /* (a PMT can list a PID twice as the same thing: told once) */
+      const named = [...new Set(uses.map((u) => useText(u, t)))]
       if (cas.length) named.push(`CAT (${emmText(cas)})`)
       return {
         pid: p.pid,
@@ -234,7 +263,7 @@ export function pidRows(cur: PidLive, from: PidLive | null, t: Translate, emm: E
  * packets with errors, the PIDs, the time measured */
 export function pidTotals(cur: PidLive, from: PidLive | null, t: Translate): string {
   if (!cur.packets) return ''
-  const { base, us } = span(cur, from)
+  const { base, us } = rateWindow(cur, from)
   const n = cur.packets - (base?.packets ?? 0)
   const nulls = cur.nulls - (base?.nulls ?? 0)
   const out = [
@@ -277,7 +306,7 @@ export function pidFrames(cur: PidLive, from: PidLive | null, t: Translate): Fra
   const p = cur.list?.find((x) => x.bbframes)
   const b = p?.bbframes
   if (!p || !b) return null
-  const { base, us } = span(cur, from)
+  const { base, us } = rateWindow(cur, from)
   const was = base?.list?.find((x) => x.pid === p.pid)?.bbframes
   const since = (now: number | undefined, before: number | undefined) =>
     Math.max(0, (now ?? 0) - (before ?? 0))
@@ -310,15 +339,18 @@ export function pidFrames(cur: PidLive, from: PidLive | null, t: Translate): Fra
   }
 }
 
-/* an answer without the PID the frames are packed in: what else came, if
- * anything */
+/* An answer without what is of the driver alone: the PID the frames are
+ * packed in, and the null packets between its packets. The tuner delivers
+ * the frames in place of a transport stream, so no null packet is of the
+ * signal. What is left is what else came, if anything. */
 export function withoutFrames(live: PidLive): PidLive {
   const p = live.list?.find((x) => x.bbframes)
   if (!p) return live
   return {
     ...live,
-    list: live.list?.filter((x) => x !== p),
-    packets: Math.max(0, live.packets - p.packets),
+    list: live.list?.filter((x) => x !== p && x.pid !== NULL_PID),
+    packets: Math.max(0, live.packets - p.packets - live.nulls),
+    nulls: 0,
     pids: Math.max(0, live.pids - 1),
   }
 }
@@ -527,12 +559,16 @@ export function pidTree(
       into(bag('null', 'null'), { row, what: row.content, kind: 'null' })
       continue
     }
-    for (const u of row.uses)
-      into(bag(u.sid !== undefined ? `sid:${u.sid}` : `svc:${u.service}`, 'service', u.service, u.sid, true), {
-        row,
-        what: useWhat(u, t),
-        kind: useKind(u),
-      })
+    /* (a PMT can list a PID twice as the same thing: it is one row of its
+     * programme then, and counts in it once) */
+    const told = new Set<string>()
+    for (const u of row.uses) {
+      const key = u.sid !== undefined ? `sid:${u.sid}` : `svc:${u.service}`
+      const what = useWhat(u, t)
+      if (told.has(`${key}\n${what}`)) continue
+      told.add(`${key}\n${what}`)
+      into(bag(key, 'service', u.service, u.sid, true), { row, what, kind: useKind(u) })
+    }
     const pmtOf = strangers.get(row.pid) ?? []
     for (const g of pmtOf) into(g, { row, what: 'PMT', kind: 'data' })
     /* (a PID of the fixed tables stays what it is) */
@@ -717,10 +753,22 @@ const RAW_TABLE_PIDS = [0x00, 0x01, 0x10, 0x11, 0x12, 0x14]
  * tree (g: its group), with the tables around it - the PAT, the SDT and
  * the EIT of that stream tell of this service alone; the path for the
  * player ("stream/mux/…"), null where the group is no service of
- * tvheadend with a SID */
-export function rawServicePath(uuid: string, g: TreeGroup): string | null {
+ * tvheadend with a SID. services: what the answer says the PIDs are to
+ * the services - the stream takes every PID of the service, also one that
+ * has carried no packet since the view started (the rows of the tree are
+ * only the PIDs that have) */
+export function rawServicePath(
+  uuid: string,
+  g: TreeGroup,
+  services: Record<string, PidUse[]> = {}
+): string | null {
   if (g.type !== 'service' || g.sid === undefined || !g.known) return null
-  const pids = [...new Set([...RAW_TABLE_PIDS, ...g.pids.map((p) => p.pid)])]
+  const named = Object.entries(services)
+    .filter(([, uses]) => uses.some((u) => u.sid === g.sid))
+    .map(([pid]) => Number(pid))
+  const pids = [
+    ...new Set([...RAW_TABLE_PIDS, g.pmt, ...named, ...g.pids.map((p) => p.pid)]),
+  ].filter((pid) => Number.isInteger(pid) && pid >= 0 && pid < NULL_PID)
   pids.sort((a, b) => a - b)
   const title = encodeURIComponent(`${g.name || `SID ${g.sid}`} (raw)`)
   return `stream/mux/${uuid}?pids=${pids.join(',')}&program=${g.sid}&title=${title}`

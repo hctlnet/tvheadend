@@ -7,8 +7,10 @@ import {
   pidText,
   pidTotals,
   pidTree,
+  rateWindow,
   rawPidPath,
   rawServicePath,
+  sameView,
   treeRows,
   useText,
   withoutFrames,
@@ -156,6 +158,82 @@ describe('pidTotals', () => {
   })
 })
 
+describe('rateWindow', () => {
+  it('takes the rates since the answer before while packets come', () => {
+    const from = at(7)
+    expect(rateWindow(at(10), from)).toEqual({ base: from, us: 3e6 })
+    expect(rateWindow(at(10), null)).toEqual({ base: null, us: 10e6 })
+  })
+
+  it('goes back to the start for an answer of another view, or of a view that started again', () => {
+    expect(rateWindow({ ...at(10), view: 2 }, { ...at(7), view: 1 })).toEqual({
+      base: null,
+      us: 10e6,
+    })
+    expect(rateWindow({ ...at(2), view: 1 }, { ...at(9), view: 1 })).toEqual({
+      base: null,
+      us: 2e6,
+    })
+    expect(sameView({ ...at(1), view: 1 }, { ...at(1), view: 1 })).toBe(true)
+    expect(sameView({ ...at(1), view: 2 }, { ...at(1), view: 1 })).toBe(false)
+    /* (an answer that does not tell its view) */
+    expect(sameView(at(1), { ...at(1), view: 1 })).toBe(true)
+  })
+
+  it('takes a stream that stopped as that: no packet over the time between the two answers', () => {
+    /* the same counters 3 s later, by the clock of the answers */
+    const from = { ...at(10), view: 1, age: 10500 }
+    const cur = { ...at(10), view: 1, age: 13500 }
+    expect(rateWindow(cur, from)).toEqual({ base: from, us: 3e6 })
+    /* (a server that does not tell the age of the view: any time will do) */
+    expect(rateWindow(at(10), at(10))).toMatchObject({ us: 10e6 })
+    expect(rateWindow(at(10), at(10)).base).not.toBeNull()
+    /* (no data yet is no stream that stopped) */
+    const none: PidLive = { us: 0, packets: 0, nulls: 0, tei: 0, pids: 0, list: [] }
+    expect(rateWindow(none, none)).toEqual({ base: null, us: 0 })
+  })
+})
+
+describe('a stream that stopped', () => {
+  it('has no rate and no share on any PID, instead of the average since the start', () => {
+    const r = pidRows(at(60), at(60), t)
+    expect(r.map((x) => x.rate)).toEqual([0, 0, 0])
+    expect(r.map((x) => x.rateText)).toEqual(['0 kbit/s', '0 kbit/s', '0 kbit/s'])
+    expect(r.map((x) => x.share)).toEqual([0, 0, 0])
+    /* (what was counted since the start stays) */
+    expect(r[0].packets).toBe(600 * 60)
+  })
+
+  it('tells so in the line over the table and in the tree', () => {
+    expect(pidTotals(at(60), at(60), t)).toBe(
+      '0 kbit/s · null packets 0 % · 2 PIDs · 60 s measured'
+    )
+    const tree = pidTree(mux(60), mux(60), t)
+    expect(tree.programs.map((g) => g.rateText)).toEqual(['0 kbit/s', '0 kbit/s'])
+    expect(tree.programs.map((g) => g.share)).toEqual([0, 0])
+    expect(tree.usage).toEqual([])
+    expect(tree.max).toBe(0)
+  })
+
+  it('has no frames a second on a transponder read as BBFrames', () => {
+    const f = pidFrames(carrier(10), carrier(10), t)
+    expect(f?.line).toContain('BBFrames 0/s · data 0 kbit/s')
+    expect(f?.streams.map((x) => `${x.isi} ${x.rateText} ${x.share}`)).toEqual([
+      '12 0 kbit/s 0',
+      '13 0 kbit/s 0',
+      '20 0 kbit/s 0',
+    ])
+  })
+
+  it('does not mix the counters of two views', () => {
+    /* a view that started again and has counted more than the one before */
+    const before = { ...at(1), view: 1 }
+    const now = { ...at(3), view: 2 }
+    expect(pidRows(now, before, t)[0].rate).toBeCloseTo(600 * 1504, 0)
+    expect(pidRows(now, before, t)[0].us).toBe(3e6)
+  })
+})
+
 describe('pidText', () => {
   it('shows a PID decimal and in hex', () => {
     expect(pidText(1347)).toBe('1347 (0x0543)')
@@ -299,6 +377,43 @@ describe('pidTree', () => {
 /* a CAT (without its CRC): the EMMs of 0D95 and of 0500 (with private
  * data) on PID 0x600, those of 1830 on PID 0x601 */
 const CAT = '01b01dffffc10000' + '09040d95e600' + '09041830e601' + '09060500e600aabb'
+
+describe('a PID a programme names twice', () => {
+  /* the mux of above whose programme 10 lists PID 900 twice as the same
+   * thing, and once more as another */
+  function twice(): PidLive {
+    const cur = mux(10)
+    cur.services!['900'] = [
+      { service: 'Ten', sid: 10, what: '', type: 0x06 },
+      { service: 'Ten', sid: 10, what: '', type: 0x06 },
+      { service: 'Ten', sid: 10, what: '', type: 0x05 },
+    ]
+    return cur
+  }
+
+  it('is one row of the programme for the same thing, and counts in it once', () => {
+    const ten = pidTree(twice(), null, t).programs[0]
+    expect(ten.pids.filter((p) => p.pid === 900).map((p) => p.what)).toEqual([
+      'PES private data (0x06)',
+      'private sections (0x05)',
+    ])
+    /* 10 + 600 + 100 + 10 packets a second, and the 110 of PID 900 for
+     * each of the two things it is */
+    expect(ten.share).toBeCloseTo(94, 5)
+  })
+
+  it('has rows with keys of their own', () => {
+    const rows = treeRows(pidTree(twice(), null, t), () => true)
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length)
+  })
+
+  it('names the same use once in the flat rows', () => {
+    const row = pidRows(twice(), null, t).find((r) => r.pid === 900)!
+    expect(row.services).toBe(
+      'SID 10 Ten (PES private data (0x06)), SID 10 Ten (private sections (0x05))'
+    )
+  })
+})
 
 describe('catEmm', () => {
   it('takes the EMM PIDs of the CA descriptors, with the CA systems of each', () => {
@@ -561,6 +676,31 @@ describe('the raw streams', () => {
     expect(rawServicePath('abc', tree.other!)).toBeNull()
   })
 
+  it('of a service: also its PIDs that have carried no packet yet, as the server names them', () => {
+    const cur = mux(10)
+    /* subtitles that are silent now, the PID of another service, and one
+     * out of the range of the PIDs */
+    cur.services!['104'] = [{ service: 'Ten', sid: 10, what: 'DVBSUB deu' }]
+    cur.services!['205'] = [{ service: 'Twenty', sid: 20, what: 'TELETEXT' }]
+    cur.services!['8191'] = [{ service: 'Ten', sid: 10, what: 'PCR' }]
+    const tree = pidTree(cur, null, t)
+    expect(tree.programs[0].pids.map((p) => p.pid)).toEqual([100, 101, 102, 103])
+    expect(rawServicePath('abc', tree.programs[0], cur.services)).toBe(
+      'stream/mux/abc?pids=0,1,16,17,18,20,100,101,102,103,104&program=10&title=Ten%20(raw)'
+    )
+  })
+
+  it('of a service: the PID of its PMT as the PAT names it, also without a packet on it', () => {
+    const cur = mux(10)
+    cur.list = cur.list!.filter((p) => p.pid !== 100)
+    delete cur.services!['100']
+    const tree = pidTree(cur, null, t, undefined, [{ program: 10, pid: 100 }])
+    expect(tree.programs[0].pids.map((p) => p.pid)).toEqual([101, 102, 103])
+    expect(rawServicePath('abc', tree.programs[0], cur.services)).toBe(
+      'stream/mux/abc?pids=0,1,16,17,18,20,100,101,102,103&program=10&title=Ten%20(raw)'
+    )
+  })
+
   it('of a PID: that one alone', () => {
     expect(rawPidPath('abc', 257)).toBe('stream/mux/abc?pids=257&title=PID%20257')
   })
@@ -636,6 +776,41 @@ describe('a transponder read as BBFrames', () => {
     expect(withoutFrames(more)).toMatchObject({ packets: 100, pids: 1 })
     expect(pidTree(withoutFrames(more), null, t).other?.pids.map((p) => p.pid)).toEqual([300])
     expect(withoutFrames(at(10))).toEqual(at(10))
+  })
+
+  it('leaves the null packets between the frames out of the tree too, not out of the list of the PIDs', () => {
+    /* 8000 null packets a second between those of the frames */
+    const padded = (secs: number) => {
+      const cur = carrier(secs)
+      cur.nulls = 8000 * secs
+      cur.packets += cur.nulls
+      return cur
+    }
+    expect(withoutFrames(padded(10))).toMatchObject({ packets: 0, nulls: 0, list: [] })
+    for (const from of [null, withoutFrames(padded(7))])
+      expect(pidTree(withoutFrames(padded(10)), from, t)).toMatchObject({
+        programs: [],
+        other: null,
+        nulls: null,
+        usage: [],
+      })
+    /* (what else came is told of what else came alone) */
+    const more = padded(10)
+    more.list?.push({ pid: 300, packets: 100, es: 'h264' })
+    more.packets += 100
+    expect(withoutFrames(more)).toMatchObject({ packets: 100, nulls: 0 })
+    expect(pidTree(withoutFrames(more), null, t)).toMatchObject({
+      nulls: null,
+      usage: [{ kind: 'video', share: 100 }],
+    })
+    /* the list of the PIDs has them as they come */
+    expect(pidRows(padded(10), null, t).map((r) => `${r.pid} ${r.share.toFixed(0)}`)).toEqual([
+      '270 90',
+      '8191 10',
+    ])
+    expect(pidFrames(padded(10), padded(7), t)?.line).toBe(
+      pidFrames(carrier(10), carrier(7), t)?.line
+    )
   })
 })
 

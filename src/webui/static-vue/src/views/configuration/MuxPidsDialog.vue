@@ -25,15 +25,13 @@
  * below the PID that carries them; one that is a transport stream of its
  * own is unpacked while its row is open, and shows its own tree there.
  */
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Dialog from 'primevue/dialog'
 import DataTable from 'primevue/datatable'
 import Column from 'primevue/column'
 import Button from 'primevue/button'
 import { Binary, ChevronDown, ChevronRight, Download, Layers, Lock, Play } from 'lucide-vue-next'
-import { apiCall } from '@/api/client'
 import { useI18n } from '@/composables/useI18n'
-import { apiErrorMessage } from '@/utils/apiErrorMessage'
 import {
   catEmm,
   pidRows,
@@ -46,9 +44,7 @@ import {
   pidFrames,
   withoutFrames,
   type KindShare,
-  type PidCheck,
   type PidKind,
-  type PidLive,
   type PidRow,
   type PidTree,
   type TreeGroup,
@@ -56,26 +52,25 @@ import {
   type Frames,
 } from './muxPids'
 import {
-  addInside,
   CAPTURE_SECS,
   captureName,
   capturePath,
+  cutRows,
   findName,
   frameFinds,
   framesName,
   framesPath,
   insideFinds,
   insideRows,
+  isFindKey,
   openStreams,
   type FindNode,
   type InsideFind,
-  type InsideSections,
   type OpenKind,
 } from './muxInside'
 import { idText, parseNit, serviceList, serviceSummary, type NitNetwork, type NitTs } from './nit'
 import type { HeadIds, MuxHead } from './muxTree'
 import {
-  addSections,
   eventText,
   muxTime,
   offsetsText,
@@ -88,8 +83,8 @@ import {
   utcText,
   type EitService,
   type SdtService,
-  type Sections,
 } from './siTables'
+import { usePidLive } from './usePidLive'
 import { serverUrl } from '@/utils/base'
 import { openPlay } from '@/utils/playUrl'
 
@@ -110,38 +105,38 @@ const visibleProxy = computed({
   set: (v) => emit('update:visible', v),
 })
 
-/* the answers compared for the rates: about this many seconds back */
-const RATE_SPAN = 3
-
-const state = ref<'checking' | 'confirm' | 'live' | 'failed'>('checking')
-const failure = ref('')
-/* no input takes the mux now (the view waits for one) */
-const noTuner = ref(false)
-/* the user let a dish be turned for the view (the server holds every dish
- * still until it is told so) */
-const mayMove = ref(false)
-/* the last answers, the newest last */
-const answers = ref<PidLive[]>([])
-let run = 0
-let timer: ReturnType<typeof setTimeout> | null = null
-/* the mux the view runs for (it is stopped for that one) */
-let liveUuid: string | null = null
+/* The course of the view (usePidLive.ts): its state, the last answers - the
+ * newest last -, and the sections the page has of the tables of the mux
+ * and of the streams inside it that are unpacked. */
+const pidLive = usePidLive({ openStreams: shownStreams, onNewView: forgetFinds })
+const { state, failure, noTuner, mayMove, answers, sections, insideSecs, allowMove } = pidLive
 /* what the dialog shows: the PIDs by service, the PIDs flat, or a table */
 const view = ref<'tree' | 'pids' | 'nit' | 'sdt' | 'eit' | 'bat'>('tree')
-/* the sections of the tables of the mux the page has, and the view and
- * the count of the answer the last of them came with */
-const sections = shallowRef<Sections>(new Map())
-let secView = -1
-let secGen = -1
-/* ... and of the streams inside it that are unpacked, with the count of
- * the answer the last of those came with */
-const insideSecs = shallowRef<InsideSections>(new Map())
-let insideGen = -1
+
+/* The sections of some tables. Every section that comes replaces the map
+ * of them all - a TDT does every few seconds -, so the list stays the one
+ * it was while none of its tables changed: only what reads a table that
+ * changed is worked out again. */
+function tableSections(...tables: number[]) {
+  return computed<string[]>((before) => {
+    const now = sectionsOf(sections.value, ...tables)
+    if (before && before.length === now.length && before.every((h, i) => h === now[i]))
+      return before
+    return now
+  })
+}
+const patSecs = tableSections(0x00)
+const catSecs = tableSections(0x01)
+const nitSecs = tableSections(0x40, 0x41)
+const batSecs = tableSections(0x4a)
+const sdtSecs = tableSections(0x42, 0x46)
+const eitSecs = tableSections(0x4e)
+const timeSecs = tableSections(0x70, 0x73)
 
 const cur = computed(() => answers.value[answers.value.length - 1] ?? null)
 const from = computed(() => (answers.value.length > 1 ? answers.value[0] : null))
-const emm = computed(() => catEmm(sectionsOf(sections.value, 0x01)))
-const pat = computed(() => patPrograms(sectionsOf(sections.value, 0x00)))
+const emm = computed(() => catEmm(catSecs.value))
+const pat = computed(() => patPrograms(patSecs.value))
 const rows = computed<PidRow[]>(() =>
   cur.value ? pidRows(cur.value, from.value, t, emm.value) : []
 )
@@ -178,7 +173,10 @@ const FEW_SERVICES = 8
 const FEW_SUBS = 12
 const FEW_FINDS = 24
 const openMode = ref<'auto' | 'all' | 'none'>('auto')
-const turned = ref(new Set<string>())
+/* the rows opened or closed by a click: such a row stays as it was set,
+ * also when the rule for the others would show it differently later (a
+ * programme more, a find more) */
+const chosen = ref(new Map<string, boolean>())
 
 /* (a programme whose PIDs carry streams shows them, and that PID the
  * streams; a find the finds in its output where they are few; a stream is
@@ -204,23 +202,39 @@ const treeList = computed<TreeRow[]>(() =>
   insideRows(
     tree.value,
     finds.value,
-    (key, kids, kind, programs) => baseOpen(kind, kids, programs) !== turned.value.has(key),
+    (key, kids, kind, programs) => chosen.value.get(key) ?? baseOpen(kind, kids, programs),
     order.value === 'rate',
     !!frames.value
   )
 )
 
+/* The rows the tree draws (a PAT can list tens of thousands of programmes,
+ * and every row is drawn again with each answer), and how many it leaves
+ * out. */
+const shown = computed(() => cutRows(treeList.value))
+
+/* the streams the server is asked to unpack: those the tree shows open */
+function shownStreams(): number[] {
+  return openStreams(shown.value.rows)
+}
+
 function toggle(r: TreeRow) {
   if (!r.kids) return
-  const next = new Set(turned.value)
-  if (next.has(r.key)) next.delete(r.key)
-  else next.add(r.key)
-  turned.value = next
+  const next = new Map(chosen.value)
+  next.set(r.key, !r.open)
+  chosen.value = next
 }
 
 function openAll(open: boolean) {
   openMode.value = open ? 'all' : 'none'
-  turned.value = new Set()
+  chosen.value = new Map()
+}
+
+/* Another view of the server numbers its finds anew, so what was chosen
+ * for the rows of finds is forgotten: a stream is unpacked only when it is
+ * asked for in the view that runs. */
+function forgetFinds() {
+  chosen.value = new Map([...chosen.value].filter(([key]) => !isFindKey(key)))
 }
 
 /* Play: a service the usual way, or raw - its PIDs as they come with the
@@ -242,7 +256,7 @@ function playService(r: TreeRow) {
 }
 
 function playRawService(g: TreeGroup) {
-  const path = props.uuid ? rawServicePath(props.uuid, g) : null
+  const path = props.uuid ? rawServicePath(props.uuid, g, cur.value?.services) : null
   if (path) openPlay(path)
 }
 
@@ -346,21 +360,21 @@ function barWidth(share: number, scale?: number): string {
   if (share <= 0 || max <= 0) return '0'
   return `${Math.min(100, Math.max(0.5, (100 * share) / max)).toFixed(1)}%`
 }
-const networks = computed(() => parseNit(sectionsOf(sections.value, 0x40, 0x41)))
-const bouquets = computed(() => parseNit(sectionsOf(sections.value, 0x4a), [0x4a]))
+const networks = computed(() => parseNit(nitSecs.value))
+const bouquets = computed(() => parseNit(batSecs.value, [0x4a]))
 /* the networks or the bouquets, as the view shows them */
 const nets = computed<NitNetwork[]>(() => (view.value === 'bat' ? bouquets.value : networks.value))
 
 /* the SDT: the services of this transport stream, and of the others it
  * tells of when asked for */
-const sdt = computed(() => parseSdt(sectionsOf(sections.value, 0x42, 0x46)))
+const sdt = computed(() => parseSdt(sdtSecs.value))
 const sdtActual = computed(() => sdt.value.filter((s) => s.actual))
 const sdtOther = ref(false)
 const sdtRows = computed<SdtService[]>(() => (sdtOther.value ? sdt.value : sdtActual.value))
 const sdtOthers = computed(() => sdt.value.length - sdtActual.value.length)
 
 /* the EIT: what runs now and next, with the names the SDT gives */
-const eit = computed(() => parseEit(sectionsOf(sections.value, 0x4e)))
+const eit = computed(() => parseEit(eitSecs.value))
 const sdtNames = computed(
   () => new Map(sdt.value.map((s) => [`${s.onid}.${s.tsid}.${s.sid}`, s.name] as const))
 )
@@ -372,7 +386,7 @@ function eitName(e: EitService): string {
  * first few) */
 const MAX_OFFSETS = 4
 const time = computed(() => {
-  const m = muxTime(sectionsOf(sections.value, 0x70, 0x73))
+  const m = muxTime(timeSecs.value)
   if (!m) return ''
   const parts = [t('Time of the mux: {0} UTC', utcText(m.utc))]
   if (m.offsets.length) {
@@ -382,113 +396,31 @@ const time = computed(() => {
   return parts.join(' · ')
 })
 
-function clearTimer() {
-  if (timer) clearTimeout(timer)
-  timer = null
-}
-
-function stopLive() {
-  clearTimer()
-  run++
-  if (liveUuid) {
-    void apiCall('mpegts/mux/pids', { uuid: liveUuid, op: 'stop' }).catch(() => undefined)
-    liveUuid = null
-  }
-}
-
-async function poll(uuid: string, id: number) {
-  try {
-    const a = await apiCall<PidLive>('mpegts/mux/pids', {
-      uuid,
-      view: secView,
-      gen: secGen,
-      /* with the streams inside: those whose rows are open are unpacked */
-      inside: 1,
-      open: openStreams(treeList.value).join(','),
-      igen: insideGen,
-      ...(mayMove.value ? { move: 1 } : {}),
-    })
-    if (id !== run) return
-    /* (another view than the one asked with: all its sections came) */
-    if (typeof a.view === 'number' && a.view !== secView) {
-      sections.value = new Map()
-      insideSecs.value = new Map()
-      secView = a.view
-    }
-    insideSecs.value = addInside(insideSecs.value, a.inside)
-    if (a.inside) insideGen = a.inside.gen
-    if (a.sections) sections.value = addSections(sections.value, a.sections)
-    if (typeof a.gen === 'number') secGen = a.gen
-    /* no view (too many, the mux taken by another one) */
-    if (!a.list && a.error && !a.packets) {
-      state.value = 'failed'
-      failure.value = a.error
-      liveUuid = null
-      return
-    }
-    const l = [...answers.value, a]
-    answers.value = l.slice(-(RATE_SPAN + 1))
-  } catch (e) {
-    if (id !== run) return
-    state.value = 'failed'
-    failure.value = apiErrorMessage(e)
-    return
-  }
-  timer = setTimeout(() => void poll(uuid, id), 1000)
-}
-
-function start() {
-  if (!props.uuid) return
-  clearTimer()
-  const id = ++run
-  liveUuid = props.uuid
-  answers.value = []
-  sections.value = new Map()
-  secView = -1
-  secGen = -1
-  insideSecs.value = new Map()
-  insideGen = -1
-  openMode.value = 'auto'
-  turned.value = new Set()
-  state.value = 'live'
-  void poll(props.uuid, id)
-}
-
-function startMoving() {
-  mayMove.value = true
-  start()
-}
-
-async function open(uuid: string) {
-  const id = ++run
-  state.value = 'checking'
-  failure.value = ''
-  noTuner.value = false
-  mayMove.value = false
-  answers.value = []
-  try {
-    const c = await apiCall<PidCheck>('mpegts/mux/pids', { uuid, op: 'check' })
-    if (id !== run) return
-    noTuner.value = !c.live && !c.active && c.tuners === 0
-    if (c.moves_dish && !c.live && !c.active) state.value = 'confirm'
-    else start()
-  } catch (e) {
-    if (id !== run) return
-    state.value = 'failed'
-    failure.value = apiErrorMessage(e)
-  }
-}
+/* why the view does not look for streams inside the mux, '' it does (where
+ * the view itself does not run, the line that says so tells why) */
+const insideWarning = computed(() => {
+  const a = cur.value
+  if (!a || a.error) return ''
+  if (a.inside_error) return t('Cannot look for streams inside the mux: {0}', a.inside_error)
+  if (a.inside?.failed)
+    return t('Cannot look for streams inside the mux: the mux did not start for it')
+  return ''
+})
 
 watch(
   () => [props.visible, props.uuid] as const,
   ([v, uuid]) => {
-    stopLive()
-    if (v && uuid) void open(uuid)
+    pidLive.stop()
+    if (!v || !uuid) return
+    /* (the rows of a new view open by the rule again) */
+    openMode.value = 'auto'
+    chosen.value = new Map()
+    void pidLive.open(uuid)
   },
   { immediate: true }
 )
 
-onBeforeUnmount(stopLive)
+onBeforeUnmount(pidLive.stop)
 
 /* The head: the carrier - its position, its place in the band, its symbol
  * rate, the network its NIT names - and below it, for a sub-mux, the way
@@ -500,7 +432,7 @@ onBeforeUnmount(stopLive)
 const liveNetwork = computed(() => networks.value.find((n) => n.actual)?.name || '')
 const liveIds = computed(() => {
   const own = sdtActual.value[0]
-  return { onid: own?.onid, tsid: patTsid(sectionsOf(sections.value, 0x00)) ?? own?.tsid }
+  return { onid: own?.onid, tsid: patTsid(patSecs.value) ?? own?.tsid }
 })
 function idsText(ids: HeadIds, inView: boolean): string[] {
   if (ids.eid) return [t('EId {0}', ids.eid)]
@@ -562,7 +494,7 @@ function pct(v: number): string {
           )
         }}
       </p>
-      <Button size="small" :label="t('Start (the dish may turn)')" @click="startMoving" />
+      <Button size="small" :label="t('Start (the dish may turn)')" @click="allowMove" />
     </div>
     <div v-else-if="state === 'failed'" class="mux-pids__error" role="alert">{{ failure }}</div>
     <template v-else>
@@ -625,6 +557,9 @@ function pct(v: number): string {
         <span v-if="cur?.inside?.through_full" class="mux-pids__warn">
           {{ t('More scrambled streams than the view looks into through the descrambler at once: some are not shown') }}
         </span>
+        <span v-if="insideWarning" class="mux-pids__warn mux-pids__inside-warn">{{
+          insideWarning
+        }}</span>
         <span v-if="totals">{{ totals }}</span>
         <span v-else-if="!cur?.error" class="mux-pids__muted">{{ t('Waiting for data…') }}</span>
         <!-- (the frames of a transponder read as BBFrames, as the driver packs them) -->
@@ -644,7 +579,7 @@ function pct(v: number): string {
         <!-- (the view holds every dish still: a tuner would take the mux by turning one) -->
         <span v-if="cur?.dish_held && !mayMove" class="mux-pids__warn mux-pids__held">
           {{ t('No tuner takes the mux without turning a dish') }}
-          <Button size="small" :label="t('Turn the dish')" class="mux-pids__turn" @click="mayMove = true" />
+          <Button size="small" :label="t('Turn the dish')" class="mux-pids__turn" @click="allowMove" />
         </span>
         <span v-if="time" class="mux-pids__time">{{ time }}</span>
       </div>
@@ -711,7 +646,7 @@ function pct(v: number): string {
                 </tr>
               </thead>
               <tbody>
-                <template v-for="r in treeList" :key="r.key">
+                <template v-for="r in shown.rows" :key="r.key">
                   <tr
                     v-if="r.group"
                     class="mux-pids__group"
@@ -955,6 +890,9 @@ function pct(v: number): string {
                 </template>
               </tbody>
             </table>
+            <p v-if="shown.more" class="mux-pids__muted mux-pids__more">
+              {{ tn('{0} more row is not shown.', '{0} more rows are not shown.', shown.more) }}
+            </p>
           </div>
         </template>
       </div>

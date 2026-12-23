@@ -117,6 +117,36 @@ describe('parseSdt', () => {
     expect(runningText(1)).toBe('not running')
     expect(runningText(0)).toBe('')
   })
+
+  it('takes the control characters out of a name: a line break in it is none in a play link', () => {
+    const s = parseSdt([
+      sdt(0x42, 1101, 1, [{ sid: 1, name: 'One\nhttp://x/a.ts\r', provider: 'P\u001b[31m\u007f' }]),
+    ])
+    expect(s[0].name).toBe('One http://x/a.ts')
+    expect(s[0].provider).toBe('P[31m')
+  })
+
+  it('reads a section that is cut short as far as it goes', () => {
+    const whole = sdt(0x42, 1101, 1, [
+      { sid: 1, name: 'One', provider: 'Prov' },
+      { sid: 2, name: 'Two' },
+    ])
+    for (let n = 0; n <= whole.length; n += 2) {
+      const got = parseSdt([whole.slice(0, n)])
+      expect(got.length <= 2).toBe(true)
+      for (const x of got) expect(['', 'O', 'On', 'One', 'T', 'Tw', 'Two']).toContain(x.name)
+    }
+    /* the whole first service, the second without its descriptors */
+    const cut = parseSdt([whole.slice(0, whole.length - 2 * 8)])
+    expect(cut.map((x) => [x.sid, x.name])).toEqual([
+      [1, 'One'],
+      [2, ''],
+    ])
+    /* a descriptor loop that says it is longer than the section */
+    const b = whole.split('')
+    b.splice(2 * 14, 4, 'f', 'f', 'f', 'f')
+    expect(parseSdt([b.join('')]).map((x) => x.name)).toEqual(['One'])
+  })
 })
 
 describe('parseEit', () => {
@@ -134,6 +164,26 @@ describe('parseEit', () => {
     expect(e[1].next).toBeUndefined()
     expect(eventText(e[1].next, true)).toBe('')
   })
+
+  it('takes the control characters out of a title, its text and its language', () => {
+    const section = eit(10301, 1101, 1, 0, 20, 15, 90, 'Tat\nort\u0007', 'A\tcase\u007f')
+    /* (the language code of the event: "d", a line break, "u") */
+    const bad = section.replace('646575', '640a75')
+    const e = parseEit([bad])
+    expect(e[0].now).toMatchObject({ title: 'Tat ort', text: 'A case', lang: 'd u' })
+  })
+
+  it('reads a section that is cut short as far as it goes', () => {
+    const whole = eit(10301, 1101, 1, 0, 20, 15, 90, 'Tatort', 'A case')
+    for (let n = 0; n <= whole.length; n += 2) {
+      const got = parseEit([whole.slice(0, n)])
+      expect(got.length <= 1).toBe(true)
+      expect('Tatort'.startsWith(got[0]?.now?.title ?? '')).toBe(true)
+    }
+    /* the event without the end of its descriptor: its times, its title, the text as far as it came */
+    const cut = parseEit([whole.slice(0, whole.length - 2 * 3)])[0].now
+    expect(cut).toMatchObject({ id: 7, duration: 5400, title: 'Tatort', text: 'A c' })
+  })
 })
 
 describe('muxTime', () => {
@@ -150,6 +200,17 @@ describe('muxTime', () => {
     expect(offsetsText(b.offsets)).toBe('AUT +01:00')
     expect(offsetText(-210)).toBe('-03:30')
     expect(clockText(Date.UTC(2026, 11, 22, 7, 5), true)).toBe('07:05')
+  })
+
+  it('takes the control characters out of a country code, and reads a TOT that is cut short', () => {
+    expect(muxTime([tot(20, 15, 9, 'A\nT', 1)])?.offsets[0].country).toBe('A T')
+    const whole = tot(20, 15, 9, 'AUT', 1)
+    for (let n = 0; n <= whole.length; n += 2) {
+      const m = muxTime([whole.slice(0, n)])
+      expect((m?.offsets.length ?? 0) <= 1).toBe(true)
+    }
+    /* (its time is read without its descriptors) */
+    expect(utcText(muxTime([whole.slice(0, 2 * 8)])?.utc ?? 0)).toBe('2026-12-22 20:15:09')
   })
 })
 
