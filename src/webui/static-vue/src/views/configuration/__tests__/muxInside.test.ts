@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   addInside,
+  captureName,
+  capturePath,
   findName,
   frameFinds,
   insideFinds,
@@ -9,6 +11,7 @@ import {
   streamUses,
   throughText,
   type Inside,
+  type InsideFind,
   type InsideThrough,
   type InsideSections,
   type Open,
@@ -409,3 +412,40 @@ describe('the input streams of a carrier read as BBFrames', () => {
   })
 })
 
+
+describe('the capture of the IP datagrams of a find', () => {
+  const finds = inside(1).finds
+
+  it('is the chain of its stage on the mux in view, for some seconds', () => {
+    expect(capturePath('m1', finds, finds[0])).toBe('stream/mux/m1?pcap=mpe%20pid%3D101&secs=10')
+    expect(capturePath('m1', finds, finds[0], 60)).toBe('stream/mux/m1?pcap=mpe%20pid%3D101&secs=60')
+  })
+
+  it('is none of a find that gives a transport stream, or that is told only', () => {
+    expect(capturePath('m1', finds, finds[1])).toBeNull()
+    expect(capturePath('m1', finds, { ...finds[0], told: true })).toBeNull()
+  })
+
+  it('goes down through the stages above a find', () => {
+    const ts: InsideFind = { id: 5, parent: -1, stage: 'pid-ts', title: 'TS in a PID', address: 'pid=8008', out: 'TS' }
+    const gs: InsideFind = { id: 6, parent: 5, stage: 't2mi', title: 'T2-MI', address: 'pid=4096', out: 'GS' }
+    const ip: InsideFind = { id: 7, parent: 6, stage: 'gse', title: 'GSE', address: '', out: 'IP' }
+    expect(capturePath('m1', [ts, gs, ip], ip)).toBe(
+      `stream/mux/m1?pcap=${encodeURIComponent('pid-ts pid=8008 / t2mi pid=4096 / gse')}&secs=10`
+    )
+    /* (a find whose stage above is not told: no chain) */
+    expect(capturePath('m1', [ts, ip], ip)).toBeNull()
+  })
+
+  it('is none where the find, or one above it, came through the descrambler of a programme', () => {
+    expect(capturePath('m1', finds, { ...finds[0], via: 7 })).toBeNull()
+    const top: InsideFind = { id: 5, parent: -1, stage: 'pid-ts', title: 'TS in a PID', address: 'pid=8008', out: 'TS', via: 7 }
+    const ip: InsideFind = { id: 6, parent: 5, stage: 'mpe', title: 'MPE', address: 'pid=300', out: 'IP' }
+    expect(capturePath('m1', [top, ip], ip)).toBeNull()
+  })
+
+  it('names its file by the mux and the find', () => {
+    expect(captureName('11976.9H', finds[0])).toBe('11976.9H MPE PID 101.pcap')
+    expect(captureName('12092.1H D1/x', { ...finds[0], label: undefined })).toBe('12092.1H D1-x MPE pid=101.pcap')
+  })
+})

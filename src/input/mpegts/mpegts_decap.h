@@ -101,6 +101,14 @@ uint16_t mpegts_decap_service_of_pids ( mpegts_mux_t *mm, const uint16_t *pids, 
 const decap_stage_t *mpegts_submux_first_stage
   ( const mpegts_mux_t *sub, char *address, size_t len );
 
+/* A chain on what mm gives that ends with another kind than a sub-mux does
+ * (want: IP datagrams, for a capture of them - mpegts_pcap.c): its stages,
+ * each known, each takes what the one before gives, and their addresses -
+ * max of them at most. The addresses point into *copy, the caller's to
+ * free. Returns how many stages, -1 and why (mpegts_submux.c) */
+int mpegts_submux_chain_stages
+  ( mpegts_mux_t *mm, const char *text, decap_kind_t want, const decap_stage_t **stage,
+    const char **address, int max, char **copy, char *err, size_t errlen );
 /* station logos a stream sends (mpegts_logo.c): what the last stage of a
  * sub-mux has beside its stream, from the thread that feeds it */
 void mpegts_logo_side ( const tvh_uuid_t *mux, const decap_side_t *side );

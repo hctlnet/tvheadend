@@ -37,6 +37,9 @@
 #if ENABLE_MPEGTS
 #include "input.h"
 #endif
+#if ENABLE_MPEGTS && ENABLE_DECAP
+#include "input/mpegts/mpegts_pcap.h"
+#endif
 #if ENABLE_SATIP_SERVER
 #include "satip/server.h"
 #endif
@@ -1471,6 +1474,177 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
   return res;
 }
 
+#if ENABLE_MPEGTS && ENABLE_DECAP
+/*
+ * The capture of the IP datagrams of a mux: what its subscription delivers
+ * goes through the stages, the records they give to the client - until it
+ * hangs up or, with secs, for so many seconds from the start of the stream
+ * (a file that ends by itself: a browser keeps what it downloaded then).
+ * A PID of datagrams may be silent for long: no packet is no reason to end.
+ */
+static void
+http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
+                     th_subscription_t *s, mpegts_pcap_t *pc, int secs)
+{
+  streaming_queue_t *sq = &prch->prch_sq;
+  streaming_message_t *sm;
+  struct timeval tp;
+  sbuf_t out;
+  int run = 1, started = 0, grace = 20;
+  int64_t since = mclk(), looked = since, now;
+
+  tp.tv_sec  = 5;
+  tp.tv_usec = 0;
+  setsockopt(hc->hc_fd, SOL_SOCKET, SO_SNDTIMEO, &tp, sizeof(tp));
+  sbuf_init(&out);
+
+  while (!hc->hc_shutdown && run && tvheadend_is_running()) {
+    now = mclk();
+    if (started && secs > 0 && now - since >= sec2mono(secs))
+      break;
+    /* once a second: a client that hung up - a chain that gives nothing
+     * writes nothing, and would not see it -, a stream that does not start */
+    if (now - looked >= sec2mono(1)) {
+      looked = now;
+      if (tcp_socket_dead(hc->hc_fd)) {
+        tvhdebug(LS_WEBUI, "Stop the capture %s, client hung up", hc->hc_url_orig);
+        break;
+      }
+      if (!started && now - since > sec2mono(grace)) {
+        tvhwarn(LS_WEBUI, "Stop the capture %s, timeout (%d secs) waiting for the stream to start",
+                hc->hc_url_orig, grace);
+        break;
+      }
+    }
+    tvh_mutex_lock(&sq->sq_mutex);
+    sm = TAILQ_FIRST(&sq->sq_queue);
+    if (sm == NULL) {
+      tvh_cond_timedwait(&sq->sq_cond, &sq->sq_mutex, now + sec2mono(1));
+      tvh_mutex_unlock(&sq->sq_mutex);
+      continue;
+    }
+    streaming_queue_remove(sq, sm);
+    tvh_mutex_unlock(&sq->sq_mutex);
+
+    switch (sm->sm_type) {
+    case SMT_MPEGTS:
+      if (started)
+        mpegts_pcap_packets(pc, pktbuf_ptr((pktbuf_t *)sm->sm_data),
+                            pktbuf_len((pktbuf_t *)sm->sm_data), &out);
+      break;
+
+    case SMT_GRACE:
+      if (sm->sm_code > grace)
+        grace = sm->sm_code;
+      break;
+
+    case SMT_START:
+      if (!started) {
+        http_output_content(hc, MPEGTS_PCAP_MIME);
+        if (hc->hc_no_output)
+          run = 0;
+        else
+          mpegts_pcap_head(&out);
+        started = 1;
+        since = mclk();
+      }
+      break;
+
+    case SMT_STOP:
+      if (sm->sm_code != SM_CODE_SOURCE_RECONFIGURED) {
+        tvhwarn(LS_WEBUI, "Stop the capture %s, %s", hc->hc_url_orig,
+                streaming_code2txt(sm->sm_code));
+        run = 0;
+      }
+      break;
+
+    case SMT_NOSTART:
+    case SMT_EXIT:
+      tvhwarn(LS_WEBUI, "No capture %s, %s", hc->hc_url_orig, streaming_code2txt(sm->sm_code));
+      run = 0;
+      break;
+
+    default:
+      break;
+    }
+    streaming_msg_free(sm);
+
+    if (out.sb_ptr > 0) {
+      if (tvh_write(hc->hc_fd, out.sb_data, out.sb_ptr))
+        run = 0;
+      else
+        subscription_add_bytes_out(s, out.sb_ptr);
+      sbuf_reset(&out, 1024 * 1024);
+    }
+  }
+  sbuf_free(&out);
+  tvhdebug(LS_WEBUI, "The capture %s gave %"PRIu64" datagrams", hc->hc_url_orig,
+           mpegts_pcap_count(pc));
+}
+
+/*
+ * Subscribe to a mux for a capture of the IP datagrams a chain of stages
+ * gives from it ("pcap": the chain, as of a sub-mux - "mpe pid=102"), as a
+ * capture file. The PIDs are those the chain needs.
+ */
+static int
+http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const char *chain)
+{
+  th_subscription_t *s;
+  profile_chain_t prch;
+  mpegts_apids_t pids;
+  mpegts_service_t *ms;
+  mpegts_pcap_t *pc;
+  const char *str;
+  void *tcp_id;
+  char err[256] = "";
+  int res = HTTP_STATUS_SERVICE, secs = 0;
+
+  if ((str = http_arg_get(&hc->hc_req_args, "secs")))
+    secs = atoi(str);
+  if (secs < 0 || secs > 3600)
+    return HTTP_STATUS_BAD_REQUEST;
+
+  mpegts_pid_init(&pids);
+  if ((pc = mpegts_pcap_open(mm, chain, &pids, err, sizeof(err))) == NULL) {
+    tvhwarn(LS_WEBUI, "No capture %s: %s", hc->hc_url_orig, err);
+    mpegts_pid_done(&pids);
+    return HTTP_STATUS_BAD_REQUEST;
+  }
+  if ((tcp_id = http_stream_preop(hc)) == NULL) {
+    mpegts_pcap_close(pc);
+    mpegts_pid_done(&pids);
+    return HTTP_STATUS_NOT_ALLOWED;
+  }
+
+  if (!profile_chain_raw_open(&prch, mm, http_stream_arg_qsize(hc, 10000000), 0)) {
+    s = subscription_create_from_mux(&prch, NULL, weight ?: 10, "HTTP",
+                                     prch.prch_flags |
+                                     SUBSCRIPTION_STREAMING,
+                                     hc->hc_peer_ipstr, http_username(hc),
+                                     http_arg_get(&hc->hc_args, "User-Agent"),
+                                     NULL);
+    if (s) {
+      ms = (mpegts_service_t *)s->ths_service;
+      if (ms->s_update_pids(ms, &pids) == 0) {
+        tvh_mutex_unlock(&global_lock);
+        http_stream_pcap_run(hc, &prch, s, pc, secs);
+        tvh_mutex_lock(&global_lock);
+      }
+      subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
+      res = 0;
+    }
+  }
+
+  profile_chain_close(&prch);
+  http_stream_postop(tcp_id);
+  mpegts_pcap_close(pc);
+  mpegts_pid_done(&pids);
+
+  return res;
+}
+#endif
+
 /**
  * Subscribe to a mux for grabbing a raw dump
  *
@@ -1493,6 +1667,18 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
 
   if(http_access_verify(hc, ACCESS_ADVANCED_STREAMING))
     return http_noaccess_code(hc);
+
+#if ENABLE_DECAP
+  /* pcap: not the transport stream, but the IP datagrams a chain of
+   * stages gives from it, as a capture file. The chain is the caller's and
+   * opens any stage, those of plugins too: as a sub-mux made by hand, for
+   * an administrator only */
+  if ((str = http_arg_get(&hc->hc_req_args, "pcap"))) {
+    if (http_access_verify(hc, ACCESS_ADMIN))
+      return http_noaccess_code(hc);
+    return http_stream_mux_pcap(hc, mm, weight, str);
+  }
+#endif
 
   /* program: the stream is cut down to this programme of the mux - its
    * PAT names it alone, its SDT and EIT tell of it alone (the PIDs are

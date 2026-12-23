@@ -202,11 +202,11 @@ submux_chain_free ( submux_chain_t *c )
 }
 
 /* the stages of a chain, for a parent that gives this kind: each one known,
- * each takes what the one before gives, the last one gives a TS. 0, else -1
- * and why */
+ * each takes what the one before gives, the last one gives what is wanted
+ * (a TS, for a sub-mux). 0, else -1 and why */
 static int
-submux_chain_resolve ( const submux_chain_t *c, decap_kind_t kind, const decap_stage_t **stage,
-                       char *err, size_t errlen )
+submux_chain_resolve_to ( const submux_chain_t *c, decap_kind_t kind, decap_kind_t want,
+                          const decap_stage_t **stage, char *err, size_t errlen )
 {
   const decap_stage_t *st;
   int i;
@@ -231,12 +231,20 @@ submux_chain_resolve ( const submux_chain_t *c, decap_kind_t kind, const decap_s
     stage[i] = st;
     kind = st->out;
   }
-  if (kind != DECAP_TS) {
-    snprintf(err, errlen, "the chain ends with %s, not with a transport stream",
-             mpegts_decap_kind_name(kind));
+  if (kind != want) {
+    snprintf(err, errlen, "the chain ends with %s, not with %s",
+             mpegts_decap_kind_name(kind),
+             want == DECAP_TS ? "a transport stream" : mpegts_decap_kind_name(want));
     return -1;
   }
   return 0;
+}
+
+static int
+submux_chain_resolve ( const submux_chain_t *c, decap_kind_t kind, const decap_stage_t **stage,
+                       char *err, size_t errlen )
+{
+  return submux_chain_resolve_to(c, kind, DECAP_TS, stage, err, errlen);
 }
 
 char *
@@ -892,6 +900,35 @@ mpegts_submux_chain_check ( mpegts_mux_t *parent, const char *text, char *err, s
   r = submux_chain_resolve(&c, mpegts_decap_mux_kind(parent), stage, err, errlen);
   submux_chain_free(&c);
   return r;
+}
+
+int
+mpegts_submux_chain_stages
+  ( mpegts_mux_t *mm, const char *text, decap_kind_t want, const decap_stage_t **stage,
+    const char **address, int max, char **copy, char *err, size_t errlen )
+{
+  const decap_stage_t *st[SUBMUX_CHAIN_MAX];
+  submux_chain_t c;
+  int i, n;
+
+  *copy = NULL;
+  n = submux_chain_parse(&c, text);
+  if (submux_chain_resolve_to(&c, mpegts_decap_mux_kind(mm), want, st, err, errlen)) {
+    submux_chain_free(&c);
+    return -1;
+  }
+  if (n > max) {
+    snprintf(err, errlen, "more than %d stages", max);
+    submux_chain_free(&c);
+    return -1;
+  }
+  for (i = 0; i < n; i++) {
+    stage[i] = st[i];
+    address[i] = c.sc_address[i];
+  }
+  /* (the addresses point into the text of the chain: the caller's now) */
+  *copy = c.sc_text;
+  return n;
 }
 
 /* the service of the parent whose PMT lists the PIDs the first stage of the

@@ -209,6 +209,37 @@ export function findName(f: InsideFind): string {
   return (f.label && f.label !== f.address ? f.label : '') || f.name || ''
 }
 
+/* how long a capture from the view takes, in seconds: a file that ends by
+ * itself (a browser keeps a download only when it ended) */
+export const CAPTURE_SECS = 10
+
+/* The capture of the IP datagrams of a find, as the server gives it
+ * ("stream/mux/…?pcap=<chain>": a pcap file of raw IP): the chain is the
+ * stages from the mux in view down to the find. null: the find gives no
+ * datagrams, is told only, or it - or a find above it - came through the
+ * descrambler of a programme (the mux itself gives those packets
+ * scrambled). */
+export function capturePath(uuid: string, finds: InsideFind[], f: InsideFind, secs = CAPTURE_SECS): string | null {
+  if (f.out !== 'IP' || f.told) return null
+  const byId = new Map(finds.map((x) => [x.id, x] as const))
+  const chain: string[] = []
+  let x: InsideFind | undefined = f
+  for (let n = 0; x; n++) {
+    if (x.via !== undefined || n >= 8) return null
+    chain.unshift(x.address ? `${x.stage} ${x.address}` : x.stage)
+    if (x.parent < 0) break
+    x = byId.get(x.parent)
+  }
+  if (!x) return null
+  return `stream/mux/${uuid}?pcap=${encodeURIComponent(chain.join(' / '))}&secs=${secs}`
+}
+
+/* ... and what its file is called: the mux and the find */
+export function captureName(mux: string, f: InsideFind): string {
+  const what = [f.title, f.label || f.address].filter(Boolean).join(' ')
+  return `${[mux, what].filter(Boolean).join(' ')}.pcap`.replace(/[\\/:*?"<>|]+/g, '-')
+}
+
 /* What a look through the descrambler of a programme says while no find
  * of it shows: '' for one whose finds do. */
 export function throughText(th: InsideThrough, t: Translate): string {
