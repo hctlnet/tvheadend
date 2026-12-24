@@ -373,7 +373,7 @@ _psip_ett_callback
   extraid = tsid;
 
   /* Begin */
-  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 7,
+  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 11,
                       &st, &sect, &last, &ver, 0);
   if (r == 0) goto complete;
   if (r != 1) return r;

@@ -2162,10 +2162,12 @@ atsc_vct_callback
         if (!(s = mpegts_service_find(mm, sid, 0, 1, &save)))
           continue;
 
-        for (j=0; j < dlen; ) {
+        for (j = 0; j + 2 <= dlen; ) {
           unsigned int len, tag;
           tag = ptr[32+j];
           len = ptr[33+j];
+          if (j + 2 + len > dlen)
+            break;
           if (tag == ATSC_DESC_EXT_CHANNEL_NAME) {
             ls = atsc_get_string(ptr + 34 + j, len);
             if (ls) {

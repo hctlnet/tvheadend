@@ -86,7 +86,8 @@ static inline int encode_utf8(unsigned int c, char *outb, int outleft)
 
 static inline size_t conv_UCS2(const uint8_t *src, size_t srclen,char *dst, size_t *dstlen)
 {
-  while (srclen>0 && (*dstlen)>0){
+  /* A single byte at the end is not a character. */
+  while (srclen>1 && (*dstlen)>0){
     uint16_t uc = *src<<8|*(src+1);
     if (uc >= 0xe080 && uc <= 0xe09f) {
       // codes 0xe080 - 0xe09f (control codes) are ignored except CR/LF
@@ -108,7 +109,7 @@ static inline size_t conv_UCS2(const uint8_t *src, size_t srclen,char *dst, size
     srclen-=2;
     src+=2;
   }
-  if (srclen>0) {
+  if (srclen>1) {
     errno = E2BIG;
     return -1;
   }
@@ -457,6 +458,10 @@ atsc_get_string
   char buf[bufferSize]; /* UTF-8 string */
   int utf8size, remainingbufleft;
   char *bufpointer;
+
+  /* A length of zero means that there is no text. */
+  if (srclen < 1)
+    return NULL;
 
   stringcount = src[0];
   tvhtrace(LS_MPEGTS, "atsc-str: %d strings", stringcount);
