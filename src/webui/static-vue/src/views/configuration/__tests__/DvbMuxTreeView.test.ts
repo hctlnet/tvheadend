@@ -16,7 +16,12 @@ import { fireComet } from '@/test/__helpers__/cometClientMock'
 import { ApiError } from '@/api/errors'
 
 const stubs = await vi.hoisted(() => import('@/test/__helpers__/gridViewTestUtils'))
-const spies = vi.hoisted(() => ({ helpToggle: vi.fn(() => Promise.resolve()), openPlay: vi.fn() }))
+const spies = vi.hoisted(() => ({
+  helpToggle: vi.fn(() => Promise.resolve()),
+  openPlay: vi.fn(),
+  /* the question before deleting, always answered with yes */
+  confirm: vi.fn<(question: string, options?: unknown) => Promise<boolean>>(() => Promise.resolve(true)),
+}))
 vi.mock('@/api/client', () => stubs.apiClient)
 vi.mock('@/api/comet', () => import('@/test/__helpers__/cometClientMock'))
 vi.mock('@/components/IdnodeEditor.vue', () => stubs.idnodeEditor)
@@ -77,7 +82,7 @@ vi.mock('@/components/ServiceStreamsDialog.vue', () => ({
   },
 }))
 vi.mock('vue-router', () => stubs.vueRouter)
-vi.mock('@/composables/useConfirmDialog', () => stubs.confirmDialog)
+vi.mock('@/composables/useConfirmDialog', () => ({ useConfirmDialog: () => ({ ask: spies.confirm }) }))
 vi.mock('@/composables/useToastNotify', () => stubs.toastNotify)
 vi.mock('@/composables/useHelp', async () => {
   const { ref } = await import('vue')
@@ -2397,6 +2402,159 @@ describe('DvbMuxTreeView selection', () => {
     await button(w, 'Delete').trigger('click')
     await flushPromises()
     expect(stubs.toast.error).toHaveBeenCalledWith('Failed to delete: in use')
+  })
+})
+
+describe('DvbMuxTreeView selection and visible rows', () => {
+  const allShown = async (w: Wrapper) => {
+    await w.find('thead input[type="checkbox"]').trigger('change')
+    await flushPromises()
+  }
+  const tick = async (w: Wrapper, text: string) => {
+    await rowOf(w, text).find('td.mux-tree__select-cell input').trigger('click')
+    await flushPromises()
+  }
+  const state = async (w: Wrapper, value: string) => {
+    await w.find('select.mux-tree__select').setValue(value)
+    await flushPromises()
+  }
+  const count = (w: Wrapper) => w.find('.mux-tree__count').text().replace(/\s+/g, ' ')
+  /* clicks Delete and returns the uuids it sends; asked() is the question before that */
+  async function deleted(w: Wrapper): Promise<string[]> {
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    const sent = calls('idnode/delete').pop()
+    return sent ? (JSON.parse(String(sent.uuid)) as string[]) : []
+  }
+  const asked = () => spies.confirm.mock.calls[spies.confirm.mock.calls.length - 1]?.[0]
+
+  /* adds three muxes with a failed scan to the network of 11494H */
+  function failing(s: FakeServer) {
+    for (const [i, name] of ['10700V', '10701V', '10702V'].entries())
+      s.muxes.push({
+        uuid: `x${i}`, name, network: 'Astra', network_uuid: 'n1', num_svc: 0, num_chn: 0, scan_state: 0,
+        scan_result: 2, enabled: 1,
+      })
+    s.networks[0].num_mux = 4
+  }
+
+  it('deletes only what is selected now, not what was selected under another filter', async () => {
+    const s = server()
+    failing(s)
+    const w = await mountTree(s)
+    await state(w, 'failed')
+    await allShown(w)
+    expect(count(w)).toContain('3 selected')
+    await state(w, 'all')
+    await typeFilter(w, '11494')
+    expect(count(w)).not.toContain('selected')
+    await tick(w, '11494H')
+    expect(count(w)).toContain('1 selected')
+    expect(await deleted(w)).toEqual(['m1'])
+  })
+
+  it('deselects a mux that a scan has removed from the filter, also when it is shown again', async () => {
+    const s = server()
+    failing(s)
+    const w = await mountTree(s)
+    await state(w, 'failed')
+    await allShown(w)
+    /* two of the three have a signal after all */
+    muxOf(s, 'x0').scan_result = muxOf(s, 'x2').scan_result = 1
+    await notify('mpegts_network', { change: ['n1'] })
+    expect(count(w)).toContain('1 selected')
+    await state(w, 'all')
+    await expand(w, 'Astra (4)')
+    expect(count(w)).toContain('1 selected')
+    expect(await deleted(w)).toEqual(['x1'])
+  })
+
+  it('deselects a network that the Hide mode hides', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    await tick(w, 'Astra')
+    s.networks[0].enabled = false
+    await notify('mpegts_network', { change: ['n1'] })
+    expect(count(w)).toContain('1 selected')
+    await hide(w, 'default')
+    expect(shows(w, 'Astra')).toBe(false)
+    expect(count(w)).not.toContain('selected')
+    expect(button(w, 'Delete').attributes('disabled')).toBeDefined()
+  })
+
+  it('deselects services that a new search does not find', async () => {
+    const s = server()
+    s.services.push({ ...s.services[0], uuid: 's2', svcname: 'ZDF HD', sid: 11110 })
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'das erste')
+    await allShown(w)
+    expect(count(w)).toContain('1 selected')
+    s.services.shift()
+    await typeFilter(w, 'zdf')
+    expect(shows(w, 'ZDF HD')).toBe(true)
+    expect(count(w)).not.toContain('selected')
+  })
+
+  it('keeps rows selected when their parent is closed, and says so before deleting them', async () => {
+    const s = server()
+    failing(s)
+    const w = await mountTree(s)
+    await typeFilter(w, '1070')
+    await allShown(w)
+    expect(count(w)).toContain('3 selected ·')
+    /* without the filter, the network that it had opened is closed again */
+    await typeFilter(w, '')
+    expect(shows(w, '10700V')).toBe(false)
+    expect(count(w)).toContain('3 selected (3 in closed rows) ·')
+    await expand(w, 'IPTV Automatic Network')
+    await tick(w, 'Channel One')
+    expect(await deleted(w)).toEqual(['x0', 'x1', 'x2', 'i1'])
+    expect(asked()).toBe('Do you really want to delete 4 muxes? 3 of them are in closed rows.')
+  })
+
+  it('leaves the transponder above a failed sub-mux out of "select all"', async () => {
+    const s = server()
+    multistream(s)
+    muxOf(s, 't1a').scan_result = 2
+    const w = await mountTree(s)
+    await state(w, 'failed')
+    expect(shows(w, '12226V')).toBe(true)
+    await allShown(w)
+    expect(count(w)).toContain('1 selected')
+    expect((w.find('thead input[type="checkbox"]').element as HTMLInputElement).checked).toBe(true)
+    expect(await deleted(w)).toEqual(['t1a'])
+    expect(asked()).toBe('Do you really want to delete 1 mux?')
+  })
+
+  it('includes the services of the chosen age in "select all", but not their muxes', async () => {
+    const w = await mountTree()
+    await age(w, 'old-30d')
+    expect(shows(w, '11494H')).toBe(true)
+    await allShown(w)
+    expect(await deleted(w)).toEqual(['s1'])
+  })
+
+  it('includes everything below a mux that matches itself in "select all"', async () => {
+    const s = server()
+    muxOf(s, 'm1').scan_result = 2
+    const w = await mountTree(s)
+    await state(w, 'failed')
+    await expand(w, '11494H')
+    await allShown(w)
+    expect(await deleted(w)).toEqual(['m1', 's1'])
+  })
+
+  it('selects a mux that is only shown for a match below it when it is clicked, also at either end of a range', async () => {
+    const w = await mountTree()
+    await age(w, 'old-30d')
+    await tick(w, '11494H')
+    expect(count(w)).toContain('1 selected')
+    await rowOf(w, '11494H').trigger('click')
+    await rowOf(w, 'Das Erste HD').trigger('click', { shiftKey: true })
+    expect(count(w)).toContain('2 selected')
+    await rowOf(w, 'Das Erste HD').trigger('click')
+    await rowOf(w, '11494H').trigger('click', { shiftKey: true })
+    expect(count(w)).toContain('2 selected')
   })
 })
 

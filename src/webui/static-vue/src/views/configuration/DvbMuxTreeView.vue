@@ -324,6 +324,8 @@ interface FlatRow {
   net?: NetworkEntry
   /* a "Loading…" row of services: the network they are loaded for */
   servicesOf?: NetworkEntry
+  /* a mux that the filter only shows because there is a match below it */
+  way?: boolean
 }
 
 const networks = ref<NetworkEntry[]>([])
@@ -1056,7 +1058,9 @@ const MUX_DEPTH = 2
 /* the name of a group of networks */
 const GROUP_LABEL: Record<NetworkGroup, string> = { dvb: 'DVB', iptv: 'IPTV', sdr: 'SDR' }
 
-const visible = computed<FlatRow[]>(() => {
+/* The rows that remain after the filter and the Hide mode: only the visible
+ * ones, or with `all` also those inside closed rows */
+function flatRows(all: boolean): FlatRow[] {
   const out: FlatRow[] = []
   /* the services of a mux (loading: a row that says so), not those that
    * carry its sub-muxes; a filter on service names shows only the ones it
@@ -1086,7 +1090,7 @@ const visible = computed<FlatRow[]>(() => {
     for (const node of nodes) {
       if (f && !inMatch && !f.show.has(node.key)) continue
       const forced = !!f && !inMatch && f.open.has(node.key) && !filterClosed.value.has(node.key)
-      const open = forced || expanded.value.has(node.key)
+      const open = all || forced || expanded.value.has(node.key)
       const self = !!f && f.self.has(node.key)
       if (node.virtual) {
         out.push({ key: node.key, depth, virtual: node, net, hasChildren: node.children.length > 0, open })
@@ -1096,12 +1100,13 @@ const visible = computed<FlatRow[]>(() => {
       const wide = depth === MUX_DEPTH && !isSubMux(node.row)
       /* (a station is one row with its service: that is not listed below it) */
       const svc = ownServiceCount(node) > 0 && !isOneRow(node)
-      out.push({ key: node.key, depth, node, net, hasChildren: node.children.length > 0 || svc, open, wide })
+      const way = !!f && !inMatch && !self
+      out.push({ key: node.key, depth, node, net, hasChildren: node.children.length > 0 || svc, open, wide, way })
       if (!open) continue
       /* what it holds on one level: its sub-muxes, input streams and finds,
        * then its services - opened for a service match only the services found */
       walk(net, node.children, depth + 1, f, inMatch || self)
-      const onlyHits = !!f && !inMatch && !self && hitsOn.value
+      const onlyHits = way && hitsOn.value
       if (svc) {
         const hits = onlyHits ? hitsOf(node) : undefined
         if (!onlyHits || hits?.length) pushServices(net, node, depth + 1, hits)
@@ -1118,12 +1123,12 @@ const visible = computed<FlatRow[]>(() => {
   for (const id of NETWORK_GROUPS) {
     const nets = shown.filter((net) => net.group === id)
     if (!nets.length) continue
-    const groupOpen = !closedGroups.value.has(id)
+    const groupOpen = all || !closedGroups.value.has(id)
     out.push({ key: `group:${id}`, depth: 0, group: { id, count: nets.length }, hasChildren: true, open: groupOpen })
     if (!groupOpen) continue
     for (const net of nets) {
       const f = filterOn.value ? filterResults.value[net.uuid] : null
-      const open = (!!f && !filterClosed.value.has(net.uuid)) || expanded.value.has(net.uuid)
+      const open = all || (!!f && !filterClosed.value.has(net.uuid)) || expanded.value.has(net.uuid)
       out.push({ key: net.uuid, depth: 1, network: net, hasChildren: muxCount(net) > 0, open, wide: true })
       if (!open) continue
       /* (the tree first: the rows of a network loaded do not follow its loads) */
@@ -1133,7 +1138,9 @@ const visible = computed<FlatRow[]>(() => {
     }
   }
   return out
-})
+}
+
+const visible = computed(() => flatRows(false))
 
 /* the networks whose services rows show "Loading…", and those of the
  * rows shown that are carried in a service (it names their carrier) or are
@@ -1384,21 +1391,43 @@ let anchor: string | null = null
 /* the network of the row clicked last: where Add puts a mux */
 const focusNet = ref<NetworkEntry | null>(null)
 
-/* the selection that still exists (a reload may have removed some) */
+/* everything that can be selected, including what is inside closed rows */
+const selectable = computed(() => new Set(flatRows(true).map(selectableUuid)))
+
+/* The selection. A row that has left the tree, because of another filter or Hide
+ * mode, because it was deleted or because its scan no longer fails, is
+ * deselected, as in the lists. Otherwise it would be deleted unnoticed along
+ * with whatever is selected next. A row that is only hidden inside a closed one
+ * stays selected, see selectionClosed. */
 const selection = computed(() =>
-  [...selected.value].filter((u) => index.value.has(u)).map((u) => ({ uuid: u, ...(index.value.get(u) as RowEntry) })),
+  [...selected.value]
+    .filter((u) => index.value.has(u) && selectable.value.has(u))
+    .map((u) => ({ uuid: u, ...(index.value.get(u) as RowEntry) })),
 )
+watch(selection, (now) => {
+  if (now.length < selected.value.size) setSelected(new Set(now.map((x) => x.uuid)))
+})
+
+/* how many of the selected rows are inside closed ones and thus not visible */
+const selectionClosed = computed(() => {
+  if (!selection.value.length) return 0
+  const seen = new Set(visible.value.map(selectableUuid))
+  return selection.value.filter((x) => !seen.has(x.uuid)).length
+})
 
 /* networks, muxes and services; a virtual row is no mux to act on */
 function selectableUuid(r: FlatRow): string | null {
   return r.service?.uuid ?? r.node?.row.uuid ?? r.network?.uuid ?? null
 }
 
-/* ... and what "select all" and a range take: not the networks - who
- * selects all the rows shown to delete them does not mean the networks they
- * are in. A network is selected by itself */
+/* ... and what "select all" and a range include. Networks are left out: someone
+ * who selects all visible rows to delete them does not mean the networks that
+ * contain them. The same goes for a mux that a filter only shows because of a
+ * match below it (a service that has not been seen for long, a sub-mux that
+ * failed), because all other services of the mux would be deleted as well. Both
+ * can still be selected one by one. */
 function rangeUuid(r: FlatRow): string | null {
-  return r.network ? null : selectableUuid(r)
+  return r.network || r.way ? null : selectableUuid(r)
 }
 
 function setSelected(next: Set<string>) {
@@ -1411,11 +1440,15 @@ function onRowClick(r: FlatRow, ev: MouseEvent) {
   if (!uuid) return
   focusNet.value = r.network ?? r.net ?? null
   const from =
-    anchor && ev.shiftKey && !r.network ? visible.value.findIndex((x) => rangeUuid(x) === anchor) : -1
+    anchor && ev.shiftKey && !r.network
+      ? visible.value.findIndex((x) => !x.network && selectableUuid(x) === anchor)
+      : -1
   if (from >= 0) {
     const i = visible.value.findIndex((x) => x.key === r.key)
     const [a, b] = from < i ? [from, i] : [i, from]
     const next = new Set(ev.ctrlKey || ev.metaKey ? selected.value : [])
+    /* the two rows that were clicked are always included */
+    next.add(anchor as string).add(uuid)
     for (const row of visible.value.slice(a, b + 1)) {
       const u = rangeUuid(row)
       if (u) next.add(u)
@@ -1596,13 +1629,16 @@ async function onDelete() {
     svcs ? tn('{0} service', '{0} services', svcs) : '',
   ].filter(Boolean)
   const what = parts.length > 1 ? `${parts.slice(0, -1).join(', ')}${t(' and ')}${parts[parts.length - 1]}` : parts[0]
-  /* (a network goes with all its muxes and services: said, not only counted) */
-  const ok = await confirmDialog.ask(
+  /* Say explicitly that a network is deleted with all its muxes and services,
+   * and how many of the selected rows are not visible. */
+  const question = [
     nets
       ? t('Do you really want to delete {0}? A network is deleted with all its muxes and services.', what)
       : t('Do you really want to delete {0}?', what),
-    { severity: 'danger' },
-  )
+  ]
+  const closed = selectionClosed.value
+  if (closed) question.push(tn('{0} of them is in a closed row.', '{0} of them are in closed rows.', closed))
+  const ok = await confirmDialog.ask(question.join(' '), { severity: 'danger' })
   if (!ok) return
   try {
     await apiCall('idnode/delete', { uuid: JSON.stringify(sel.map((x) => x.uuid)) })
@@ -2439,7 +2475,10 @@ onMounted(() => {
         {{ t('Reload') }}
       </Button>
       <span class="mux-tree__count">
-        <template v-if="selection.length">{{ tn('{0} selected', '{0} selected', selection.length) }} · </template>
+        <template v-if="selection.length">
+          {{ tn('{0} selected', '{0} selected', selection.length) }}
+          <template v-if="selectionClosed">({{ t('{0} in closed rows', selectionClosed) }})</template> ·
+        </template>
         {{ tn('{0} network', '{0} networks', networks.length) }},
         {{ tn('{0} mux loaded', '{0} muxes loaded', muxTotal) }}
       </span>
