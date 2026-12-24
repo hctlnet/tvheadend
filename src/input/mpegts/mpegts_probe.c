@@ -2004,7 +2004,6 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
   const dvb_mux_t *lm = (dvb_mux_t *)mm;
   const mpegts_input_t *mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
 
-  const mpegts_service_t *s;
   const th_subscription_t *ths;
 
   if (mi == NULL || !mi->mi_frames || mpegts_mux_is_submux(mm) ||
@@ -2022,17 +2021,18 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
               mm->mm_nicename, ths->ths_title, lm->lm_matype & 0xff);
       return 0;
     }
-  /* the services of a mux tuned for its frames go (probe_drop_services),
-   * their copies come anew in the sub-muxes of the input streams, with new
-   * uuids: a mux whose services are mapped to channels (a configuration
-   * that had no BBFrames, of upstream for one) keeps them - and is tuned as
-   * before - until the user turns "Frames" on */
-  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
-    if (LIST_FIRST(&s->s_channels) != NULL) {
-      tvhinfo(LS_DECAP, "%s - its services are mapped to channels: not tuned for its "
-              "BBFrames by itself (MATYPE 0x%02x)", mm->mm_nicename, lm->lm_matype & 0xff);
-      return 0;
-    }
+  /* When a mux is tuned for its BBFrames, its services are deleted
+   * (probe_drop_services) and appear again with new uuids in the sub-muxes of
+   * its input streams. The same goes for the sub-muxes that were found in its
+   * TS ("t2mi pid=<n>"), because it no longer delivers a TS. If any of these
+   * services is mapped to a channel, for example in a configuration from a
+   * version without BBFrames, the mux is tuned as before until the user enables
+   * "Frames". */
+  if (mpegts_submux_ts_mapped(mm)) {
+    tvhinfo(LS_DECAP, "%s - services of its TS are mapped to channels, so it is not tuned for "
+            "its BBFrames automatically (MATYPE 0x%02x)", mm->mm_nicename, lm->lm_matype & 0xff);
+    return 0;
+  }
   return 1;
 }
 

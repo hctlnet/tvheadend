@@ -1608,6 +1608,10 @@ void mpegts_submux_delete_children ( mpegts_mux_t *parent );
 mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 /* mm or a sub-mux below it has services */
 int  mpegts_submux_tree_has_services ( mpegts_mux_t *mm );
+/* Is a service from the transport stream of mm mapped to a channel? This
+ * includes the sub-muxes in that stream on all levels, but not those that are
+ * extracted from the BBFrames of mm. */
+int  mpegts_submux_ts_mapped ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_service_t *mpegts_submux_carrier ( const mpegts_mux_t *mm ) { return NULL; }
