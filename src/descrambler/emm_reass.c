@@ -279,6 +279,10 @@ emm_viaccess
       EP_VIACCESS(ep, idx).shared_mux = mux;
     }
   } else if (data[0] == 0x8e) {
+    /* header with the address (7 bytes) and signature (8 bytes) */
+    if (len < 7 + 8)
+      return;
+
     /* Match SA and provider in shared */
     PROVIDERS_FOREACH(ra, i, ep) {
       if (memcmp(&data[3], &ep->sa[4], 3)) continue;
