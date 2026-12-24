@@ -296,6 +296,10 @@ mpegts_mux_instance_start
   mm->mm_own_tables = 0;
   mm->mm_own_pat_ver = mm->mm_own_sdt_ver = -1;
   mm->mm_sdt_cand_tsid = mm->mm_sdt_alias_tsid = MPEGTS_TSID_NONE;
+#if ENABLE_MPEGTS_DVB
+  if (idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    ((dvb_mux_t *)mm)->lm_nit_pos_now = 0;
+#endif
 
   mm->mm_tsid_checks = 0;
 

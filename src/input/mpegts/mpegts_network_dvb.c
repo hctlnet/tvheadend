@@ -2246,6 +2246,13 @@ dvb_network_twin_rotor_only ( mpegts_mux_t *mm )
 static void
 dvb_network_twin_ignore ( mpegts_mux_t *mm, const char *why )
 {
+  /* Its services come from another transponder, so the dish may just be
+   * pointing elsewhere at the moment. */
+  if (mpegts_mux_other_stream(mm)) {
+    tvhinfo(LS_MPEGTS, "%s - maybe a transponder of a neighbouring satellite (%s): kept, "
+            "because its services were found under another TSID or ONID", mm->mm_nicename, why);
+    return;
+  }
   if (!dvb_network_twin_rotor_only(mm)) {
     tvhinfo(LS_MPEGTS, "%s - maybe a transponder of a neighbouring satellite (%s): kept, "
             "a fixed dish receives it", mm->mm_nicename, why);
@@ -2276,24 +2283,24 @@ dvb_network_twin_nit
   if ((ptr[6] & 0x80) == 0)
     pos = -pos;
   lm->lm_nit_pos = pos;
-  lm->lm_nit_pos_read = 1;
+  lm->lm_nit_pos_read = lm->lm_nit_pos_now = 1;
   netpos = dvb_network_get_orbital_pos(mm->mm_network);
   /* (a position farther away than a neighbour: the NIT is wrong, rather) */
   return netpos != INT_MAX && abs(pos - netpos) > DVB_TWIN_SAME &&
          abs(pos - netpos) <= DVB_TWIN_NEAR;
 }
 
-/* where a mux is: its network's position confirmed by its NIT (1), the
- * position of a neighbour by its NIT (-1), or nothing of use read (0: no
- * NIT entry of its own, or one with a position farther away than a
- * neighbour - wrong, rather) */
+/* Where is the mux according to the NIT that its last tune has read? Returns 1
+ * if the NIT confirms the position of the network, -1 if it gives the position
+ * of a neighbour, and 0 if there was nothing useful: no entry for this mux, or
+ * a position farther away than a neighbour, which is most likely wrong. */
 static int
 dvb_network_twin_nit_says ( mpegts_mux_t *mm, int netpos )
 {
   const dvb_mux_t *lm = (const dvb_mux_t *)mm;
   int d;
 
-  if (!lm->lm_nit_pos_read || netpos == INT_MAX)
+  if (!lm->lm_nit_pos_now || netpos == INT_MAX)
     return 0;
   d = abs(lm->lm_nit_pos - netpos);
   return d <= DVB_TWIN_SAME ? 1 : d <= DVB_TWIN_NEAR ? -1 : 0;
@@ -2322,7 +2329,7 @@ dvb_network_twin_check ( void *aux )
   if (netpos == INT_MAX)
     return;
   says = dvb_network_twin_nit_says(mm, netpos);
-  if (lm->lm_nit_pos_read && abs(lm->lm_nit_pos - netpos) > DVB_TWIN_NEAR) {
+  if (lm->lm_nit_pos_now && abs(lm->lm_nit_pos - netpos) > DVB_TWIN_NEAR) {
     dvb_network_twin_pos_str(lm->lm_nit_pos, b1, sizeof(b1));
     dvb_network_twin_pos_str(netpos, b2, sizeof(b2));
     tvhinfo(LS_MPEGTS, "%s - its NIT gives the position %s, farther from the network (%s) "
@@ -2367,6 +2374,11 @@ dvb_network_twin_check ( void *aux )
       dvb_network_twin_pos_str(netpos, b1, sizeof(b1));
       dvb_network_twin_pos_str(pos2, b2, sizeof(b2));
       says2 = dvb_network_twin_nit_says(m2, pos2);
+      /* Its last tune may have been too short to receive a NIT. A position
+       * that an earlier one has confirmed is still valid then. */
+      if (!l2->lm_nit_pos_now && l2->lm_nit_pos_read && !mpegts_mux_other_stream(m2) &&
+          abs(l2->lm_nit_pos - pos2) <= DVB_TWIN_SAME)
+        says2 = 1;
       /* (both where their NITs place them: not clear, told below) */
       if (says > 0 && says2 <= 0) {
         snprintf(why, sizeof(why), "%s (%s) is where its NIT places it", mm->mm_nicename, b1);
