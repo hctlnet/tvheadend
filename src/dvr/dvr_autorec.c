@@ -1638,6 +1638,18 @@ dvr_autorec_async_reschedule(void)
                  sec2mono(60));
 }
 
+/* Autorecs skip the events of a channel without services, see
+ * dvr_entry_create_by_autorec(). These events are not reported again, so
+ * everything has to be checked once more when the channel gets a service. */
+void
+dvr_autorec_services_changed(channel_t *ch)
+{
+  if (!ch->ch_dvr_passed || LIST_EMPTY(&ch->ch_services))
+    return;
+  ch->ch_dvr_passed = 0;
+  dvr_autorec_async_reschedule();
+}
+
 /* An event of the schedule for an autorec of a regional variant: not where
  * the variant shows something else */
 static int

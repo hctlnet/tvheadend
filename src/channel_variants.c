@@ -271,6 +271,7 @@ void
 channel_variant_services_changed(channel_t *ch)
 {
   channel_variant_refresh(ch);
+  dvr_autorec_services_changed(ch);
   htsp_channel_update(ch);
 }
 

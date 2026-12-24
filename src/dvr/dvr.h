@@ -828,6 +828,8 @@ void dvr_autorec_done(void);
 void dvr_autorec_update(void);
 /* Check autorec timers after a short delay. */
 void dvr_autorec_async_reschedule(void);
+/* The services of the channel may have changed */
+void dvr_autorec_services_changed(channel_t *ch);
 
 /* @return 1 if the event 'e' is matched by the autorec rule 'dae' */
 int dvr_autorec_cmp(dvr_autorec_entry_t *dae, epg_broadcast_t *e);

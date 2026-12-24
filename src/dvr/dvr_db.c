@@ -2345,6 +2345,13 @@ dvr_entry_create_by_autorec(int enabled, epg_broadcast_t *e, dvr_autorec_entry_t
   uint32_t count = 0, max_count;
   htsmsg_t *conf;
 
+  /* Nothing can be recorded from a channel without services. An entry there
+   * would only stop the rule from using another channel with the programme. */
+  if (LIST_EMPTY(&e->channel->ch_services)) {
+    e->channel->ch_dvr_passed = 1;
+    return;
+  }
+
   /* Identical duplicate detection
      NOTE: Semantic duplicate detection is deferred to the start time of recording and then done using _dvr_duplicate_event by dvr_timer_start_recording. */
   if (variant &&
@@ -3731,6 +3738,27 @@ dvr_variant_renamed
   dvr_timerec_variant_renamed(ch, from, to, count);
 }
 
+/* The channel can no longer be used for recordings. The entries that autorecs
+ * have planned on it would only stop them from using another channel with the
+ * same programme, so these entries are removed and the autorecs search again. */
+static void
+dvr_destroy_autorec_by_channel(channel_t *ch)
+{
+  dvr_entry_t *de, *next;
+  int again = 0;
+
+  for (de = LIST_FIRST(&ch->ch_dvrs); de; de = next) {
+    next = LIST_NEXT(de, de_channel_link);
+    if (de->de_autorec == NULL || de->de_sched_state != DVR_SCHEDULED)
+      continue;
+    dvr_entry_assign_broadcast(de, NULL);
+    dvr_entry_destroy(de, 1);
+    again = 1;
+  }
+  if (again)
+    dvr_autorec_async_reschedule();
+}
+
 /**
  * The default variant of the channel has changed, and the schedule is about to
  * show the new one. Each variant has its own event IDs. The scheduled entries
@@ -3790,6 +3818,7 @@ dvr_channel_merged
   /* (these make their entries anew, on that channel) */
   dvr_autorec_channel_merged(from, to, variant, old, new, count);
   dvr_timerec_channel_merged(from, to, variant, old, new, count);
+  dvr_destroy_autorec_by_channel(from);
 
   for (de = LIST_FIRST(&from->ch_dvrs); de; de = next) {
     next = LIST_NEXT(de, de_channel_link);
@@ -6317,6 +6346,16 @@ dvr_destroy_by_channel(channel_t *ch, int delconf)
 {
   dvr_entry_t *de;
 
+  /* An event that is no longer in the schedule stays alive as long as an entry
+   * uses it: a running recording keeps the event that it was started for, and an
+   * entry that was moved to another channel keeps the one of its old channel.
+   * Such an event would still point to this channel. */
+  LIST_FOREACH(de, &dvrentries, de_global_link)
+    if (de->de_bcast && de->de_bcast->channel == ch)
+      dvr_entry_assign_broadcast(de, NULL);
+
+  if (delconf)
+    dvr_destroy_autorec_by_channel(ch);
   while((de = LIST_FIRST(&ch->ch_dvrs)) != NULL) {
     LIST_REMOVE(de, de_channel_link);
     de->de_channel = NULL;
