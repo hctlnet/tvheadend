@@ -43,7 +43,7 @@ typedef struct http_priv {
   int            m3u_header;
   uint64_t       off;
   char          *host_url;
-  int64_t        hls_seq;
+  int64_t        hls_seq;       /* number of the next segment */
   char          *hls_url;
   uint8_t        hls_url2;
   uint8_t        hls_encrypted;
@@ -72,7 +72,7 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
   htsmsg_t *items, *item, *inf, *sel = NULL, *key;
   htsmsg_field_t *f;
   int64_t seq, bandwidth, sel_bandwidth = 0;
-  int width, height, sel_width = 0, sel_height = 0;
+  int num, width, height, sel_width = 0, sel_height = 0;
   const char *s;
 
   items = htsmsg_get_list(m, "items");
@@ -88,16 +88,15 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
       if (hp->hls_url == NULL && hp->hc->hc_url != NULL)
         hp->hls_url = strdup(hp->hc->hc_url);
     }
-    if (seq >= 0 && hp->hls_seq) {
-      for (; seq < hp->hls_seq; seq++) {
-        if (items) {
-          f = HTSMSG_FIRST(items);
-          if (f)
-            htsmsg_field_destroy(items, f);
-        }
-      }
-    } else {
-      if (seq >= 0)
+    if (seq >= 0) {
+      num = 0;
+      if (items)
+        HTSMSG_FOREACH(f, items) num++;
+      /* skip the segments that were already played */
+      for (; seq < hp->hls_seq && num > 0; seq++, num--)
+        htsmsg_field_destroy(items, HTSMSG_FIRST(items));
+      /* this is the first list, or we have missed some segments */
+      if (hp->hls_seq < seq)
         hp->hls_seq = seq;
     }
     htsmsg_delete_field(m, "media-sequence");
@@ -348,66 +347,39 @@ iptv_http_reconnect ( http_client_t *hc, const char *url )
 }
 
 /*
- * Return the index of the last occurrence of character `x` in string `s`
- */
-static
-int last_index_of(const char *s, char x) {
-  int i;
-  int len = strlen(s);
-  assert(s != NULL);
-  for (i = len - 1; i >= 0; i--) {
-    if (s[i] == x) {
-      return i;
-    }
-  }
-  return -1; // x not found
-}
-
-/*
  * Allocates a string with the absolute URL obtained by merging the absolute base and the relative URLs
  */
-static char * merge_absolute_and_relative_urls(const char * absolute_url, const char * relative_url) {
-  size_t absoute_key_url_len, last_slash_pos;
-  char * absolute_key_url;
-  const unsigned int max_levels = 100;
-  int i;
+static char *
+merge_absolute_and_relative_urls ( const char *absolute_url, const char *relative_url )
+{
+  const char *path, *end;
+  char *res;
+  size_t len;
 
-  // allocate enough memory to contain `s` + `url` + \0
-  absoute_key_url_len = strlen(absolute_url) + strlen(relative_url) + 1;
-  absolute_key_url = (char*)tvh_malloc(absoute_key_url_len);
-  memset(absolute_key_url, 0, absoute_key_url_len);
+  /* the path is the part between the host and the query */
+  path = strstr(absolute_url, "://");
+  path = path ? path + 3 : absolute_url;
+  path += strcspn(path, "/?#");
+  end = path + strcspn(path, "?#");
 
-  // copy the url up to the last /
-  // http://test/ab/cd becomes http://test/ab/
-  last_slash_pos = last_index_of(absolute_url, '/');
-  assert(last_slash_pos < absoute_key_url_len);
-  assert(last_slash_pos > 0);
-  memcpy(absolute_key_url, absolute_url, last_slash_pos+1);
+  /* http://test/ab/cd becomes http://test/ab/ */
+  while (end > path && end[-1] != '/')
+    end--;
 
-  for (i = 0; i < max_levels && (strncmp(relative_url, "../", strlen("../")) == 0); i++) {
-    // skip `../` in relative_url
-    relative_url = relative_url + 3;
-
-    // replace the last / with \0
-    // http://test/ab/ becomes http://test/ab
-    last_slash_pos = last_index_of(absolute_key_url, '/');
-    assert(last_slash_pos < absoute_key_url_len);
-    assert(last_slash_pos > 0);
-    absolute_key_url[last_slash_pos] = 0;
-
-    // keep until the remaining /
-    // http://test/ab becomes http://test/
-    last_slash_pos = last_index_of(absolute_key_url, '/');
-    assert(last_slash_pos < absoute_key_url_len);
-    assert(last_slash_pos > 0);
-    absolute_key_url[last_slash_pos+1] = 0;
+  /* http://test/ab/ becomes http://test/, and there is nothing above that */
+  while (strncmp(relative_url, "../", 3) == 0) {
+    relative_url += 3;
+    if (end > path + 1)
+      for (end--; end[-1] != '/'; end--);
   }
 
-  // concat `s` to the base URL
-  assert(strlen(absolute_key_url) + strlen(relative_url) < absoute_key_url_len);
-  memcpy(absolute_key_url+strlen(absolute_key_url), relative_url, strlen(relative_url)+1);
-
-  return absolute_key_url;
+  len = end - absolute_url;
+  res = tvh_malloc(len + 1 + strlen(relative_url) + 1);
+  memcpy(res, absolute_url, len);
+  if (end == path)
+    res[len++] = '/';
+  strcpy(res + len, relative_url);
+  return res;
 }
 
 static int
@@ -439,6 +411,13 @@ url:
     url = iptv_http_get_url(hp, m);
     if (hp->hls_m3u == m)
       m = NULL;
+    if (url == NULL) {
+      /* the key belongs to the previous segment */
+      htsmsg_destroy(hp->hls_key);
+      hp->hls_key = NULL;
+      tvherror(LS_IPTV, "m3u contents parsing failed");
+      goto fin;
+    }
     if (hp->hls_key) {
       s = htsmsg_get_str(hp->hls_key, "METHOD");
       if (s == NULL || strcmp(s, "AES-128")) {
@@ -460,7 +439,7 @@ url:
         tvherror(LS_IPTV, "no URI in KEY attribute");
         goto end;
       }
-      if (memcmp(s, "../", strlen("../")) == 0) {
+      if (strncmp(s, "../", 3) == 0) {
         tvhtrace(LS_IPTV, "KEY URI: relative URL detected (%s), rewriting it", s);
         absolute_key_url = merge_absolute_and_relative_urls(url, s);
         s = absolute_key_url;
@@ -478,10 +457,6 @@ url:
       }
     }
     tvhtrace(LS_IPTV, "m3u url: '%s'", url);
-    if (url == NULL) {
-      tvherror(LS_IPTV, "m3u contents parsing failed");
-      goto fin;
-    }
 new_m3u:
     iptv_http_reconnect(hc, url);
 end:
