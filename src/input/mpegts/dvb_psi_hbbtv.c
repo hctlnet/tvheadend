@@ -169,30 +169,61 @@ dvberr:
   return NULL;
 }
 
-void
-dvb_psi_hbbtv_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
-{
-  elementary_stream_t *st = (elementary_stream_t *)mt->mt_opaque;
-  service_t *t = st->es_service;
-  int sect;
-  htsmsg_t *apps = dvb_psi_parse_hbbtv(mt, buf, len, &sect);
-  if (apps == NULL)
-    return;
-  if (t->s_hbbtv == NULL)
-    t->s_hbbtv = htsmsg_create_map();
-  if (apps) {
-    char buf[20];
-    snprintf(buf, sizeof(buf), "%d", sect);
-    htsmsg_set_msg(t->s_hbbtv, buf, apps);
-    service_request_save(t);
-  }
-}
-
+/*
+ * Handle the AIT of a service (mt_opaque). There is one table for each HbbTV
+ * stream of the service; dvb_pmt_callback() opens these tables and
+ * dvb_hbbtv_tables_close() closes them.
+ */
 int
 dvb_hbbtv_callback(mpegts_table_t *mt, const uint8_t *buf, int len, int tableid)
 {
-  dvb_psi_hbbtv_cb((mpegts_psi_table_t *)mt, buf, len);
+  service_t *t = mt->mt_opaque;
+  char key[20];
+  int sect;
+  htsmsg_t *apps = dvb_psi_parse_hbbtv((mpegts_psi_table_t *)mt, buf, len, &sect);
+
+  if (apps == NULL)
+    return 0;
+  if (t->s_hbbtv == NULL)
+    t->s_hbbtv = htsmsg_create_map();
+  snprintf(key, sizeof(key), "%d", sect);
+  htsmsg_set_msg(t->s_hbbtv, key, apps);
+  service_request_save(t);
   return 0;
+}
+
+/*
+ * Close the AIT tables of a service whose PID no longer carries an HbbTV
+ * stream, or all of them if the service is being deleted. This must not be
+ * called with s_stream_mutex held: closing a table takes the output lock of the
+ * input, and the input thread takes these two locks in the opposite order.
+ */
+void
+dvb_hbbtv_tables_close(mpegts_service_t *s, int all)
+{
+  mpegts_mux_t *mm = s->s_dvb_mux;
+  mpegts_table_t *mt;
+  elementary_stream_t *es;
+
+  lock_assert(&global_lock);
+
+  do {
+    tvh_mutex_lock(&mm->mm_tables_lock);
+    LIST_FOREACH(mt, &mm->mm_tables, mt_link) {
+      if (mt->mt_opaque != s || mt->mt_callback != dvb_hbbtv_callback)
+        continue;
+      es = NULL;
+      if (!all)
+        TAILQ_FOREACH(es, &s->s_components.set_all, es_link)
+          if (es->es_pid == mt->mt_pid && es->es_type == SCT_HBBTV)
+            break;
+      if (es == NULL)
+        break;
+    }
+    tvh_mutex_unlock(&mm->mm_tables_lock);
+    if (mt)
+      mpegts_table_destroy(mt);
+  } while (mt);
 }
 
 /*

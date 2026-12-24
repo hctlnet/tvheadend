@@ -30,6 +30,7 @@
 #include "descrambler/dvbcam.h"
 #include "descrambler/caclient.h"
 #include "dvbbuffer/tvh_dvbbuffer.h"
+#include "dvb_psi_hbbtv.h"
 
 /* **************************************************************************
  * Class definition
@@ -1677,6 +1678,10 @@ mpegts_service_delete ( service_t *t, int delconf )
   if (delconf)
     constcw_service_deleted(t);
 #endif
+
+  /* Close its tables, they would still write to the service */
+  if (mm)
+    dvb_hbbtv_tables_close(ms, 1);
 
   /* Free memory */
   if (t->s_type == STYPE_STD)

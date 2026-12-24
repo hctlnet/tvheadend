@@ -388,17 +388,6 @@ dvb_pmt_ait_probe_pids(mpegts_service_t *s, uint16_t *out, int max)
   return n;
 }
 
-/**
- *
- */
-static void
-dvb_pmt_hbbtv_table_remove(mpegts_mux_t *mm, elementary_stream_t *st)
-{
-  mpegts_table_t *mt = mpegts_table_find(mm, "hbbtv", st);
-  if (mt)
-    mpegts_table_destroy(mt);
-}
-
 /*
  * The RDS of an audio stream (MPEG audio, AAC) whose ancillary data
  * descriptor tells RDS via UECP: the UECP frames in its audio frames - at
@@ -1005,8 +994,6 @@ dvb_psi_parse_pmt
      * its PID and would be that one else, kept with its old type) */
     st = elementary_stream_find(set, set->set_pcr_pid);
     if (st && st->es_delete_me && st->es_type != SCT_PCR) {
-      if (st->es_type == SCT_HBBTV)
-        dvb_pmt_hbbtv_table_remove(mt->mt_mux, st);
       elementary_set_stream_destroy(set, st);
       update |= PMT_UPDATE_STREAM_DELETED;
     }
@@ -1028,8 +1015,6 @@ dvb_psi_parse_pmt
     }
 
     if(st->es_delete_me) {
-      if (st->es_type == SCT_HBBTV)
-        dvb_pmt_hbbtv_table_remove(mt->mt_mux, st);
       elementary_set_stream_destroy(set, st);
       update |= PMT_UPDATE_STREAM_DELETED;
     }
@@ -1148,6 +1133,7 @@ dvb_pmt_callback
     s->s_verified = 1;
   }
   tvh_mutex_unlock(&s->s_stream_mutex);
+  dvb_hbbtv_tables_close(s, 0);
   if (restart)
     service_restart((service_t*)s);
   if (update & (PMT_UPDATE_NEW_CA_STREAM|PMT_UPDATE_NEW_CAID|
@@ -1159,7 +1145,7 @@ dvb_pmt_callback
     tvhdebug(mt->mt_subsys, "%s:    install hbbtv pid %04X (%d)",
              mt->mt_name, es->es_pid, es->es_pid);
     mpegts_table_add(mm, DVB_HBBTV_BASE, DVB_HBBTV_MASK,
-                     dvb_hbbtv_callback, es, "hbbtv", LS_TBL_BASE,
+                     dvb_hbbtv_callback, s, "hbbtv", LS_TBL_BASE,
                      MT_CRC | MT_FULL | MT_QUICKREQ | MT_ONESHOT,
                      es->es_pid, MPS_WEIGHT_HBBTV_SCAN);
 
