@@ -1136,7 +1136,7 @@ rtsp_parse_cmd
 
   has_args = !TAILQ_EMPTY(&hc->hc_req_args);
 
-  fe = atoi(http_arg_get_remove(&hc->hc_req_args, "fe") ?: 0);
+  fe = atoi(http_arg_get_remove(&hc->hc_req_args, "fe") ?: "0");
   fe = satip_server_conf.satip_drop_fe ? 0 : fe;
   s = http_arg_get_remove(&hc->hc_req_args, "addpids");
   if (parse_pids(s, &addpids)) goto end;
@@ -1145,9 +1145,9 @@ rtsp_parse_cmd
   s = http_arg_get_remove(&hc->hc_req_args, "pids");
   if (parse_pids(s, &pids)) goto end;
   msys = msys_to_tvh(hc);
-  freq = atof(http_arg_get_remove(&hc->hc_req_args, "freq")) * 1000;
+  freq = atof(http_arg_get_remove(&hc->hc_req_args, "freq") ?: "0") * 1000;
   *valid = freq >= 10000;
-  weight = atoi(http_arg_get_remove(&hc->hc_req_args, "tvhweight"));
+  weight = atoi(http_arg_get_remove(&hc->hc_req_args, "tvhweight") ?: "0");
 
   if (addpids.count > 0 || delpids.count > 0) {
     if (cmd == RTSP_CMD_SETUP)
