@@ -466,6 +466,7 @@ http_client_connect ( void *aux, http_ver_t ver, const char *scheme,
                       const char *host, int port, const char *bindaddr );
 void http_client_register ( http_client_t *hc );
 void http_client_close ( http_client_t *hc );
+int http_client_callback_lock ( http_client_t *hc, tvh_mutex_t *mutex );
 
 int http_client_send( http_client_t *hc, http_cmd_t cmd,
                       const char *path, const char *query,

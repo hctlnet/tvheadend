@@ -115,7 +115,11 @@ download_fetch_complete(http_client_t *hc)
       last_url++;
   }
 
-  tvh_mutex_lock(&global_lock);
+  /* The thread that holds the lock may be closing this client. */
+  if (http_client_callback_lock(hc, &global_lock)) {
+    urlreset(&u);
+    return 0;
+  }
 
   if (dn->http_client == NULL)
     goto out;

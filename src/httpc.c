@@ -1674,6 +1674,29 @@ http_client_register( http_client_t *hc )
 }
 
 /*
+ * Lock a mutex from within a callback
+ *
+ * A thread that closes the client waits for the callback to finish, and it may
+ * be holding this very mutex (usually global_lock). Returns zero with the mutex
+ * locked, or -1 if the client is being closed.
+ */
+int
+http_client_callback_lock ( http_client_t *hc, tvh_mutex_t *mutex )
+{
+  int closing;
+
+  while (tvh_mutex_trylock(mutex)) {
+    tvh_mutex_lock(&http_lock);
+    closing = hc->hc_shutdown_wait;
+    tvh_mutex_unlock(&http_lock);
+    if (closing)
+      return -1;
+    tvh_safe_usleep(1000);
+  }
+  return 0;
+}
+
+/*
  * Cancel
  *
  * This function is not allowed to be called inside the callbacks for
@@ -1687,18 +1710,20 @@ http_client_close ( http_client_t *hc )
   if (hc == NULL)
     return;
 
-  if (hc->hc_efd == http_poll) { /* http_client_thread */
-    tvh_mutex_lock(&http_lock);
-    hc->hc_shutdown_wait = 1;
-    while (hc->hc_running)
-      tvh_cond_wait(&http_cond, &http_lock);
-    if (hc->hc_efd) {
-      tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
-      TAILQ_REMOVE(&http_clients, hc, hc_link);
-      hc->hc_efd = NULL;
-    }
-    tvh_mutex_unlock(&http_lock);
+  /* The HTTP thread may still be running a callback of a client that is no
+   * longer in its list: a finished connection is removed before the callback
+   * is called. */
+  tvh_mutex_lock(&http_lock);
+  hc->hc_shutdown_wait = 1;
+  while (hc->hc_running)
+    tvh_cond_wait(&http_cond, &http_lock);
+  /* Both are NULL after http_client_done(). */
+  if (hc->hc_efd != NULL && hc->hc_efd == http_poll) {
+    tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
+    TAILQ_REMOVE(&http_clients, hc, hc_link);
+    hc->hc_efd = NULL;
   }
+  tvh_mutex_unlock(&http_lock);
   tvh_mutex_lock(&hc->hc_mutex);
   while (http_client_busy(hc)) {
     tvh_mutex_unlock(&hc->hc_mutex);
