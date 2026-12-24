@@ -653,10 +653,11 @@ iptv_http_stop
   http_priv_t *hp = im->im_data;
 
   hp->shutdown = 1;
-  gtimer_disarm(&hp->kick_timer);
   tvh_mutex_unlock(&iptv_lock);
   http_client_close(hp->hc);
   tvh_mutex_lock(&iptv_lock);
+  /* The last data may have armed this timer. */
+  gtimer_disarm(&hp->kick_timer);
   hp->hc = NULL;
   im->im_data = NULL;
   iptv_http_free(hp);
