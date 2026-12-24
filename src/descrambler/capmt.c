@@ -231,6 +231,7 @@ typedef struct capmt_message {
 struct capmt;
 typedef struct capmt_opaque {
   struct capmt    *capmt;
+  mpegts_mux_t    *mux;       /* the mux where the pid is open */
   uint16_t         adapter;
   uint16_t         pid;
   uint32_t         pid_refs;
@@ -395,13 +396,59 @@ capmt_poll_rem(capmt_t *capmt, int fd)
   return tvhpoll_rem1(capmt->capmt_poll, fd);
 }
 
+/*
+ * These two functions release capmt_mutex while they call into the mux, because
+ * sections are delivered with a mux lock held and then wait for capmt_mutex.
+ * The service may stop in the meantime and take the mux with it, so a reference
+ * to the mux is held for that long.
+ */
 static void
-capmt_pid_add(capmt_t *capmt, int adapter, int pid, mpegts_service_t *s)
+capmt_pid_open(capmt_t *capmt, capmt_opaque_t *o, mpegts_mux_t *mux, mpegts_service_t *s)
+{
+  const int pid = o->ecm > 0 ? DESCRAMBLER_ECM_PID(o->pid) : o->pid;
+
+  mpegts_mux_grab(mux);
+  o->mux = mux;
+  tvh_mutex_unlock(&capmt->capmt_mutex);
+  descrambler_open_pid(mux, o, pid, capmt_table_input, (service_t *)s);
+  tvh_mutex_lock(&capmt->capmt_mutex);
+  if (o->mux != mux) {        /* capmt_pid_close() was faster */
+    tvh_mutex_unlock(&capmt->capmt_mutex);
+    descrambler_close_pid(mux, o, pid);
+    tvh_mutex_lock(&capmt->capmt_mutex);
+  }
+  mpegts_mux_release(mux);
+}
+
+static void
+capmt_pid_close(capmt_t *capmt, capmt_opaque_t *o)
+{
+  /* ECM pids were opened with the fast table flag (capmt_pid_open), close
+   * them the same way - otherwise the descrambler section and its last ECM
+   * stay on a mux which keeps running, and the same ECM is not forwarded
+   * again on the next start of the service */
+  const int pid = o->ecm > 0 ? DESCRAMBLER_ECM_PID(o->pid) : o->pid;
+  mpegts_mux_t *mux = o->mux;
+
+  o->pid = PID_BLOCKED;
+  o->pid_refs = 0;
+  o->ecm = -1;
+  o->mux = NULL;
+  if (mux) {
+    mpegts_mux_grab(mux);
+    tvh_mutex_unlock(&capmt->capmt_mutex);
+    descrambler_close_pid(mux, o, pid);
+    tvh_mutex_lock(&capmt->capmt_mutex);
+    mpegts_mux_release(mux);
+  }
+  o->pid = PID_UNUSED;
+}
+
+static void
+capmt_pid_add(capmt_t *capmt, int adapter, int pid, mpegts_mux_t *mux, mpegts_service_t *s)
 {
   capmt_adapter_t *ca = &capmt->capmt_adapters[adapter];
   capmt_opaque_t *o = NULL, *t;
-  mpegts_mux_instance_t *mmi;
-  mpegts_mux_t *mux;
   int i = 0, ecm = s != NULL;
 
   lock_assert(&capmt->capmt_mutex);
@@ -423,16 +470,9 @@ capmt_pid_add(capmt_t *capmt, int adapter, int pid, mpegts_service_t *s)
     o->pid      = pid;
     o->pid_refs = 1;
     o->ecm      = ecm;
-    mmi         = ca->ca_tuner ? LIST_FIRST(&ca->ca_tuner->mi_mux_active) : NULL;
-    mux         = mmi ? mmi->mmi_mux : NULL;
-    tvhtrace(LS_CAPMT, "%s: adding pid %d adapter %d, tuner %p, mmi %p, mux %p", capmt_name(capmt), pid, adapter, ca->ca_tuner, mmi, mux);
-    if (mux) {
-      tvh_mutex_unlock(&capmt->capmt_mutex);
-      descrambler_open_pid(mux, o,
-                           s ? DESCRAMBLER_ECM_PID(pid) : pid,
-                           capmt_table_input, (service_t *)s);
-      tvh_mutex_lock(&capmt->capmt_mutex);
-    }
+    tvhtrace(LS_CAPMT, "%s: adding pid %d adapter %d, tuner %p, mux %p", capmt_name(capmt), pid, adapter, ca->ca_tuner, mux);
+    if (mux)
+      capmt_pid_open(capmt, o, mux, s);
   }
 }
 
@@ -441,8 +481,6 @@ capmt_pid_remove(capmt_t *capmt, int adapter, int pid, uint32_t flags)
 {
   capmt_adapter_t *ca = &capmt->capmt_adapters[adapter];
   capmt_opaque_t *o;
-  mpegts_mux_instance_t *mmi;
-  mpegts_mux_t *mux;
   int i = 0, ecm = (flags & CAPMT_MSG_FAST) != 0;
 
   lock_assert(&capmt->capmt_mutex);
@@ -453,73 +491,27 @@ capmt_pid_remove(capmt_t *capmt, int adapter, int pid, uint32_t flags)
     o = &ca->ca_pids[i];
     if (o->pid == pid && o->ecm == ecm) {
       if (--o->pid_refs == 0)
-        break;
+        capmt_pid_close(capmt, o);
       return;
     }
   }
-  if (i >= MAX_PIDS)
-    return;
-  mmi = ca->ca_tuner ? LIST_FIRST(&ca->ca_tuner->mi_mux_active) : NULL;
-  mux = mmi ? mmi->mmi_mux : NULL;
-  o->pid = PID_BLOCKED;
-  o->pid_refs = 0;
-  if (o->ecm)
-    pid = DESCRAMBLER_ECM_PID(pid);
-  o->ecm = -1;
-  if (mux) {
-    tvh_mutex_unlock(&capmt->capmt_mutex);
-    descrambler_close_pid(mux, o, pid);
-    tvh_mutex_lock(&capmt->capmt_mutex);
-  }
-  o->pid = PID_UNUSED;
 }
 
+/*
+ * Close the pids of an adapter. If a mux is given, only its pids are closed.
+ */
 static void
-capmt_pid_flush_adapter(capmt_t *capmt, int adapter)
+capmt_pid_flush_adapter(capmt_t *capmt, int adapter, mpegts_mux_t *mux)
 {
-  capmt_adapter_t *ca;
-  mpegts_mux_instance_t *mmi;
-  mpegts_input_t *tuner;
-  mpegts_mux_t *mux;
+  capmt_adapter_t *ca = &capmt->capmt_adapters[adapter];
   capmt_opaque_t *o;
-  int pid, i;
+  int i;
 
-  tvhtrace(LS_CAPMT, "%s: pid flush for adapter %d", capmt_name(capmt), adapter);
-  ca = &capmt->capmt_adapters[adapter];
-  tuner = capmt->capmt_adapters[adapter].ca_tuner;
-  if (tuner == NULL) {
-    /* clean all pids (to be sure) */
-    for (i = 0; i < MAX_PIDS; i++) {
-      o = &ca->ca_pids[i];
-      o->pid = PID_UNUSED;
-      o->pid_refs = 0;
-    }
-    return;
-  }
-  mmi = LIST_FIRST(&tuner->mi_mux_active);
-  mux = mmi ? mmi->mmi_mux : NULL;
+  tvhtrace(LS_CAPMT, "%s: pid flush for adapter %d, mux %p", capmt_name(capmt), adapter, mux);
   for (i = 0; i < MAX_PIDS; i++) {
     o = &ca->ca_pids[i];
-    pid = o->pid;
-    if (pid == PID_UNUSED || pid == PID_BLOCKED)
-      continue;
-    if (pid > 0) {
-      o->pid = PID_BLOCKED;
-      o->pid_refs = 0;
-      /* ECM pids were opened with the fast table flag (capmt_pid_add),
-       * close them the same way - otherwise the descrambler section and
-       * its last ECM stay on a mux which keeps running, and the same ECM
-       * is not forwarded again on the next start of the service */
-      if (o->ecm > 0)
-        pid = DESCRAMBLER_ECM_PID(pid);
-      o->ecm = -1;
-      if (mux) {
-        tvh_mutex_unlock(&capmt->capmt_mutex);
-        descrambler_close_pid(mux, &ca->ca_pids[i], pid);
-        tvh_mutex_lock(&capmt->capmt_mutex);
-      }
-      o->pid = PID_UNUSED;
-    }
+    if (o->pid != PID_UNUSED && o->pid != PID_BLOCKED && (mux == NULL || o->mux == mux))
+      capmt_pid_close(capmt, o);
   }
 }
 
@@ -528,7 +520,7 @@ capmt_pid_flush(capmt_t *capmt)
 {
   int adapter;
   for (adapter = 0; adapter < MAX_CA; adapter++)
-    capmt_pid_flush_adapter(capmt, adapter);
+    capmt_pid_flush_adapter(capmt, adapter, NULL);
 }
 
 /*
@@ -967,7 +959,7 @@ capmt_service_destroy(th_descrambler_t *td)
 {
   capmt_service_t *ct = (capmt_service_t *)td, *ct2;
   mpegts_service_t *s = (mpegts_service_t *)ct->td_service;
-  int oscam_new = capmt_oscam_new(ct->ct_capmt);
+  int oscam_new = capmt_oscam_new(ct->ct_capmt), last = 1;
   capmt_caid_ecm_t *cce;
   capmt_t *capmt = ct->ct_capmt;
 
@@ -997,11 +989,17 @@ capmt_service_destroy(th_descrambler_t *td)
   if (oscam_new)
     capmt_enumerate_services(capmt, 1);
 
+  /* Close the pids along with the last service on their mux. An input may have
+   * more than one active mux (IPTV, sub-muxes). */
   LIST_FOREACH(ct2, &capmt->capmt_services, ct_link)
-    if (ct2->ct_adapter == ct->ct_adapter)
-      break;
-  if (ct2 == NULL) {
-    capmt_pid_flush_adapter(capmt, ct->ct_adapter);
+    if (ct2->ct_adapter == ct->ct_adapter) {
+      last = 0;
+      if (((mpegts_service_t *)ct2->td_service)->s_dvb_mux == s->s_dvb_mux)
+        break;
+    }
+  if (ct2 == NULL)
+    capmt_pid_flush_adapter(capmt, ct->ct_adapter, last ? NULL : s->s_dvb_mux);
+  if (last) {
     capmt_filter_flush_adapter(capmt, ct->ct_adapter);
     capmt->capmt_adapters[ct->ct_adapter].ca_tuner = NULL;
   }
@@ -1060,8 +1058,9 @@ capmt_set_filter(capmt_t *capmt, int adapter, sbuf_t *sb, int offset)
   capmt_filters_t *cf;
   capmt_service_t *ct;
   mpegts_service_t *t;
+  mpegts_mux_t *mux;
   capmt_caid_ecm_t *cce;
-  int i, flags = 0, add = 0;
+  int i, flags, old, add = 0;
   uint16_t caid;
 
   tvhtrace(LS_CAPMT, "%s: setting filter: adapter=%d, demux=%d, filter=%d, pid=%d",
@@ -1072,18 +1071,26 @@ capmt_set_filter(capmt_t *capmt, int adapter, sbuf_t *sb, int offset)
       pid > 8191)
     return;
   tvh_mutex_lock(&capmt->capmt_mutex);
+again:
   cf = &capmt->capmt_demuxes.filters[demux_index];
   if (cf->max && cf->adapter != adapter)
     goto end;
 
   /* ECM messages have the higher priority */
   t = NULL;
+  mux = NULL;
   caid = 0;
+  flags = 0;
   LIST_FOREACH(ct, &capmt->capmt_services, ct_link) {
+    if (ct->ct_adapter != adapter)
+      continue;
+    if (mux == NULL)          /* for a pid that belongs to no service (EMM) */
+      mux = ((mpegts_service_t *)ct->td_service)->s_dvb_mux;
     LIST_FOREACH(cce, &ct->ct_caid_ecm, cce_link)
       if (cce->cce_ecmpid == pid) {
         flags = CAPMT_MSG_FAST;
         t = cce->cce_service;
+        mux = t->s_dvb_mux;
         caid = cce->cce_caid;
         goto service_found;
       }
@@ -1115,8 +1122,12 @@ cont:
   if (filter->pid == PID_UNUSED) {
     add = 1;
   } else if (pid != filter->pid || flags != filter->flags) {
-    capmt_pid_remove(capmt, adapter, filter->pid, filter->flags);
-    add = 1;
+    i = filter->pid;
+    old = filter->flags;
+    filter->pid = PID_UNUSED;
+    capmt_pid_remove(capmt, adapter, i, old);
+    /* This may have released the mutex, and the service may be gone by now. */
+    goto again;
   }
   filter->pid = pid;
   filter->flags = flags;
@@ -1127,7 +1138,7 @@ cont:
   for (i = 0; i < DMX_FILTER_SIZE; i++)
     filter->filter.filter[i] &= filter->filter.mask[i];
   if (add)
-    capmt_pid_add(capmt, adapter, pid, t);
+    capmt_pid_add(capmt, adapter, pid, mux, t);
   /* Update the max values */
   if (capmt->capmt_demuxes.max <= demux_index)
     capmt->capmt_demuxes.max = demux_index + 1;
@@ -2007,8 +2018,7 @@ capmt_thread(void *aux)
 {
   capmt_t *capmt = aux;
   capmt_adapter_t *ca;
-  capmt_opaque_t *t;
-  int d, i, j, fatal;
+  int d, i, fatal;
   int64_t mono;
 
   tvhinfo(LS_CAPMT, "%s active", capmt_name(capmt));
@@ -2016,16 +2026,12 @@ capmt_thread(void *aux)
   while (atomic_get(&capmt->capmt_running)) {
     fatal = 0;
     tvh_mutex_lock(&capmt->capmt_mutex);
+    capmt_pid_flush(capmt);
     for (i = 0; i < MAX_CA; i++) {
       ca = &capmt->capmt_adapters[i];
       ca->ca_number = i;
       ca->ca_sock = -1;
       memset(&ca->ca_info, 0, sizeof(ca->ca_info));
-      for (j = 0; j < MAX_PIDS; j++) {
-        t = &ca->ca_pids[j];
-        t->pid = PID_UNUSED;
-        t->pid_refs = 0;
-      }
     }
     for (i = 0; i < MAX_SOCKETS; i++) {
       capmt->sids[i] = 0;
