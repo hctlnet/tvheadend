@@ -3613,6 +3613,51 @@ dvr_variant_renamed
 }
 
 /**
+ * The default variant of the channel has changed, and the schedule is about to
+ * show the new one. Each variant has its own event IDs. The scheduled entries
+ * keep the IDs of the variant they are for, and use those of the new default
+ * variant for their events of the schedule.
+ */
+void
+dvr_variant_default_changed(channel_t *ch, const char *old)
+{
+  const char *def = channel_variant_default(ch);
+  const epg_variant_event_t *ev;
+  dvr_entry_t *de, *next;
+  uint16_t own, eid;
+
+  for (de = LIST_FIRST(&ch->ch_dvrs); de; de = next) {
+    next = LIST_NEXT(de, de_channel_link);
+    if (de->de_sched_state != DVR_SCHEDULED)
+      continue;
+    if (!channel_variant_has_name(ch, de->de_variant))
+      own = 0;        /* for the default variant, whichever that is */
+    else if (strcmp(de->de_variant, old))
+      own = dvr_entry_variant_eid(de);
+    else if (de->de_bcast || de->de_replaced_eid == 0)
+      own = de->de_dvb_eid;
+    else
+      own = de->de_replaced_eid;
+    eid = own;
+    if (de->de_bcast) {
+      ev = epg_variant_event_find(ch, def, de->de_bcast->start);
+      if (own == 0 || dvr_entry_other_variant(de))
+        eid = ev && dvr_entry_title_cmp(de, ev->title) > 0 ? ev->eid : 0;
+      if (!dvr_entry_other_variant(de))
+        own = 0;
+    } else {
+      own = 0;
+    }
+    if (de->de_dvb_eid == eid && de->de_variant_eid == own && de->de_replaced_eid == 0)
+      continue;
+    de->de_dvb_eid = eid;
+    de->de_variant_eid = own;
+    de->de_replaced_eid = 0;
+    idnode_changed(&de->de_id);
+  }
+}
+
+/**
  * The channel has no service any more, they are variants of another one
  */
 void

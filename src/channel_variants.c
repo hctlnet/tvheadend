@@ -259,8 +259,10 @@ channel_variant_refresh(channel_t *ch)
   ch->ch_variant_active = def ? tvh_strdup(def) : NULL;
   if (def == NULL)
     epg_variant_free(ch);
-  else if (old)
+  else if (old) {
+    dvr_variant_default_changed(ch, old);
     epg_variant_default_changed(ch);
+  }
   free(old);
 }
 

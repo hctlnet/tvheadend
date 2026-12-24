@@ -670,6 +670,10 @@ void dvr_autorec_variant_renamed
 void dvr_timerec_variant_renamed
   (channel_t *ch, const char **from, const char **to, int count);
 
+/* The default variant of the channel is no longer old. The schedule is about to
+ * show the events of the new one. */
+void dvr_variant_default_changed(channel_t *ch, const char *old);
+
 /* The services of a channel went to another one, as its variant (old/new:
  * the names they had and have): what was to be recorded from the channel
  * is recorded from that one */
