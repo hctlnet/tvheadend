@@ -400,6 +400,9 @@ struct http_client {
   char        *hc_location;
   uint8_t      hc_running;	/* outside hc_mutex */
   uint8_t      hc_shutdown_wait;/* outside hc_mutex */
+  void       (*hc_later)(http_client_t *hc); /* see http_client_call_later(), outside hc_mutex */
+  int64_t      hc_later_time;
+  TAILQ_ENTRY(http_client) hc_later_link;
   int          hc_refcnt;       /* callback protection - outside hc_mutex */
   int          hc_redirects;
   int          hc_result;
@@ -467,6 +470,7 @@ http_client_connect ( void *aux, http_ver_t ver, const char *scheme,
 void http_client_register ( http_client_t *hc );
 void http_client_close ( http_client_t *hc );
 int http_client_callback_lock ( http_client_t *hc, tvh_mutex_t *mutex );
+void http_client_call_later ( http_client_t *hc, int ms, void (*cb)(http_client_t *hc) );
 
 int http_client_send( http_client_t *hc, http_cmd_t cmd,
                       const char *path, const char *query,

@@ -86,6 +86,7 @@ http_client_testsuite_run( void );
 static int                      http_running;
 static tvhpoll_t               *http_poll;
 static TAILQ_HEAD(,http_client) http_clients;
+static TAILQ_HEAD(,http_client) http_later;     /* clients with a scheduled call */
 static tvh_mutex_t          http_lock;
 static tvh_cond_t               http_cond;
 static th_pipe_t                http_pipe;
@@ -1451,6 +1452,44 @@ http_client_ssl_peer_verify( http_client_t *hc, int verify )
 }
 
 /*
+ * Run the calls scheduled with http_client_call_later() that are due. Returns
+ * the time until the next one in ms, or -1 if there is none.
+ */
+static int
+http_client_run_later ( void )
+{
+  void (*cb)(http_client_t *hc);
+  http_client_t *hc;
+  int64_t now, next;
+
+  tvh_mutex_lock(&http_lock);
+again:
+  now = getmonoclock();
+  next = INT64_MAX;
+  TAILQ_FOREACH(hc, &http_later, hc_later_link) {
+    if (hc->hc_shutdown_wait)
+      continue;                 /* http_client_close() removes it */
+    if (hc->hc_later_time > now) {
+      next = MIN(next, hc->hc_later_time - now);
+      continue;
+    }
+    cb = hc->hc_later;
+    hc->hc_later = NULL;
+    TAILQ_REMOVE(&http_later, hc, hc_later_link);
+    hc->hc_running = 1;
+    tvh_mutex_unlock(&http_lock);
+    cb(hc);
+    tvh_mutex_lock(&http_lock);
+    hc->hc_running = 0;
+    if (hc->hc_shutdown_wait)
+      tvh_cond_signal(&http_cond, 1);
+    goto again;
+  }
+  tvh_mutex_unlock(&http_lock);
+  return next == INT64_MAX ? -1 : mono2ms(next + ms2mono(1) - 1);
+}
+
+/*
  * Data thread
  */
 static void *
@@ -1462,7 +1501,7 @@ http_client_thread ( void *p )
   char c;
 
   while (atomic_get(&http_running)) {
-    n = tvhpoll_wait(http_poll, &ev, 1, -1);
+    n = tvhpoll_wait(http_poll, &ev, 1, http_client_run_later());
     if (n < 0) {
       if (atomic_get(&http_running) && !ERRNO_AGAIN(errno))
         tvherror(LS_HTTPC, "tvhpoll_wait() error");
@@ -1675,6 +1714,23 @@ http_client_register( http_client_t *hc )
 }
 
 /*
+ * Schedule a call from the HTTP thread after the given time in ms. It is made
+ * even if the connection has been closed by then. Use this only from a client
+ * callback: the thread checks the scheduled calls before it waits again, but it
+ * is not woken up for a new one.
+ */
+void
+http_client_call_later ( http_client_t *hc, int ms, void (*cb)(http_client_t *hc) )
+{
+  tvh_mutex_lock(&http_lock);
+  if (hc->hc_later == NULL)
+    TAILQ_INSERT_TAIL(&http_later, hc, hc_later_link);
+  hc->hc_later = cb;
+  hc->hc_later_time = getmonoclock() + ms2mono(ms);
+  tvh_mutex_unlock(&http_lock);
+}
+
+/*
  * Lock a mutex from within a callback
  *
  * A thread that closes the client waits for the callback to finish, and it may
@@ -1718,6 +1774,10 @@ http_client_close ( http_client_t *hc )
   hc->hc_shutdown_wait = 1;
   while (hc->hc_running)
     tvh_cond_wait(&http_cond, &http_lock);
+  if (hc->hc_later != NULL) {
+    TAILQ_REMOVE(&http_later, hc, hc_later_link);
+    hc->hc_later = NULL;
+  }
   /* Both are NULL after http_client_done(). */
   if (hc->hc_efd != NULL && hc->hc_efd == http_poll) {
     tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
@@ -1770,6 +1830,7 @@ http_client_init ( void )
   tvh_mutex_init(&http_lock, NULL);
   tvh_cond_init(&http_cond, 1);
   TAILQ_INIT(&http_clients);
+  TAILQ_INIT(&http_later);
 
   /* Setup pipe */
   tvh_pipe(O_NONBLOCK, &http_pipe);

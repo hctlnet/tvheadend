@@ -44,6 +44,8 @@ typedef struct http_priv {
   uint64_t       off;
   char          *host_url;
   int64_t        hls_seq;       /* number of the next segment */
+  int64_t        hls_list_seq;  /* number of the first segment in the newest list */
+  int            hls_list_back; /* the last list was older than the newest one */
   char          *hls_url;
   uint8_t        hls_url2;
   uint8_t        hls_encrypted;
@@ -71,8 +73,8 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
 {
   htsmsg_t *items, *item, *inf, *sel = NULL, *key;
   htsmsg_field_t *f;
-  int64_t seq, bandwidth, sel_bandwidth = 0;
-  int num, width, height, sel_width = 0, sel_height = 0;
+  int64_t seq, first, bandwidth, sel_bandwidth = 0;
+  int num, back, width, height, sel_width = 0, sel_height = 0;
   const char *s;
 
   items = htsmsg_get_list(m, "items");
@@ -92,12 +94,27 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
       num = 0;
       if (items)
         HTSMSG_FOREACH(f, items) num++;
+      first = seq;
+      /* This list ends before the newest one started. Either it is an old copy
+       * (from a cache, or from another server behind the same address), or the
+       * server has restarted its numbering. In the second case, the next list
+       * looks like this as well. */
+      back = num > 0 && seq <= hp->hls_list_seq - num;
+      if (back && hp->hls_list_back) {
+        tvhdebug(LS_IPTV, "HLS - media sequence went back from %"PRId64" to %"PRId64,
+                 hp->hls_seq, seq);
+        hp->hls_seq = hp->hls_list_seq = seq;
+        back = 0;
+      }
+      hp->hls_list_back = back;
       /* skip the segments that were already played */
       for (; seq < hp->hls_seq && num > 0; seq++, num--)
         htsmsg_field_destroy(items, HTSMSG_FIRST(items));
       /* this is the first list, or we have missed some segments */
       if (hp->hls_seq < seq)
         hp->hls_seq = seq;
+      if (first > hp->hls_list_seq)
+        hp->hls_list_seq = first;
     }
     htsmsg_delete_field(m, "media-sequence");
   }
@@ -382,6 +399,46 @@ merge_absolute_and_relative_urls ( const char *absolute_url, const char *relativ
   return res;
 }
 
+/*
+ * Fetch the list again. The server may have closed the connection while we were
+ * waiting.
+ */
+static void
+iptv_http_reload ( http_client_t *hc )
+{
+  http_priv_t *hp = hc->hc_aux;
+
+  if (hp == NULL || hp->shutdown || hp->hls_url == NULL)
+    return;
+  if (hc->hc_efd == NULL)
+    http_client_register(hc);
+  iptv_http_reconnect(hc, hp->hls_url);
+}
+
+/*
+ * The list contains no new segment, either because the provider is late or
+ * because we got an old copy. Fetch it again after half the target duration
+ * (RFC 8216, section 6.3.4).
+ */
+static int
+iptv_http_wait_for_segment ( http_client_t *hc, http_priv_t *hp )
+{
+  htsmsg_t *m = hp->hls_m3u;
+  int64_t duration;
+
+  if (m == NULL || hp->hls_url == NULL || htsmsg_get_bool_or_default(m, "x-endlist", 0))
+    return 0;
+  duration = htsmsg_get_s64_or_default(m, "targetduration", 2);
+  duration = MINMAX(duration, 1, 20);
+  hp->hls_m3u = NULL;
+  hp->hls_url2 = 0;
+  htsmsg_destroy(m);
+  tvhdebug(LS_IPTV, "HLS - no new segment after %"PRId64", trying again in %"PRId64" ms",
+           hp->hls_seq - 1, duration * 500);
+  http_client_call_later(hc, duration * 500, iptv_http_reload);
+  return 1;
+}
+
 static int
 iptv_http_complete
   ( http_client_t *hc )
@@ -415,7 +472,8 @@ url:
       /* the key belongs to the previous segment */
       htsmsg_destroy(hp->hls_key);
       hp->hls_key = NULL;
-      tvherror(LS_IPTV, "m3u contents parsing failed");
+      if (!iptv_http_wait_for_segment(hc, hp))
+        tvherror(LS_IPTV, "m3u contents parsing failed");
       goto fin;
     }
     if (hp->hls_key) {
