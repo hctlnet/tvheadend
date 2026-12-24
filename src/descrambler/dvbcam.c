@@ -383,7 +383,7 @@ dvbcam_service_destroy(th_descrambler_t *td)
 #endif
 
   LIST_REMOVE(as, dvbcam_link);
-  LIST_REMOVE(td, td_service_link);
+  LIST_SAFE_REMOVE(td, td_service_link);
   TAILQ_REMOVE(&dvbcam_active_services, as, global_link);
   TAILQ_FOREACH(ac, &dvbcam_active_cams, global_link) {
     if (as->ac == ac) {
@@ -655,6 +655,11 @@ end:
 static void
 dvbcam_free(caclient_t *cac)
 {
+  dvbcam_t *dc = (dvbcam_t *)cac;
+  dvbcam_active_service_t *as;
+
+  while ((as = LIST_FIRST(&dc->services)) != NULL)
+    descrambler_remove((th_descrambler_t *)as);
 }
 
 /*

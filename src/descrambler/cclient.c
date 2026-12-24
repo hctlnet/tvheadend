@@ -519,6 +519,7 @@ forbid:
     es->es_resolved = 1;
 
     es3 = *es;
+    ct->cs_busy++;
     tvh_mutex_unlock(&cc->cc_mutex);
     descrambler_keys((th_descrambler_t *)ct, key_type, 0, key_even, key_odd);
     snprintf(chaninfo, sizeof(chaninfo), "%s:%i", cc->cc_hostname, cc->cc_port);
@@ -528,6 +529,8 @@ forbid:
                        es3.es_capid, delay,
                        1, "", chaninfo, cc->cc_id);
     tvh_mutex_lock(&cc->cc_mutex);
+    ct->cs_busy--;
+    tvh_cond_signal(&cc->cc_cond, 1);
   }
 }
 
@@ -1070,45 +1073,45 @@ end:
 }
 
 /**
- * cc_mutex is held
- */
-static void
-cc_service_destroy0(cclient_t *cc, th_descrambler_t *td)
-{
-  cc_service_t *ct = (cc_service_t *)td;
-  int i, pid;
-
-  for (i = 0; i < ct->cs_epids.count; i++) {
-    pid = DESCRAMBLER_ECM_PID(ct->cs_epids.pids[i].pid);
-    descrambler_close_pid(ct->cs_mux, ct, pid);
-  }
-  mpegts_pid_done(&ct->cs_epids);
-
-  cc_service_ecm_pid_free(ct);
-
-  LIST_REMOVE(td, td_service_link);
-
-  LIST_REMOVE(ct, cs_link);
-
-  free(ct->td_nicename);
-  free(ct);
-
-  if (LIST_EMPTY(&cc->cc_services) && cc->cc_no_services)
-    cc->cc_no_services(cc);
-}
-
-/**
- * cc_mutex is held
+ * global_lock is held
  */
 static void
 cc_service_destroy(th_descrambler_t *td)
 {
   cc_service_t *ct = (cc_service_t *)td;
   cclient_t *cc = ct->cs_client;
+  int i, pid;
 
   tvh_mutex_lock(&cc->cc_mutex);
-  cc_service_destroy0(cc, td);
+
+  for (i = 0; i < ct->cs_epids.count; i++) {
+    pid = DESCRAMBLER_ECM_PID(ct->cs_epids.pids[i].pid);
+    descrambler_close_pid(ct->cs_mux, ct, pid);
+  }
+
+  LIST_SAFE_REMOVE(td, td_service_link);
+
+  LIST_REMOVE(ct, cs_link);
+
+  if (LIST_EMPTY(&cc->cc_services) && cc->cc_no_services)
+    cc->cc_no_services(cc);
+
+  /* The client thread may still be in cc_ecm_reply(). */
+  while (ct->cs_busy)
+    tvh_cond_wait(&cc->cc_cond, &cc->cc_mutex);
+
+  /* The input thread may be in cc_table_input() with the last section of a
+   * closed PID, waiting for the mutex. */
+  ct->td_keystate = DS_IDLE;
+
   tvh_mutex_unlock(&cc->cc_mutex);
+
+  descrambler_wait_input(ct->cs_mux);
+
+  mpegts_pid_done(&ct->cs_epids);
+  cc_service_ecm_pid_free(ct);
+  free(ct->td_nicename);
+  free(ct);
 }
 
 /**
@@ -1158,8 +1161,10 @@ cc_service_start(caclient_t *cac, service_t *t)
     if (st) break;
   }
   if (!pcard) {
-    if (ct) cc_service_destroy0(cc, (th_descrambler_t*)ct);
-    goto end;
+    tvh_mutex_unlock(&t->s_stream_mutex);
+    tvh_mutex_unlock(&cc->cc_mutex);
+    if (ct) descrambler_remove((th_descrambler_t *)ct);
+    return;
   }
   if (ct) {
     reuse = 1;
@@ -1231,7 +1236,6 @@ add:
     tvhdebug(cc->cc_subsys, "%s: %s %susing CWC %s:%d",
              cc->cc_name, service_nicename(t), reuse ? "re" : "", cc->cc_hostname, cc->cc_port);
 
-end:
   tvh_mutex_unlock(&t->s_stream_mutex);
   tvh_mutex_unlock(&cc->cc_mutex);
 }
@@ -1246,7 +1250,7 @@ cc_free(caclient_t *cac)
   cc_service_t *ct;
 
   while((ct = LIST_FIRST(&cc->cc_services)) != NULL)
-    cc_service_destroy((th_descrambler_t *)ct);
+    descrambler_remove((th_descrambler_t *)ct);
 
   cc_free_cards(cc);
   free((void *)cc->cc_password);

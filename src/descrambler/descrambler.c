@@ -602,6 +602,85 @@ descrambler_service_stop ( service_t *t )
   }
 }
 
+/*
+ * Wait until the input thread no longer uses anything that was removed from the
+ * lists of a descrambler.
+ *
+ * The input thread walks through the descramblers of a service (ecm_reset())
+ * and passes the ECM sections to the clients without holding the locks of these
+ * lists, but it always holds the output lock of its input. Taking that lock
+ * once after the removal is therefore enough to be able to free the memory. The
+ * caller must not hold any lock that a client takes in its callbacks.
+ */
+void
+descrambler_wait_input ( mpegts_mux_t *mux )
+{
+  mpegts_input_t *mi;
+
+  lock_assert(&global_lock);
+  mi = mux && mux->mm_active ? mux->mm_active->mmi_input : NULL;
+  if (mi) {
+    tvh_mutex_lock(&mi->mi_output_lock);
+    tvh_mutex_unlock(&mi->mi_output_lock);
+  }
+}
+
+static void
+descrambler_count_states( service_t *t, th_descrambler_runtime_t *dr )
+{
+  th_descrambler_t *td;
+  int count = 0, fatal = 0, failed = 0, resolved = 0;
+
+  LIST_FOREACH(td, &t->s_descramblers, td_service_link) {
+    count++;
+    switch (td->td_keystate) {
+    case DS_FATAL:     fatal++;    break;
+    case DS_FORBIDDEN: failed++;   break;
+    case DS_RESOLVED : resolved++; break;
+    default: break;
+    }
+  }
+  dr->dr_ca_count = count;
+  dr->dr_ca_resolved = resolved;
+  dr->dr_ca_failed = failed;
+  dr->dr_ca_fatal = fatal;
+  tvhtrace(LS_DESCRAMBLER, "service \"%s\": %d descramblers (%d ok %d failed %d fatal)",
+                           t->s_nicename, count, resolved, failed, fatal);
+}
+
+/*
+ * Stop a single descrambler of a service that keeps running, because its client
+ * is being deleted or no longer has a card for the service.
+ */
+void
+descrambler_remove ( th_descrambler_t *td )
+{
+  mpegts_service_t *t = (mpegts_service_t *)td->td_service;
+  mpegts_mux_t *mux = t->s_dvb_mux;
+  th_descrambler_runtime_t *dr;
+
+  lock_assert(&global_lock);
+
+  tvh_mutex_lock(&t->s_stream_mutex);
+  LIST_SAFE_REMOVE(td, td_service_link);
+  if (t->s_descrambler == td)
+    t->s_descrambler = NULL;
+  if ((dr = t->s_descramble) != NULL) {
+    if (dr->dr_descrambler == td) {
+      dr->dr_descrambler = NULL;
+      dr->dr_descramble = NULL;
+    }
+    descrambler_count_states((service_t *)t, dr);
+  }
+  tvh_mutex_unlock(&t->s_stream_mutex);
+  descrambler_wait_input(mux);
+
+  td->td_stop(td);
+
+  /* The ECM sections that td_stop() has closed still refer to the client. */
+  descrambler_wait_input(mux);
+}
+
 void
 descrambler_caid_changed ( service_t *t )
 {
@@ -729,7 +808,6 @@ descrambler_change_keystate( th_descrambler_t *td, th_descrambler_keystate_t key
 {
   service_t *t = td->td_service;
   th_descrambler_runtime_t *dr;
-  int count = 0, fatal = 0, failed = 0, resolved = 0;
 
   if (td->td_keystate == keystate)
     return;
@@ -745,22 +823,7 @@ descrambler_change_keystate( th_descrambler_t *td, th_descrambler_keystate_t key
 
   if (lock)
     tvh_mutex_lock(&t->s_stream_mutex);
-  count = failed = resolved = 0;
-  LIST_FOREACH(td, &t->s_descramblers, td_service_link) {
-    count++;
-    switch (td->td_keystate) {
-    case DS_FATAL:     fatal++;    break;
-    case DS_FORBIDDEN: failed++;   break;
-    case DS_RESOLVED : resolved++; break;
-    default: break;
-    }
-  }
-  dr->dr_ca_count = count;
-  dr->dr_ca_resolved = resolved;
-  dr->dr_ca_failed = failed;
-  dr->dr_ca_fatal = fatal;
-  tvhtrace(LS_DESCRAMBLER, "service \"%s\": %d descramblers (%d ok %d failed %d fatal)",
-                           t->s_nicename, count, resolved, failed, fatal);
+  descrambler_count_states(t, dr);
   if (lock)
     tvh_mutex_unlock(&t->s_stream_mutex);
 }

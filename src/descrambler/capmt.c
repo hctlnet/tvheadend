@@ -982,7 +982,7 @@ capmt_service_destroy(th_descrambler_t *td)
     free(cce);
   }
 
-  LIST_REMOVE(td, td_service_link);
+  LIST_SAFE_REMOVE(td, td_service_link);
 
   LIST_REMOVE(ct, ct_link);
 
@@ -2790,11 +2790,15 @@ static void
 capmt_free(caclient_t *cac)
 {
   capmt_t *capmt = (capmt_t *)cac;
+  capmt_service_t *ct;
+
   tvhinfo(LS_CAPMT, "%s: mode %i %s %s port %i destroyed",
           capmt_name(capmt),
           capmt->capmt_oscam,
           capmt_oscam_network(capmt) ? "IP address" : "sockfile",
           capmt->capmt_sockfile, capmt->capmt_port);
+  while ((ct = LIST_FIRST(&capmt->capmt_services)) != NULL)
+    descrambler_remove((th_descrambler_t *)ct);
   capmt_flush_queue(capmt, 1);
   tvh_pipe_close(&capmt->capmt_pipe);
   free(capmt->capmt_sockfile);

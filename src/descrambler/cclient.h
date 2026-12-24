@@ -97,6 +97,8 @@ typedef struct cc_service {
 
   LIST_HEAD(, cc_ecm_pid) cs_ecm_pids;
 
+  int cs_busy; /* in use by cc_ecm_reply(), which has released cc_mutex */
+
 } cc_service_t;
 
 /**

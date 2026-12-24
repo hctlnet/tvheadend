@@ -114,14 +114,14 @@ constcw_ecm_reset(th_descrambler_t *th)
 }
 
 /**
- * s_stream_mutex is held
+ * global_lock is held
  */
 static void 
 constcw_service_destroy(th_descrambler_t *td)
 {
   constcw_service_t *ct = (constcw_service_t *)td; 
   
-  LIST_REMOVE(td, td_service_link);
+  LIST_SAFE_REMOVE(td, td_service_link);
   LIST_REMOVE(ct, cs_link);
   free(ct->td_nicename);
   free(ct);
@@ -207,12 +207,8 @@ constcw_free(caclient_t *cac)
   constcw_t *ccw = (constcw_t *)cac;
   constcw_service_t *ct;
 
-  while((ct = LIST_FIRST(&ccw->ccw_services)) != NULL) {
-    service_t *t = ct->td_service;
-    tvh_mutex_lock(&t->s_stream_mutex);
-    constcw_service_destroy((th_descrambler_t *)ct);
-    tvh_mutex_unlock(&t->s_stream_mutex);
-  }
+  while((ct = LIST_FIRST(&ccw->ccw_services)) != NULL)
+    descrambler_remove((th_descrambler_t *)ct);
   if (ccw->ccw_linked)
     LIST_REMOVE(ccw, ccw_link);
   free(ccw->ccw_service);

@@ -196,6 +196,8 @@ const char *descrambler_keystate2str( th_descrambler_keystate_t keystate );
 const char *descrambler_keytype2str( th_descrambler_keystate_t keytype );
 void descrambler_service_start ( struct service *t );
 void descrambler_service_stop  ( struct service *t );
+void descrambler_remove        ( th_descrambler_t *t );
+void descrambler_wait_input    ( struct mpegts_mux *mux );
 void descrambler_caid_changed  ( struct service *t );
 int  descrambler_resolved      ( struct service *t, th_descrambler_t *ignore );
 int  descrambler_multi_pid     ( th_descrambler_t *t );
