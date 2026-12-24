@@ -392,8 +392,12 @@ found:
       TAILQ_FOREACH(tbl, &rtp->pmt_tables, link)
         if (tbl->pid == pid) {
           dvb_table_parse(&tbl->tbl, "-", data, 188, 1, 0, satip_rtp_pmt_cb);
-          if (rtp->table_data.sb_ptr) {
-            r = satip_rtp_append_tcp_data(rtp, rtp->table_data.sb_data, rtp->table_data.sb_ptr);
+          if (rtp->table_data.sb_ptr > 0) {
+            for (i = r = 0; i < rtp->table_data.sb_ptr; i += 188) {
+              r = satip_rtp_append_tcp_data(rtp, rtp->table_data.sb_data + i, 188);
+              if (r)
+                break;
+            }
             sbuf_reset(&rtp->table_data, 10*188);
             if (r)
               return -1;
