@@ -140,6 +140,7 @@ service_mapper_stop ( void )
   while ((smi = TAILQ_FIRST(&service_mapper_queue))) {
     service_mapper_stat.total--;
     TAILQ_REMOVE(&service_mapper_queue, smi, link);
+    smi->s->s_sm_onqueue = 0;
     free(smi);
   }
 
