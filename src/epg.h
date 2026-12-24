@@ -305,6 +305,7 @@ struct epg_broadcast
 
   /* Broadcast level text */
   lang_str_t                *title;            ///< Title
+  time_t                     title_updated;    ///< When the event got this title
   lang_str_t                *subtitle;         ///< Sub-title
   lang_str_t                *summary;          ///< Summary
   lang_str_t                *description;      ///< Description
@@ -511,6 +512,10 @@ void epg_channel_unlink ( struct channel *ch );
 
 /* Remove one event of the schedule */
 void epg_channel_remove_broadcast ( struct channel *ch, epg_broadcast_t *ebc );
+/* Report an event of the schedule to the recorder and its rules again with the
+ * next epg_updated(). This is for an event that a recording gives up, because a
+ * rule that left the event to that recording may want it now. */
+void epg_broadcast_show_again ( epg_broadcast_t *ebc );
 /* Match now / next events */
 epg_broadcast_t *epg_match_now_next ( struct channel *ch, epg_broadcast_t *ebc );
 

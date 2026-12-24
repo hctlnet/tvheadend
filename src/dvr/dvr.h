@@ -208,6 +208,7 @@ typedef struct dvr_entry {
 
   gtimer_t de_timer;
   gtimer_t de_watched_timer;
+  gtimer_t de_follow_timer;     /* Limits the wait for the new event of a moved programme */
   mtimer_t de_deferred_timer;
 
   /**
@@ -252,6 +253,10 @@ typedef struct dvr_entry {
   uint16_t de_variant_eid;    /* While the entry follows an event of the schedule:
                                * the ID that event has in the regional variant
                                * of the entry, 0 = not known */
+  uint16_t de_replaced_eid;   /* The ID that the programme of the entry had in the
+                               * schedule before its event was replaced there,
+                               * 0 = none, or already found again */
+  time_t de_replaced;         /* When the event was replaced */
   uint16_t de_age_rating;     /* Age rating (from EPG) */
   //Depending how old the recording is, the current rating label system
   //may have changed, so keep an absolute copy of the values at
@@ -278,7 +283,8 @@ typedef struct dvr_entry {
   LIST_ENTRY(dvr_entry) de_bcast_link;
   epg_broadcast_t *de_bcast;
   int de_bcast_replaced;      /* The event of the schedule it followed was
-                               * replaced and it found no other one yet */
+                               * replaced and it found no other one yet; 2 =
+                               * nobody has looked for one yet */
   epg_episode_num_t de_epnum;
 
   /**
