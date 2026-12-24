@@ -495,6 +495,10 @@ struct mpegts_mux
   uint32_t                mm_tsid;
   uint32_t                mm_sdt_onid;      /* the ONID its own SDT told the last time, MPEGTS_ONID_NONE: none
                                              * yet (mm_onid is also what a NIT says of the mux) */
+  uint32_t                mm_svc_tsid;      /* the IDs in its own PAT and SDT when a scan last updated its services */
+  uint32_t                mm_svc_onid;      /* (mpegts_mux_scan_own_stream), ..._NONE if that never happened */
+  int                     mm_svc_sure;      /* confirmed by a scan (0: taken from the last tune before the start) */
+  time_t                  mm_svc_other;     /* since when we may be receiving another stream (0: we are not) */
   int                     mm_tsid_checks;
   int                     mm_own_tables;    /* MM_OWN_...: what this tune read of the stream's own PAT and SDT */
   int                     mm_own_pat_ver;   /* the versions the services were listed by, -1 none yet */
@@ -1264,6 +1268,7 @@ void mpegts_mux_restart ( mpegts_mux_t *mm );
 int mpegts_mux_set_network_name ( mpegts_mux_t *mm, const char *name );
 int mpegts_mux_set_tsid ( mpegts_mux_t *mm, uint32_t tsid, int force );
 int mpegts_mux_set_onid ( mpegts_mux_t *mm, uint32_t onid );
+int mpegts_mux_other_stream ( const mpegts_mux_t *mm );
 int mpegts_mux_set_crid_authority ( mpegts_mux_t *mm, const char *defauth );
 int mpegts_mux_set_epg_module ( mpegts_mux_t *mm, const char *modid );
 

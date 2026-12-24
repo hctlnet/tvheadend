@@ -2043,6 +2043,11 @@ dvb_sdt_callback
       idnode_changed(&mm->mm_id);
     }
     mpegts_mux_set_onid(mm, onid);
+    /* We are receiving the stream of its services again. */
+    if (mm->mm_svc_sure && mm->mm_svc_other && !mpegts_mux_other_stream(mm)) {
+      mm->mm_svc_other = 0;
+      idnode_changed(&mm->mm_id);
+    }
     psi_own_listing(mm, MM_OWN_SDT, &mm->mm_own_sdt_ver, ver);
     r = dvb_sdt_mux(mt, mm, ptr, len);
     if (r)

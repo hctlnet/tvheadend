@@ -304,9 +304,16 @@ const idclass_t dvb_network_class =
                      "the transponder lists it again. A service that is "
                      "only in the SDT stays (a channel that is on air at "
                      "times). Services with automatic checking disabled "
-                     "are left alone. Nothing is done in a scan in which "
-                     "the transponder told another TSID or ONID than "
-                     "before."),
+                     "are left alone. Nothing is done while the "
+                     "transponder reports another TSID or ONID than the "
+                     "one its services were found under, because it may "
+                     "be a different transponder (a switch that did not "
+                     "turn, a neighbouring satellite). The new IDs are "
+                     "accepted if it lists most of these services and all "
+                     "that are mapped to a channel. After a week, "
+                     "services without a channel are treated as usual, "
+                     "while those with a channel stay and have to be "
+                     "deleted by hand if they are really gone."),
       .off      = offsetof(mpegts_network_t, mn_unlisted),
       .list     = dvb_network_class_unlisted_enum,
       .def.i    = MN_UNLISTED_DELETE,

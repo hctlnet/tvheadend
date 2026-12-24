@@ -1026,6 +1026,7 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
     "parent", "parent_service", "chain", "label", "sub_given", "frames", "uuid", "name", "created",
     "network", "network_uuid",
     "pnetwork_name", "num_svc", "num_chn", "onid", "sdt_onid", "tsid", "cridauth",
+    "services_tsid", "services_onid", "services_other",
     "epg_module_id", "charset", "sid_filter", "sdr_window",
     /* a sub-mux comes out of its parent's stream: what the parent is
      * fetched by, its entry in a playlist and its SAT>IP frequencies are
