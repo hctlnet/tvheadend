@@ -795,6 +795,11 @@ http_client_data_copy( http_client_t *hc, char *buf, size_t len )
     if (res < 0)
       return res;
   } else {
+    if (hc->hc_data_limit && hc->hc_data_size + len > hc->hc_data_limit) {
+      tvherror(LS_HTTPC, "%04X: more than %zu bytes from %s, giving up",
+               shortid(hc), hc->hc_data_limit, hc->hc_host);
+      return -EOVERFLOW;
+    }
     hc->hc_data = tvh_realloc(hc->hc_data, hc->hc_data_size + len + 1);
     memcpy(hc->hc_data + hc->hc_data_size, buf, len);
     hc->hc_data_size += len;
@@ -1048,10 +1053,6 @@ retry:
     if (res > 0) {
       tvhtrace(LS_HTTPC, "%04X: data complete, finishing", shortid(hc));
       return http_client_finish(hc);
-    }
-    if (hc->hc_data_limit && r + hc->hc_rsize >= hc->hc_data_limit) {
-      tvhtrace(LS_HTTPC, "%04X: data overflow", shortid(hc));
-      return http_client_flush(hc, -EOVERFLOW);
     }
     goto retry;
   }

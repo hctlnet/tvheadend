@@ -380,7 +380,7 @@ struct http_client {
   char        *hc_url;
 
   void        *hc_aux;
-  size_t       hc_data_limit;
+  size_t       hc_data_limit;   /* limit for hc_data_size (0 = no limit) */
   size_t       hc_io_size;
   char        *hc_data;         /* data body */
   size_t       hc_data_size;    /* data body size - result for caller */

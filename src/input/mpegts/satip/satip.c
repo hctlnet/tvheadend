@@ -1156,6 +1156,7 @@ satip_discovery_timerq_cb(void *aux)
     else {
       d->http_start = mclk();
       d->http_client->hc_conn_closed = satip_discovery_http_closed;
+      d->http_client->hc_data_limit = 256*1024;
       http_client_register(d->http_client);
       r = http_client_simple(d->http_client, &d->url);
       if (r < 0)

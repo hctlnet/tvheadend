@@ -25,6 +25,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
+#define DOWNLOAD_MAX (50*1024*1024)
+
 /*
  *
  */
@@ -170,7 +172,7 @@ download_pipe_read(void *aux)
     return;
 
   while (1) {
-    if (dn->pipe_sbuf.sb_ptr > 50*1024*1024) {
+    if (dn->pipe_sbuf.sb_ptr > DOWNLOAD_MAX) {
       errno = EMSGSIZE;
       goto failed;
     }
@@ -279,7 +281,7 @@ download_fetch(void *aux)
     goto stop;
   }
   hc->hc_handle_location = 1;
-  hc->hc_data_limit = 1024*1024;
+  hc->hc_data_limit = DOWNLOAD_MAX;
   hc->hc_data_complete = download_fetch_complete;
   http_client_register(hc);
   http_client_ssl_peer_verify(hc, dn->ssl_peer_verify);

@@ -158,6 +158,9 @@ static TAILQ_HEAD(, imagecache_image) imagecache_queue;
 static TAILQ_HEAD(, imagecache_image) imagecache_retry_queue;
 #define IMAGECACHE_TRANSIENT_RETRIES 3
 
+/* Largest image that is downloaded (posters can be a few megabytes) */
+#define IMAGECACHE_IMAGE_MAX (16*1024*1024)
+
 /* Priority of an image nothing has asked for yet -- entries reloaded from disk
  * at start-up, before the EPG is loaded and re-references them.  It sorts after
  * every real airtime, so such entries neither jump ahead of guide artwork nor
@@ -423,6 +426,7 @@ imagecache_image_fetch ( imagecache_image_t *img )
   int conn_ok = 0;
   int keep;
   int attempted = 0;
+  int too_large = 0;
   int http_code = 0;
   url_t url;
   char tpath[PATH_MAX + 4] = "", path[PATH_MAX];
@@ -484,7 +488,7 @@ imagecache_image_fetch ( imagecache_image_t *img )
     /* Re-issue on the kept-alive client: same origin reuses the open
      * connection, a different origin transparently reconnects. */
     hc->hc_handle_location = 1;
-    hc->hc_data_limit  = 256*1024;
+    hc->hc_data_limit  = IMAGECACHE_IMAGE_MAX;
     /* unlike http_client_simple(), the reconnect entry point expects the
      * client lock to be held by the caller */
     tvh_mutex_lock(&hc->hc_mutex);
@@ -511,7 +515,7 @@ imagecache_image_fetch ( imagecache_image_t *img )
     if (reuse)
       hc->hc_hdr_create = imagecache_fetch_hdr_create;
     hc->hc_handle_location = 1;
-    hc->hc_data_limit  = 256*1024;
+    hc->hc_data_limit  = IMAGECACHE_IMAGE_MAX;
     if (efd == NULL)
       efd = tvhpoll_create(1);
     hc->hc_efd = efd;
@@ -528,8 +532,10 @@ imagecache_image_fetch ( imagecache_image_t *img )
     if (r == 0)
       continue;
     r = http_client_run(hc);
-    if (r < 0)
+    if (r < 0) {
+      too_large = r == -EOVERFLOW;
       break;
+    }
     if (r == HTTP_CON_DONE) {
       conn_ok = 1;
       http_code = hc->hc_code;
@@ -569,8 +575,11 @@ error:
      * fail_period. */
     /* http_code stays 0 both when the server never answered and when the
      * fetch failed before any request -- a malformed URL, or the cache
-     * directory unwritable.  Only the former is worth retrying soon. */
-    if (((attempted && http_code == 0) || http_code == 429 || http_code >= 500) &&
+     * directory unwritable.  Only the former is worth retrying soon.  It
+     * also stays 0 for an image above the size limit, but that one would be
+     * too large the next time as well. */
+    if (((attempted && http_code == 0 && !too_large) ||
+         http_code == 429 || http_code >= 500) &&
         img->attempts < IMAGECACHE_TRANSIENT_RETRIES) {
       img->attempts++;
       tvhdebug(LS_IMAGECACHE, "transient failure (%d) for %s, retry %d/%d",
