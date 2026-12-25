@@ -948,6 +948,7 @@ access_check_rights(htsmsg_t *m, uint32_t r)
     htsmsg_add_str(l, NULL, "failed");
   htsmsg_add_msg(m, "dvr", l);
   htsmsg_add_bool(m, "htsp_anonymize", (r & ACCESS_HTSP_ANONYMIZE) != 0);
+  htsmsg_add_bool(m, "htsp_internal_tags", (r & ACCESS_HTSP_INTERNAL_TAGS) != 0);
 }
 
 /*
