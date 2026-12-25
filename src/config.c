@@ -1667,24 +1667,31 @@ config_migrate_v27_chain ( htsmsg_t *c, char *chain, size_t len,
   }
 }
 
-/* a transponder whose single input stream was a TS in generic BBFrames
- * ("generic_ts"): the fork kept its services at the transponder, in
- * tvheadend-ng they are in its sub-mux "bbf-ts". That one is made, the
- * services go to it. */
+/* A transponder whose only input stream was a TS in generic BBFrames
+ * ("generic_ts"). The fork kept its services at the transponder, while
+ * tvheadend-ng has them in the sub-mux "bbf-ts". So this creates the sub-mux and
+ * moves the services to it.
+ *
+ * The identifier of the sub-mux is derived from that of the transponder. If the
+ * server is stopped before the transponder has been saved as well, the migration
+ * runs again, and it must then write the same sub-mux and not a second one. */
 static void
 config_migrate_v27_generic_ts ( const char *net, const char *uuid, htsmsg_t *m )
 {
+  static const uint8_t chain[] = "bbf-ts";
   htsmsg_t *c = htsmsg_get_map(m, "config"), *sub, *sc, *svcs;
+  uint8_t digest[20];
   tvh_uuid_t u;
   char hex[UUID_HEX_SIZE];
 
   if (c == NULL || (svcs = htsmsg_get_map(c, "services")) == NULL || htsmsg_is_empty(svcs))
     return;
-  uuid_random(u.bin, sizeof(u.bin));
+  sha1_calc(digest, (const uint8_t *)uuid, strlen(uuid), chain, sizeof(chain));
+  memcpy(u.bin, digest, sizeof(u.bin));
   uuid_get_hex(&u, hex);
   sub = htsmsg_copy(m);
   sc = htsmsg_get_map(sub, "config");
-  htsmsg_set_str(sc, "chain", "bbf-ts");
+  htsmsg_set_str(sc, "chain", (const char *)chain);
   htsmsg_set_str(sc, "parent", uuid);
   hts_settings_save(sub, "input/dvb/networks/%s/muxes/%s", net, hex);
   htsmsg_destroy(sub);
