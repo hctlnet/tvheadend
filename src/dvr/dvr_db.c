@@ -3818,6 +3818,19 @@ dvr_channel_merged
   }
 }
 
+void
+dvr_channel_enabled(channel_t *ch)
+{
+  dvr_entry_t *de, *next;
+
+  for (de = LIST_FIRST(&ch->ch_dvrs); de; de = next) {
+    next = LIST_NEXT(de, de_channel_link);
+    if (de->de_sched_state == DVR_NOSTATE && dvr_entry_is_valid(de))
+      dvr_entry_set_timer(de);
+  }
+  dvr_autorec_async_reschedule();       /* (the rules have skipped the channel) */
+}
+
 int
 dvr_channel_in_use(channel_t *ch)
 {
