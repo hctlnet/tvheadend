@@ -59,6 +59,9 @@ export interface Group {
   services: GroupService[]
   /* what can be edited, as it was loaded (see isEdited) */
   origin: string
+  /* The names it was loaded with. The search uses them as well, so the group
+   * stays in the list while its name is being changed. */
+  loadedNames: string[]
 }
 
 export interface ApplyConf {
@@ -93,7 +96,7 @@ function nameOf(p: Proposal): string {
   return p.common_name || p.name
 }
 
-function editState(g: Omit<Group, 'origin'>): string {
+function editState(g: Omit<Group, 'origin' | 'loadedNames'>): string {
   return JSON.stringify([
     g.name,
     g.channel,
@@ -121,7 +124,7 @@ export function groupOf(p: Proposal): Group {
      * offered, because it may have been removed on purpose. */
     services: services.map((s) => ({ ...s, use: !p.has_variants || inChannel({ channel }, s) })),
   }
-  return { ...g, origin: editState(g) }
+  return { ...g, origin: editState(g), loadedNames: [p.name, p.common_name] }
 }
 
 /* Was something of the group typed, ticked or chosen since it was loaded? */
@@ -157,12 +160,29 @@ function withEdits(fresh: Group, old: Group): Group {
 }
 
 /* The groups after a new load: one that was edited and not applied keeps
- * what was edited (the same services make the same group), the others are
- * the new ones */
-export function keepEdits(fresh: Group[], old: Group[], applied: ReadonlySet<string>): Group[] {
-  const edited = new Map(old.filter((g) => !applied.has(g.id) && isEdited(g)).map((g) => [g.id, g]))
+ * what was edited, the others are the new ones. Groups with the same services
+ * are the same group. If the server has added or removed services, the edits go
+ * to the new group that has most of the old ones. lost receives the names of the
+ * groups for which there is no such group. */
+export function keepEdits(
+  fresh: Group[],
+  old: Group[],
+  applied: ReadonlySet<string>,
+  lost: string[] = []
+): Group[] {
+  const edited = old.filter((g) => !applied.has(g.id) && isEdited(g))
+  const ids = new Set(fresh.map((g) => g.id))
+  const into = new Map(edited.filter((g) => ids.has(g.id)).map((g) => [g.id, g]))
+  for (const g of edited) {
+    if (ids.has(g.id)) continue
+    const own = g.services.filter((s) => !s.added)
+    const free = fresh.filter((f) => !into.has(f.id) && commonServices(f, own) * 2 > own.length)
+    const id = sameGroup(free, g)
+    if (id) into.set(id, g)
+    else lost.push(g.name)
+  }
   return fresh.map((g) => {
-    const o = edited.get(g.id)
+    const o = into.get(g.id)
     return o ? withEdits(g, o) : g
   })
 }
@@ -187,15 +207,24 @@ export function removeService(g: Group, uuid: string): void {
   if (g.defaultService === uuid) g.defaultService = g.services.find((s) => s.use)?.uuid ?? ''
 }
 
+/* How many of these services the group has */
+function commonServices(g: Group, services: ProposalService[]): number {
+  const have = new Set(g.services.map((s) => s.uuid))
+  return services.filter((s) => have.has(s.uuid)).length
+}
+
 /* The group of a new load that the one shown before has become: its id is
  * another one when the server has more services for it (those that were
- * added by hand and applied). '' when none has a service of it */
+ * added by hand and applied). '' when none has a service of it.
+ * If the services of two groups are in the same channel, both groups contain all
+ * of them and start with their own. The one that starts with a service of the old
+ * group is then preferred. */
 export function sameGroup(fresh: Group[], old: Group): string {
-  const was = new Set(old.services.map((s) => s.uuid))
   let best = ''
   let max = 0
   for (const g of fresh) {
-    const n = g.services.filter((s) => was.has(s.uuid)).length
+    const first = old.services.some((s) => s.uuid === g.services[0]?.uuid)
+    const n = commonServices(g, old.services) + (first ? 0.5 : 0)
     if (n > max) {
       max = n
       best = g.id
@@ -265,7 +294,8 @@ export function shownGroups(groups: Group[], f: GroupFilter): Group[] {
       (f.done || !g.done) &&
       (f.network === '' || g.network === f.network) &&
       (text === '' ||
-        g.name.toLowerCase().includes(text) ||
-        g.services.some((s) => s.name.toLowerCase().includes(text)))
+        [g.name, ...g.loadedNames, ...g.services.map((s) => s.name)].some((n) =>
+          n.toLowerCase().includes(text)
+        ))
   )
 }

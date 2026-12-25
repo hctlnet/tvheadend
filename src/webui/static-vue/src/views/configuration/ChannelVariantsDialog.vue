@@ -58,6 +58,9 @@ const currentId = ref('')
 const loading = ref(false)
 const applying = ref(false)
 const error = shallowRef('')
+/* (kept apart, because a search that works again must not clear the message of
+ * the last apply) */
+const searchError = shallowRef('')
 const filter = ref({ text: '', network: '', unsure: false, done: false })
 /* take the services out of the other channels that have them */
 const move = ref(true)
@@ -103,7 +106,13 @@ async function load(applied?: ReadonlySet<string>): Promise<void> {
     if (mine !== loads) return
     const fresh = (r.entries ?? []).map(groupOf)
     const before = groups.value.find((g) => g.id === currentId.value)
-    groups.value = applied ? keepEdits(fresh, groups.value, applied) : fresh
+    const lost: string[] = []
+    groups.value = applied ? keepEdits(fresh, groups.value, applied, lost) : fresh
+    if (lost.length > 0)
+      error.value = t(
+        'The services have changed, so the entries for these groups are lost: {0}',
+        lost.join(', ')
+      )
     /* (the group that was applied with a service added by hand is another
      * one for the server now) */
     if (!current.value && before) currentId.value = sameGroup(shown.value, before)
@@ -148,7 +157,10 @@ const {
 } = useVariantServiceSearch({
   name: () => current.value?.name,
   onError: (e) => {
-    error.value = apiErrorMessage(e)
+    searchError.value = apiErrorMessage(e)
+  },
+  onFound: () => {
+    searchError.value = ''
   },
 })
 
@@ -188,14 +200,21 @@ async function apply(): Promise<void> {
       failed = t('Some groups were not applied: a service or channel of them is gone')
   } catch (e) {
     /* nothing was applied: all stays as it was typed */
-    error.value = apiErrorMessage(e)
+    tell(apiErrorMessage(e))
     applying.value = false
     return
   }
   /* (still applying while the new state loads: no second click sends the old one) */
-  await load(applied)
+  if (props.visible) await load(applied)
   applying.value = false
-  if (failed) error.value = failed
+  if (failed) tell(error.value ? `${failed}. ${error.value}` : failed)
+}
+
+/* Shows an error of the apply in the dialog, or as a separate message if the
+ * dialog has been closed in the meantime */
+function tell(text: string): void {
+  if (props.visible) error.value = text
+  else toast.error(text)
 }
 
 /* Load the proposals when the dialog opens. When it closes, discard a load
@@ -208,6 +227,7 @@ watch(
     else {
       loads++
       searchReset()
+      searchError.value = ''
     }
   },
   { immediate: true }
@@ -258,6 +278,7 @@ watch(
       <Loader2 v-if="loading || applying" :size="16" class="cv-spin" />
     </div>
     <p v-if="error" class="cv-error" role="alert">{{ error }}</p>
+    <p v-if="searchError" class="cv-error cv-search-error" role="alert">{{ searchError }}</p>
     <div class="cv-panes">
       <ul class="cv-list">
         <li
