@@ -64,6 +64,8 @@ constcw_bound(const constcw_t *ccw)
   return ccw->ccw_service != NULL && ccw->ccw_service[0] != '\0';
 }
 
+static constcw_t *constcw_service_find(const char *uuid);
+
 /*
  *
  */
@@ -133,7 +135,7 @@ constcw_service_destroy(th_descrambler_t *td)
 static void
 constcw_service_start(caclient_t *cac, service_t *t)
 {
-  constcw_t *ccw = (constcw_t *)cac;
+  constcw_t *ccw = (constcw_t *)cac, *own;
   constcw_service_t *ct;
   th_descrambler_t *td;
   elementary_stream_t *st;
@@ -147,10 +149,23 @@ constcw_service_start(caclient_t *cac, service_t *t)
     return;
   mt = (mpegts_service_t *)t;
 
+  LIST_FOREACH(ct, &ccw->ccw_services, cs_link)
+    if (ct->td_service == t)
+      break;
+
+  idnode_uuid_as_str(&t->s_id, ubuf);
   if (bound) {
-    if (strcmp(idnode_uuid_as_str(&t->s_id, ubuf), ccw->ccw_service))
+    if (strcmp(ubuf, ccw->ccw_service))
       return;
   } else {
+    /* If there is a key for just this service, only that one is used. */
+    own = constcw_service_find(ubuf);
+    if (own && own->cac_enabled) {
+      if (ct)
+        descrambler_remove((th_descrambler_t *)ct);
+      return;
+    }
+
     if (mt->s_dvb_forcecaid && mt->s_dvb_forcecaid != ccw->ccw_caid)
       return;
 
@@ -161,9 +176,6 @@ constcw_service_start(caclient_t *cac, service_t *t)
       return;
   }
 
-  LIST_FOREACH(ct, &ccw->ccw_services, cs_link)
-    if (ct->td_service == t)
-      break;
   if (ct)
     return;
 
@@ -734,6 +746,9 @@ constcw_service_key_set(struct service *t, const uint8_t *cw)
       mt->s_dvb_forcecaid = 0;
       idnode_changed(&t->s_id);
     }
+    /* a client that is not bound to the service may have a key for it, too */
+    if (t->s_status == SERVICE_RUNNING)
+      descrambler_service_start(t);
     return 0;
   }
 
