@@ -59,7 +59,7 @@
  * both reach, such a scan goes through the rotor when the dish stands
  * there, else through the fixed dish; Scan of the toolbar can take one way
  * for the selection, or both. The network is then reloaded every 2 s until
- * these scans are over.
+ * these scans are over (or until no mux has ended for ten minutes).
  *
  * Services: expanding a mux shows what it holds on one level below it -
  * its sub-muxes, groups and finds, then its services (type, SID, CA
@@ -1748,10 +1748,13 @@ const selectedNets = computed(() =>
   selection.value.filter((x) => x.kind === 'network' && x.net.enabled && !scanningNets.value.has(x.net.uuid)),
 )
 
-/* the networks of the selection to scan all have both ways: a scan of them
- * can take one */
-const selectionBothWays = computed(() =>
-  allBothWays([...selectedMuxes.value, ...selectedNets.value].map((x) => x.net.row)),
+/* The networks of the selection all have a fixed dish and a rotor, so one of
+ * them can be chosen for the scan. This does not work for sub-muxes alone,
+ * because they are received the same way as their transponder. */
+const selectionBothWays = computed(
+  () =>
+    (selectedNets.value.length > 0 || selectedMuxes.value.some((x) => !!x.row && !isSubMux(x.row))) &&
+    allBothWays([...selectedMuxes.value, ...selectedNets.value].map((x) => x.net.row)),
 )
 
 function onScanSelection(path?: ScanWay) {
@@ -1786,9 +1789,12 @@ const scanActions = computed<ActionDef[]>(() => {
 const SCAN_POLL_MS = 2000
 /* a closed network shows of its scan only "scanning… · N" and its end */
 const SCAN_POLL_CLOSED_MS = 10000
-const SCAN_POLL_MAX_MS = 600000 /* 10 min */
+/* a scan is no longer followed if no mux has ended for this long */
+const SCAN_STALL_MS = 600000 /* 10 min */
 const scanning = new Map<string, Set<string>>()
 const scanPolls = new Map<string, number>()
+/* the time at which this happens, by network */
+const scanUntil = new Map<string, number>()
 /* the networks scanned as a whole: all their muxes count */
 const scanningNets = shallowRef(new Set<string>())
 
@@ -1805,22 +1811,36 @@ function networkScanLeft(net: NetworkEntry): number {
  * after the requests that started it) */
 let disposed = false
 
-/* the next reload is timed when one is done: no pile-up on a slow server */
+/* The muxes of a network that are still queued or being scanned in the scans
+ * that are followed. The idle queue does not count, because muxes stay in it
+ * for good. */
+function scansLeft(net: NetworkEntry): Set<string> {
+  const all = scanningNets.value.has(net.uuid)
+  const uuids = scanning.get(net.uuid)
+  const left = (muxRows.get(net.uuid) ?? []).filter((r) => (all || uuids?.has(r.uuid)) && scanQueued(r))
+  return new Set(left.map((r) => r.uuid))
+}
+
+/* The next reload is scheduled when the previous one is done, so that requests
+ * do not pile up on a slow server. A scan of a satellite can take long. It is
+ * followed as long as muxes keep ending, and another scan restarts the time. */
 function pollScans(net: NetworkEntry) {
-  if (disposed || scanPolls.has(net.uuid)) return
-  const until = Date.now() + SCAN_POLL_MAX_MS
+  if (disposed) return
+  const goOn = () => scanUntil.set(net.uuid, Date.now() + SCAN_STALL_MS)
+  goOn()
+  if (scanPolls.has(net.uuid)) return
   const period = () => (openNets.value.has(net.uuid) ? SCAN_POLL_MS : SCAN_POLL_CLOSED_MS)
+  let before = new Set<string>()
   const tick = async () => {
     await loadMuxes(net, false)
     /* stopped meanwhile: the view is gone */
     if (!scanPolls.has(net.uuid)) return
-    const uuids = scanning.get(net.uuid) ?? new Set<string>()
-    const all = scanningNets.value.has(net.uuid)
-    /* the idle queue does not count: a mux rotates there for good */
-    const busy = (nodes: MuxTreeNode[]): boolean =>
-      nodes.some((n) => (!n.virtual && (all || uuids.has(n.row.uuid)) && scanQueued(n.row)) || busy(n.children))
-    if (Date.now() >= until || !busy(trees.value[net.uuid] ?? [])) {
+    const left = scansLeft(net)
+    if ([...before].some((u) => !left.has(u))) goOn()
+    before = left
+    if (!left.size || Date.now() >= (scanUntil.get(net.uuid) ?? 0)) {
       scanPolls.delete(net.uuid)
+      scanUntil.delete(net.uuid)
       scanning.delete(net.uuid)
       setNetScanning(net, false)
       refreshServices(net)

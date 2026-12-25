@@ -2877,6 +2877,37 @@ describe('DvbMuxTreeView scan button', () => {
     }
   })
 
+  it('restarts the time for another scan in the same network', async () => {
+    const s = server()
+    manyMuxes(s, 1)
+    const w = await mountTree(s)
+    await expand(w, 'Astra (2)')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60000)
+      const polled = async () => {
+        const before = calls('mpegts/mux/grid').length
+        await vi.advanceTimersByTimeAsync(10000)
+        return calls('mpegts/mux/grid').length > before
+      }
+      muxOf(s, 'm1').scan_state = 1
+      await scanButton(w, '11494H').trigger('click')
+      await flushPromises()
+      await minutes(8)
+      muxOf(s, 'x0').scan_state = 1
+      await scanButton(w, '10700V').trigger('click')
+      await flushPromises()
+      /* (closed: it is asked for less often) */
+      await expand(w, 'Astra (2)')
+      await minutes(8)
+      expect(await polled()).toBe(true)
+      await minutes(3)
+      expect(await polled()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('follows no scan once the view is gone, though it was left while the scan started', async () => {
     const s = server()
     const w = await mountTree(s)
@@ -2950,6 +2981,19 @@ describe('DvbMuxTreeView Scan of the selection', () => {
     await scanEntry('scan-any').onClick?.()
     await flushPromises()
     expect(JSON.parse(String(calls('mpegts/mux/scan')[0].uuid))).toEqual(['m1'])
+  })
+
+  it('does not offer the choice of a dish for sub-muxes alone', async () => {
+    const s = server()
+    multistream(s)
+    s.networks[0].ways = 'fixed rotor'
+    const w = await mountTree(s)
+    await expand(w, 'Astra (4)')
+    await select(w, 'ISI 14')
+    expect(scanEntry('scan-any').disabled).toBeFalsy()
+    expect(scanEntry('scan-both').disabled).toBe(true)
+    await select(w, '12226V')
+    expect(scanEntry('scan-both').disabled).toBe(false)
   })
 
   it('takes a way only when all the networks of the selection have both', async () => {
@@ -3466,6 +3510,37 @@ describe('DvbMuxTreeView scan of a whole network', () => {
       const n = calls('mpegts/mux/grid').length
       await vi.advanceTimersByTimeAsync(20000)
       expect(calls('mpegts/mux/grid')).toHaveLength(n)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('DvbMuxTreeView a long scan', () => {
+  it('is followed while muxes keep ending, and given up after ten minutes without one', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60000)
+      for (const m of s.muxes) if (m.network_uuid === 'n1') m.scan_state = 1
+      await rowOf(w, 'Astra (4)').find('button.mux-tree__scan').trigger('click')
+      await flushPromises()
+      expect(rowOf(w, 'Astra (4)').text()).toContain('scanning… · 4')
+      /* one mux in seven minutes */
+      for (const u of ['m1', 'x0', 'x1']) {
+        await minutes(7)
+        muxOf(s, u).scan_state = 0
+      }
+      await minutes(1)
+      expect(rowOf(w, 'Astra (4)').text()).toContain('scanning… · 1')
+      /* the last one never ends */
+      await minutes(11)
+      expect(rowOf(w, 'Astra (4)').text()).not.toContain('scanning')
+      const polls = calls('mpegts/mux/grid').length
+      await minutes(1)
+      expect(calls('mpegts/mux/grid')).toHaveLength(polls)
     } finally {
       vi.useRealTimers()
     }
