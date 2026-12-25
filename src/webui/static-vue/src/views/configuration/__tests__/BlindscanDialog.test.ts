@@ -192,6 +192,35 @@ describe('BlindscanDialog loads', () => {
     expect(stubs.toast.error).not.toHaveBeenCalled()
   })
 
+  it('requests the result once more after a failure and reports the second one', async () => {
+    const s = server()
+    s.results.A = { ...spectrum('running'), slice: 1, slices: 4, run_pols: 'H' }
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const w = await mountDialog(s)
+    expect(status(w)).toContain('Slice 1 of 4')
+    let failures = 1
+    s.gate = (ep) =>
+      ep === 'mpegts/network/blindscan_result' && failures-- > 0
+        ? Promise.reject(new Error('connection lost'))
+        : undefined
+    s.results.A = spectrum('done')
+    fireComet('blindscan', { uuid: 'A', state: 'done', slice: 4, slices: 4, run_pols: 'H' })
+    await flushPromises()
+    /* it has ended although its result is not there yet */
+    expect(w.find('.bs-graph--stale').exists()).toBe(false)
+    expect(status(w)).not.toContain('Slice')
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(status(w)).toContain('carriers H 1')
+    expect(stubs.toast.error).not.toHaveBeenCalled()
+    /* twice in a row */
+    failures = 2
+    fireComet('blindscan', { uuid: 'A', state: 'done' })
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(stubs.toast.error).toHaveBeenCalledTimes(1)
+    expect(String(stubs.toast.error.mock.lastCall?.[0])).toContain('connection lost')
+    expect(status(w)).toContain('carriers H 1')
+  })
+
   it('starts no poll when it is gone before its first load came', async () => {
     const s = server()
     s.results.A = { ...spectrum('running'), slice: 1, slices: 4, run_pols: 'H' }

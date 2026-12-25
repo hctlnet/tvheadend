@@ -277,13 +277,29 @@ const current = (g: number) => g === gen && !disposed
 
 let pollTimer: number | undefined
 
-async function load(g: number, uuid: string, points: number): Promise<BlindscanResult | null> {
+/* A request that fails is sent once more after a moment, because often the
+ * connection was only interrupted for a short time */
+const RETRY_MS = 1500
+
+async function load(
+  g: number,
+  uuid: string,
+  points: number,
+  retry = true
+): Promise<BlindscanResult | null> {
   try {
     return await apiCall<BlindscanResult>('mpegts/network/blindscan_result', { uuid, points })
   } catch (e) {
-    if (current(g)) toast.error(`${t('Failed to load the blindscan')}: ${apiErrorMessage(e)}`)
-    return null
+    if (!current(g)) return null
+    if (!retry) {
+      toast.error(`${t('Failed to load the blindscan')}: ${apiErrorMessage(e)}`)
+      return null
+    }
   }
+  await new Promise<void>((next) => {
+    window.setTimeout(next, RETRY_MS)
+  })
+  return current(g) ? load(g, uuid, points, false) : null
 }
 
 /* the whole result; of loads that overlap, the answer to the last one (the
@@ -380,6 +396,8 @@ const cometOff = cometClient.on('blindscan', (m) => {
   if (msg.state === 'running') {
     progress.value = { ...(progress.value ?? {}), ...(msg as BlindscanResult) }
   } else if (typeof msg.state === 'string') {
+    /* (the scan has ended, even if its result cannot be loaded) */
+    progress.value = { ...(progress.value ?? {}), ...(msg as BlindscanResult) }
     window.clearTimeout(pollTimer)
     void loadFull()
   }
@@ -493,7 +511,7 @@ const statusText = computed(() => {
         String(newCount.value)
       )
     )
-  } else if (p.state !== 'failed') {
+  } else if (!p.state || p.state === 'none') {
     parts.push(t('No blindscan of this network yet'))
   }
   return parts.join(' · ')
