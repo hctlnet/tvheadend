@@ -285,6 +285,8 @@ typedef struct dvr_entry {
   int de_bcast_replaced;      /* The event of the schedule it followed was
                                * replaced and it found no other one yet; 2 =
                                * nobody has looked for one yet */
+  int de_bcast_changed;       /* Its event has changed since the entry last
+                               * took over the data of the event */
   epg_episode_num_t de_epnum;
 
   /**

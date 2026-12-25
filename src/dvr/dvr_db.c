@@ -264,6 +264,7 @@ dvr_entry_assign_broadcast(dvr_entry_t *de, epg_broadcast_t *bcast)
       bcast->ops->getref((epg_object_t*)bcast);
       de->de_bcast = bcast;
       de->de_bcast_replaced = 0;
+      de->de_bcast_changed = 0;
       gtimer_disarm(&de->de_follow_timer);
       dvr_entry_note_variant_eid(de);
       LIST_INSERT_HEAD(&bcast->dvr_entries, de, de_bcast_link);
@@ -2260,6 +2261,7 @@ dvr_entry_create_by_autorec(int enabled, epg_broadcast_t *e, dvr_autorec_entry_t
       if (de->de_autorec == dae && de->de_bcast == NULL &&
           de->de_sched_state == DVR_SCHEDULED && de->de_start == e->start) {
         dvr_entry_assign_broadcast(de, e);
+        de->de_bcast_changed = 1;       /* (its texts may differ) */
         de->de_dvb_eid = e->dvb_eid;
         de->de_replaced_eid = 0;
         idnode_changed(&de->de_id);
@@ -2978,8 +2980,18 @@ dvr_entry_take_variant_event(dvr_entry_t *de, const epg_variant_event_t *ev)
 static dvr_entry_t *
 dvr_entry_take_event(dvr_entry_t *de, epg_broadcast_t *e)
 {
+  de->de_bcast_changed = 0;
   return _dvr_entry_update(de, -1, NULL, e, NULL, NULL, NULL, NULL, NULL,
                            NULL, 0, 0, 0, 0, DVR_PRIO_NOTSET, 0, 0, -1, -1, 0, NULL, NULL);
+}
+
+/* Has the entry taken over everything from this event of its variant? If the
+ * event changes later, dvr_variant_event_updated() passes the change on. */
+static int
+dvr_entry_has_variant_event(const dvr_entry_t *de, const epg_variant_event_t *ev)
+{
+  return ev->eid && ev->eid == de->de_dvb_eid && de->de_bcast == NULL &&
+         de->de_replaced_eid == 0 && !de->de_bcast_replaced;
 }
 
 /* The entry is for another programme now, so none of the old texts are kept */
@@ -3088,7 +3100,8 @@ dvr_entry_same_change(const dvr_entry_t *de, time_t updated)
 /* Rates how well an event fits an entry that is looking for its programme. An
  * entry does not look for another event as long as its event shows the right
  * programme, unless it has accepted that event by the title alone. In that case
- * it still prefers the one with the ID of its programme. */
+ * it still prefers the one with the ID of its programme. An entry of a time rule
+ * records at the time of the rule, even if an event has the same title. */
 static dvr_match_t
 dvr_entry_match(dvr_entry_t *de, epg_broadcast_t *e)
 {
@@ -3100,7 +3113,8 @@ dvr_entry_match(dvr_entry_t *de, epg_broadcast_t *e)
   uint16_t eid;
   int title;
 
-  if ((de->de_bcast && !displaced && !dvr_entry_may_return(de)) || e->stop <= gclk())
+  if (de->de_timerec ||
+      (de->de_bcast && !displaced && !dvr_entry_may_return(de)) || e->stop <= gclk())
     return DVR_MATCH_NONE;
   /* An autorec finds its programme at another time by itself. */
   if (de->de_autorec && !overlap)
@@ -3250,7 +3264,9 @@ dvr_entry_follow(dvr_entry_t *de, int settled)
       dvr_entry_release(de);
       old = NULL;
     }
-    if (ev && (de = dvr_entry_take_variant_event(de, ev)) == NULL)
+    /* (taking it again would undo what the user has changed) */
+    if (ev && !dvr_entry_has_variant_event(de, ev) &&
+        (de = dvr_entry_take_variant_event(de, ev)) == NULL)
       return NULL;
   }
 
@@ -3282,7 +3298,7 @@ dvr_entry_follow(dvr_entry_t *de, int settled)
 
   if (right) {
     gtimer_disarm(&de->de_follow_timer);
-    if ((de = dvr_entry_take_event(de, old)) == NULL)
+    if (de->de_bcast_changed && (de = dvr_entry_take_event(de, old)) == NULL)
       epg_broadcast_show_again(old);
     else if (dvr_entry_note_variant_eid(de))
       idnode_changed(&de->de_id);
@@ -3448,6 +3464,7 @@ void dvr_event_updated(epg_broadcast_t *e)
   while (de != NULL) {
     de_next = LIST_NEXT(de, de_bcast_link);
     assert(de->de_bcast == e);
+    de->de_bcast_changed = 1;
     if (de->de_sched_state == DVR_SCHEDULED && !dvr_entry_follows_schedule(de, e->start)) {
       /* Its variant shows something else, or the same change has not come
        * for it yet: dvr_variant_check() tells, when the changes are in */
@@ -3557,8 +3574,10 @@ dvr_entry_variant_changed(dvr_entry_t *de)
     RB_FOREACH(e, &ch->ch_epg_schedule, sched_link)
       if (e->start >= de->de_start)
         break;
-    if (e && e->start == de->de_start && e->stop > gclk())
+    if (e && e->start == de->de_start && e->stop > gclk()) {
+      dvr_entry_set_texts(de, e->title, e->subtitle, e->summary, e->description);
       dvr_entry_take_event(de, e);
+    }
     return;
   }
   if (de->de_bcast == NULL ||
@@ -4835,7 +4854,7 @@ dvr_entry_class_timerec_caption_get(void *o)
     snprintf(prop_sbuf, PROP_SBUF_LEN, "%s%s%s%s",
              dte->dte_name ?: "",
              dte->dte_comment ? " (" : "",
-             dte->dte_comment,
+             dte->dte_comment ?: "",
              dte->dte_comment ? ")" : "");
   } else
     prop_sbuf[0] = '\0';
