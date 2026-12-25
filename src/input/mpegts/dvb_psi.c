@@ -1883,6 +1883,9 @@ dvb_sdt_mux
       tvhtrace(mt->mt_subsys, "%s:    cridauth changed", mt->mt_name);
     }
 
+    /* The input thread copies the names with this lock held */
+    tvh_mutex_lock(&s->s_stream_mutex);
+
     /* Update name */
     if (*sname && strcmp(s->s_dvb_svcname ?: "", sname)) {
       tvh_str_update(&s->s_dvb_svcname, sname);
@@ -1898,10 +1901,11 @@ dvb_sdt_mux
     }
 
     /* Update nice name */
-    if (save2) {
-      tvh_mutex_lock(&s->s_stream_mutex);
+    if (save2)
       service_make_nicename((service_t*)s);
-      tvh_mutex_unlock(&s->s_stream_mutex);
+    tvh_mutex_unlock(&s->s_stream_mutex);
+
+    if (save2) {
       tvhdebug(mt->mt_subsys, "%s:  nicename %s", mt->mt_name, s->s_nicename);
       /* (a sub-mux may name it anew every few seconds while it runs - a
        * radio station whose RDS name changes: saved once, when it stops) */
@@ -2187,7 +2191,9 @@ atsc_vct_callback
 
         /* Update */
         if (strcmp(s->s_dvb_svcname ?: "", chname)) {
+          tvh_mutex_lock(&s->s_stream_mutex);
           tvh_str_set(&s->s_dvb_svcname, chname);
+          tvh_mutex_unlock(&s->s_stream_mutex);
           save = 1;
         }
         if (s->s_dvb_channel_num != maj || s->s_dvb_channel_minor != min) {
@@ -2356,6 +2362,9 @@ dvb_fs_sdt_mux
         s->s_servicetype = r;
     }
 
+    /* The input thread copies the names with this lock held */
+    tvh_mutex_lock(&s->s_stream_mutex);
+
     /* Update name */
     if (*sname && strcmp(s->s_dvb_svcname ?: "", sname)) {
       if (!s->s_dvb_svcname) {
@@ -2374,11 +2383,12 @@ dvb_fs_sdt_mux
       }
     }
 
-    if (save) {
-      /* Update nice name */
-      tvh_mutex_lock(&s->s_stream_mutex);
+    /* Update nice name */
+    if (save)
       service_make_nicename((service_t*)s);
-      tvh_mutex_unlock(&s->s_stream_mutex);
+    tvh_mutex_unlock(&s->s_stream_mutex);
+
+    if (save) {
       tvhdebug(mt->mt_subsys, "%s:  nicename %s", mt->mt_name, s->s_nicename);
       /* Save changes */
       idnode_changed(&s->s_id);

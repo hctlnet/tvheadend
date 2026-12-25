@@ -618,23 +618,25 @@ mpegts_service_rds_name_cb ( void *opaque, int disarmed )
   const elementary_stream_t *es;
   mpegts_service_t *ms;
   service_t *s;
-  int video = 0;
+  int video = 0, named = 0;
 
   if (!disarmed) {
     tvh_mutex_lock(&global_lock);
     s = service_find_by_uuid(n->uuid);
     if (s && idnode_is_instance(&s->s_id, &mpegts_service_class)) {
       ms = (mpegts_service_t *)s;
+      /* (the input thread copies the name with this lock held) */
       tvh_mutex_lock(&s->s_stream_mutex);
       TAILQ_FOREACH(es, &s->s_components.set_all, es_link)
         if (SCT_ISVIDEO(es->es_type))
           video = 1;
-      tvh_mutex_unlock(&s->s_stream_mutex);
-      if (!video && (ms->s_dvb_svcname == NULL || ms->s_dvb_svcname[0] == '\0')) {
+      if (!video && strempty(ms->s_dvb_svcname)) {
         tvh_str_update(&ms->s_dvb_svcname, n->name);
-        tvh_mutex_lock(&s->s_stream_mutex);
         service_make_nicename(s);
-        tvh_mutex_unlock(&s->s_stream_mutex);
+        named = 1;
+      }
+      tvh_mutex_unlock(&s->s_stream_mutex);
+      if (named) {
         tvhinfo(LS_MPEGTS, "%s - named by its RDS: \"%s\"", s->s_nicename, n->name);
         idnode_changed(&s->s_id);
         service_refresh_channel(s);
