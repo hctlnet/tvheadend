@@ -96,6 +96,7 @@ struct sdr_frontend
   int                    sf_clipped;    /* of 10000 samples, at the limits of the converter */
   int                    sf_gain_index; /* the gain the level control chose, -1: none */
   int                    sf_gain_now;   /* in tenths of a dB, SDR_GAIN_UNKNOWN */
+  int                    sf_open;       /* the radio is open for the mux and is being read */
   int                    sf_failed;     /* the radio could not be opened or stopped delivering */
 };
 
@@ -152,10 +153,15 @@ void sdr_source_gain_set ( sdr_source_t *ss, int index );
  * librtlsdr has) */
 int sdr_source_gain_value ( const sdr_source_t *ss, int index );
 void sdr_source_close ( sdr_source_t *ss );
-/* A radio that stays open between muxes (a scan of a band tunes one after
- * the other): idle, its samples are dropped; tuned again as it was opened.
- * -1: this one cannot, it is closed and opened anew. */
-int sdr_source_idle ( sdr_source_t *ss );
+/* A radio stays open between muxes, because a scan of a band tunes one after
+ * the other. While it is idle, its samples are dropped. Those of an rtl_tcp
+ * server have to be read for that by calling sdr_source_drop() again and again.
+ * It waits for timeout_ms at most and returns 1, or 0 if this radio does not
+ * need these calls, or -1 if it is gone. */
+void sdr_source_idle ( sdr_source_t *ss );
+int sdr_source_drop ( sdr_source_t *ss, int timeout_ms );
+/* Tunes an open radio, with the same arguments as for opening it. -1: not
+ * possible, it has to be closed and opened again. */
 int sdr_source_retune ( sdr_source_t *ss, uint32_t freq, int gain, int ppm, int direct );
 
 #endif /* __TVH_SDR_PRIVATE_H__ */

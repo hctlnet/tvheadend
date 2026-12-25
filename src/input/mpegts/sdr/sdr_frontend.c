@@ -29,7 +29,7 @@
 /* a read of the radio: 32 ms of samples */
 #define SDR_READ_SIZE 131072
 #define SDR_READ_WAIT  100     /* ms: the thread looks for a new order this often while it reads */
-#define SDR_IDLE_CLOSE 5       /* s: a stick without a mux stays open this long */
+#define SDR_IDLE_CLOSE 5       /* s: a radio without a mux stays open this long */
 
 /*
  * The level, with the automatic gain (the gain control of the tuner itself
@@ -325,10 +325,11 @@ sdr_frontend_set_failed ( sdr_frontend_t *sf, int order )
 /*
  * The thread of a frontend. It waits for an order (sf_work_lock) and then
  * works with no lock held: for a mux it retunes the radio that is open or
- * opens it, and reads until the next order; without a mux a stick stays
+ * opens it, and reads until the next order; without a mux the radio stays
  * open for SDR_IDLE_CLOSE seconds, for the mux that may follow at once (a
- * scan: to open it takes most of a second), and is closed then. What fails
- * is told by sf_failed; the monitor ends the tune.
+ * scan: opening a stick takes most of a second, and an rtl_tcp server can
+ * take five seconds to release its last client), and is closed then. Failures
+ * are reported in sf_failed; the monitor ends the tune.
  */
 static void *
 sdr_frontend_thread ( void *aux )
@@ -347,9 +348,15 @@ sdr_frontend_thread ( void *aux )
     while (!sf->sf_quit && atomic_get(&sf->sf_order) == order) {
       if (src == NULL) {
         tvh_cond_wait(&sf->sf_work_cond, &sf->sf_work_lock);
-      } else if (tvh_cond_timedwait(&sf->sf_work_cond, &sf->sf_work_lock, close_at) == ETIMEDOUT &&
-                 !sf->sf_quit && atomic_get(&sf->sf_order) == order) {
-        /* no mux followed the last: the radio is closed */
+        continue;
+      }
+      tvh_mutex_unlock(&sf->sf_work_lock);
+      r = sdr_source_drop(src, SDR_READ_WAIT);
+      tvh_mutex_lock(&sf->sf_work_lock);
+      if (r == 0 && !sf->sf_quit && atomic_get(&sf->sf_order) == order)
+        tvh_cond_timedwait(&sf->sf_work_cond, &sf->sf_work_lock, close_at);
+      if (r < 0 || (getmonoclock() >= close_at && !sf->sf_quit && atomic_get(&sf->sf_order) == order)) {
+        /* no mux has followed, or the radio is gone: close it */
         tvh_mutex_unlock(&sf->sf_work_lock);
         sdr_source_close(src);
         src = NULL;
@@ -368,11 +375,9 @@ sdr_frontend_thread ( void *aux )
     tvh_mutex_unlock(&sf->sf_work_lock);
 
     if (mmi == NULL) {
-      /* stopped: an rtl_tcp radio is connected anew for every mux */
-      if (src && sdr_source_idle(src)) {
-        sdr_source_close(src);
-        src = NULL;
-      }
+      /* stopped */
+      if (src)
+        sdr_source_idle(src);
       close_at = mclk() + sec2mono(SDR_IDLE_CLOSE);
       tvh_mutex_lock(&sf->sf_work_lock);
       continue;
@@ -402,6 +407,9 @@ sdr_frontend_thread ( void *aux )
     if (sf->sf_quit || atomic_get(&sf->sf_order) != order)
       continue;
     sf->sf_reading = 1;
+    tvh_mutex_lock(&sf->sf_stats_lock);
+    sf->sf_open = 1;
+    tvh_mutex_unlock(&sf->sf_stats_lock);
     tvh_mutex_unlock(&sf->sf_work_lock);
     r = sdr_frontend_read(sf, src, mmi, freq, gain, order);
     if (r) {
@@ -429,6 +437,7 @@ sdr_frontend_monitor_cb ( void *aux )
   uint64_t bytes;
   int level;
   int clipped;
+  int opened;
   int failed;
   int gain_index;
   int gain_now;
@@ -447,6 +456,7 @@ sdr_frontend_monitor_cb ( void *aux )
   clipped = sf->sf_clipped;
   gain_index = sf->sf_gain_index;
   gain_now = sf->sf_gain_now;
+  opened = sf->sf_open;
   failed = sf->sf_failed;
   sf->sf_failed = failed ? 2 : 0;
   tvh_mutex_unlock(&sf->sf_stats_lock);
@@ -480,7 +490,8 @@ sdr_frontend_monitor_cb ( void *aux )
   /* A window has no tables of its own. Its scan says whether the radio
    * delivers it: yes once the level of the first half second is there, no
    * when nothing came in three seconds - counted from the start of the scan
-   * (the window may have been tuned long before, for a station of it). Not
+   * (the window may have been tuned long before, for a station of it), and
+   * not while the radio is still being opened, which can take longer. Not
    * before the probe that looks alongside has started: it finds the
    * carriers in the window, and does not start after the scan. It stops
    * the mux, so nothing after it. */
@@ -488,6 +499,8 @@ sdr_frontend_monitor_cb ( void *aux )
     sf->sf_scan_looks = 0;
     return;
   }
+  if (!opened && !failed)
+    return;
   if (sf->sf_scan_looks++ == 0)
     sf->sf_scan_bytes = bytes;
   if (failed)
@@ -507,8 +520,10 @@ sdr_frontend_monitor_cb ( void *aux )
 static int
 sdr_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
 {
-  /* to open a stick takes most of a second */
-  return 5;
+  /* Opening a stick takes most of a second. The connection to an rtl_tcp server
+   * may take five seconds and its first answer another seven. If either fails,
+   * the monitor reports it at once. */
+  return ((sdr_frontend_t *)mi)->sf_device->sd_tcp ? 15 : 5;
 }
 
 /* a radio is tuned to a window of the spectrum; a carrier is received in
@@ -596,7 +611,7 @@ sdr_frontend_start_mux
   tvh_mutex_lock(&sf->sf_work_lock);
   tvh_mutex_lock(&sf->sf_stats_lock);
   sf->sf_bytes = 0;
-  sf->sf_level = sf->sf_clipped = sf->sf_failed = 0;
+  sf->sf_level = sf->sf_clipped = sf->sf_open = sf->sf_failed = 0;
   sf->sf_gain_index = -1;
   sf->sf_gain_now = SDR_GAIN_UNKNOWN;
   atomic_add(&sf->sf_order, 1);
