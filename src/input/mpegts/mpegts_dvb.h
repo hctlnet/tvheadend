@@ -176,7 +176,8 @@ typedef struct dvb_mux
   /*
    * DVB-S: the C/N (Es/N0, 0.01 dB) the tuner measured on the transponder
    * through each way (MM_PATH_FIXED, MM_PATH_ROTOR), of any tune: the mean
-   * of the last tune through it and whether its FEC locked (the
+   * of the last seconds of the last tune through it (half a minute at
+   * most), and whether its FEC was locked then (the
    * demodulator tells the C/N once it found the carrier, a way too weak
    * for the MODCOD too), and the best mean of a tune in the last
    * DVB_MUX_MODCOD_DAYS days; with the times. A sub-mux's go to its
@@ -188,6 +189,8 @@ typedef struct dvb_mux
     time_t   last_t;      /* 0: none */
     int16_t  best;
     time_t   best_t;
+    int16_t  saved;       /* the C/N that was written last, with its last_fec */
+    uint8_t  saved_fec;
   }         lm_cn[MM_PATHS];
   time_t    lm_cn_saved;
 
@@ -283,7 +286,7 @@ int        dvb_mux_cn_need ( const dvb_mux_t *lm, int *from_tuning );
  * and before something new is kept */
 void       dvb_mux_ways_check ( mpegts_mux_t *mm );
 /* the C/N (0.01 dB) the tuner measured on mm (a sub-mux: on its
- * transponder) through a way at a tune: the mean of its samples so far
+ * transponder) through a way at a tune: the mean of its last samples
  * (n of them), fec: DVB_MUX_CN_*; DVB_MUX_CN_NOCARRIER / _NOLOCK with n 0:
  * a tune long enough found no carrier, or one the demodulator never locked
  * on (the driver tells no C/N then - its search failed, also when the FEC

@@ -866,9 +866,12 @@ dvb_mux_cn_seen ( mpegts_mux_t *mm, int path, int cn, int fec, int n )
     c->last_t = now;
     goto end;
   }
-  /* written when it changed by 0.2 dB, the FEC locked or not, else now and
-   * then (the time keeps up) */
-  if (c->last_t == 0 || abs(c->last - cn) >= 20 || c->last_fec != fec)
+  /* The value is written when it has changed by 0.2 dB or when the FEC has
+   * gained or lost its lock, but at most once a minute, as both follow the
+   * weather during a tune. Otherwise it is written now and then, so that its
+   * time keeps up. */
+  if (c->last_t == 0 ||
+      ((c->saved_fec != fec || abs(c->saved - cn) >= 20) && now - lm->lm_cn_saved >= 60))
     save = 1;
   c->last = cn;
   c->last_fec = fec;
@@ -884,6 +887,8 @@ dvb_mux_cn_seen ( mpegts_mux_t *mm, int path, int cn, int fec, int n )
 end:
   if (save || now - lm->lm_cn_saved >= 6 * 3600) {
     lm->lm_cn_saved = now;
+    c->saved = c->last;
+    c->saved_fec = c->last_fec;
     idnode_changed(&mm->mm_id);
   }
 }
@@ -911,8 +916,9 @@ dvb_mux_cn_saved_set ( dvb_mux_t *lm, int path, const char *s )
 
   memset(c, 0, sizeof(*c));
   if (s && sscanf(s, "%d:%d:%"SCNd64":%d:%"SCNd64, &last, &fec, &lt, &best, &bt) == 5) {
-    c->last = last;
-    c->last_fec = fec >= 0 && fec <= DVB_MUX_CN_NOLOCK ? fec : DVB_MUX_CN_NOFEC;
+    c->last = c->saved = last;
+    c->last_fec = c->saved_fec =
+      fec >= 0 && fec <= DVB_MUX_CN_NOLOCK ? fec : DVB_MUX_CN_NOFEC;
     c->last_t = lt;
     c->best = best;
     c->best_t = bt;

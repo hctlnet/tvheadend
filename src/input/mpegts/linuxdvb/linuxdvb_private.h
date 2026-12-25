@@ -90,6 +90,12 @@ struct linuxdvb_adapter
   int (*la_is_enabled) ( linuxdvb_adapter_t *la );
 };
 
+/* The C/N of a tune is reported as the mean over this many parts of
+ * LINUXDVB_MODCOD_EVERY seconds each. That is as long as it takes to rate the
+ * data of a way as bad (DVB_MUX_Q_MIN windows, dvb_path_meter.h), because both
+ * are used together */
+#define LINUXDVB_CN_PARTS     3
+
 struct linuxdvb_frontend
 {
   mpegts_input_t;
@@ -198,11 +204,16 @@ struct linuxdvb_frontend
   int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
   int64_t                   lfe_modcod_next;        /* mclk: the MODCODs read next (0: not at this tune) */
   /* the C/N of this tune (DVB-S, a way of a satconf), for dvb_mux_cn_seen:
-   * its samples (0.001 dB) since the demodulator found the carrier and a
-   * moment after, whether the FEC locked in one, when it goes on next */
-  int64_t                   lfe_cn_sum;
-  int                       lfe_cn_n;
-  int                       lfe_cn_fec;
+   * the samples of the last seconds, in parts of LINUXDVB_MODCOD_EVERY
+   * seconds each. They count from a moment after the demodulator has found
+   * the carrier */
+  struct {
+    int64_t                 sum;                    /* 0.001 dB */
+    int                     n;
+    int                     fec;                    /* the FEC was locked in one of them */
+  }                         lfe_cn_part[LINUXDVB_CN_PARTS];
+  int                       lfe_cn_now;             /* the part that is being filled */
+  int                       lfe_cn_n;               /* the samples of the whole tune */
   int64_t                   lfe_cn_from;            /* mclk: samples count from then (0: no carrier yet) */
   int64_t                   lfe_cn_next;            /* mclk: told next (0: not at this tune) */
   int64_t                   lfe_cn_start;           /* mclk: its first tune (0: none yet) */
