@@ -229,7 +229,8 @@ lb_acquire ( linuxdvb_blindscan_t *lb, int fd, uint32_t ifl, uint32_t ifh,
   p[n].cmd = DTV_SCAN_RESOLUTION;      p[n++].u.data = BS_RESOLUTION;
   p[n].cmd = DTV_SCAN_FFT_SIZE;        p[n++].u.data = BS_FFT_SIZE;
   p[n].cmd = DTV_SYMBOL_RATE;          p[n++].u.data = 2000000;
-  p[n].cmd = DTV_SPECTRUM;             p[n++].u.data = SPECTRUM_METHOD_FFT;
+  p[n].cmd = DTV_SPECTRUM;
+  p[n++].u.data = lb->lb_lfe->lfe_spectrum_fft ? SPECTRUM_METHOD_FFT : SPECTRUM_METHOD_SWEEP;
   ps.num = n;
   ps.props = p;
   if (ioctl(fd, FE_SET_PROPERTY, &ps)) {
@@ -1325,6 +1326,27 @@ lb_in_the_way
                           : lb_rf_shared(lfe, lfe2);
 }
 
+/* Whether the tuner can measure the spectrum for a blindscan. The tuners of one
+ * card may differ in this: of the eight demodulators of an stid135, only the
+ * first four reach its FFT. The others would have to measure point by point,
+ * which takes many minutes for a single band, so a blindscan does not use them.
+ * On a card without any FFT, every tuner measures that way. */
+static int
+lb_has_spectrum ( const linuxdvb_frontend_t *lfe )
+{
+  tvh_hardware_t *th;
+  linuxdvb_adapter_t *la;
+  linuxdvb_frontend_t *lfe2;
+
+  if (lfe->lfe_spectrum_fft)
+    return 1;
+  LINUXDVB_FOREACH_FRONTEND(th, la, lfe2)
+    if (lfe2->lfe_neumo_supported && lfe2->lfe_spectrum_fft &&
+        lfe2->lfe_card_id == lfe->lfe_card_id)
+      return 0;
+  return 1;
+}
+
 /* a Neumo DVB-S frontend with the network in its satconf that a blindscan
  * may have: for a DiSEqC/LNB path its RF input alone. A tuner (and what is
  * in its way) used only for what weighs less than a user scan - an EPG
@@ -1347,7 +1369,7 @@ lb_frontend
   linuxdvb_adapter_t *la, *la2;
   linuxdvb_frontend_t *lfe, *lfe2, *best = NULL;
   linuxdvb_satconf_ele_t *lse, *lse2, *best_lse = NULL;
-  int found = 0, unicable = 0, w, w2, best_w = 0;
+  int found = 0, unicable = 0, no_spectrum = 0, w, w2, best_w = 0;
 
   LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
     if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_neumo_supported || !lfe->mi_enabled ||
@@ -1373,6 +1395,12 @@ lb_frontend
       lse = lse2;
     if (lse == NULL)
       continue;
+    if (!lb_has_spectrum(lfe)) {
+      tvhdebug(LS_LINUXDVB, "blindscan: %s cannot take a spectrum, other tuners of its card can",
+               lfe->lfe_fe_path);
+      no_spectrum = 1;
+      continue;
+    }
     found = 1;
     w = lb_weight(lfe);
     /* kept by a tuner on its RF input: that one is weighed below; through
@@ -1407,7 +1435,11 @@ lb_frontend
     }
   }
   if (best == NULL) {
-    *err = found ? "all tuners for this network are busy (or their RF input is)"
+    *err = found && no_spectrum
+                 ? "all tuners for this network that can take a spectrum are busy (or their RF input is)"
+                 : found ? "all tuners for this network are busy (or their RF input is)"
+                 : no_spectrum
+                 ? "the tuners for this network cannot take a spectrum, only other tuners of their card can"
                  : unicable ? "not through Unicable: the second tuner would need a user band of its own"
                  : path != MM_PATH_NONE ? "no Neumo DVB-S tuner has this network through that way"
                  : "no Neumo DVB-S tuner has this network";

@@ -160,6 +160,17 @@ linuxdvb_unicable_find_master ( linuxdvb_unicable_group_t *group, int *masters )
   return master;
 }
 
+/* whether the tuner is receiving or is used by a blindscan */
+static int
+linuxdvb_unicable_in_use ( const linuxdvb_frontend_t *lfe )
+{
+#if ENABLE_LINUXDVB_NEUMO
+  if (lfe->lfe_blindscan)
+    return 1;
+#endif
+  return lfe->lfe_refcount > 0;
+}
+
 /*
  * The master of a Unicable group stays on while a slave of the group is in
  * use (linuxdvb_frontend_monitor): a slave that cannot feed the cable
@@ -187,7 +198,7 @@ linuxdvb_unicable_master_needed ( linuxdvb_frontend_t *lfe )
     if (le == NULL || le->le_group_id == 0 || !le->le_is_master)
       continue;
     LINUXDVB_FOREACH_FRONTEND(th, la, lfe2) {
-      if (lfe2 == lfe || lfe2->lfe_refcount <= 0 || lfe2->lfe_type != DVB_TYPE_S ||
+      if (lfe2 == lfe || !linuxdvb_unicable_in_use(lfe2) || lfe2->lfe_type != DVB_TYPE_S ||
           !lfe2->lfe_satconf)
         continue;
       TAILQ_FOREACH(lse2, &lfe2->lfe_satconf->ls_elements, lse_link) {
