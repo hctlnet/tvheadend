@@ -87,7 +87,7 @@ typedef struct satip_rtp_session {
   void *no_data_opaque;
 } satip_rtp_session_t;
 
-static tvh_mutex_t satip_rtp_lock;
+static tvh_mutex_t satip_rtp_lock = TVH_THREAD_MUTEX_INITIALIZER;
 static pthread_t satip_rtcp_tid;
 static int satip_rtcp_run;
 static TAILQ_HEAD(, satip_rtp_session) satip_rtp_sessions;
@@ -1036,11 +1036,10 @@ end:
  */
 void satip_rtp_init(int boot)
 {
-  TAILQ_INIT(&satip_rtp_sessions);
-  tvh_mutex_init(&satip_rtp_lock, NULL);
-
-  if (boot)
+  if (boot) {
+    TAILQ_INIT(&satip_rtp_sessions);
     atomic_set(&satip_rtcp_run, 0);
+  }
 
   if (!boot && !atomic_get(&satip_rtcp_run)) {
     atomic_set(&satip_rtcp_run, 1);

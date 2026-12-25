@@ -86,9 +86,20 @@ static int rtsp_nat_port = -1;
 static int rtsp_descramble = 1;
 static int rtsp_rewrite_pmt = 0;
 static int rtsp_muxcnf = MUXCNF_AUTO;
+/* The variables above are protected by rtsp_lock, the server by global_lock. */
 static void *rtsp_server = NULL;
 static TAILQ_HEAD(,session) rtsp_sessions;
-static tvh_mutex_t rtsp_lock;
+static tvh_mutex_t rtsp_lock = TVH_THREAD_MUTEX_INITIALIZER;
+
+/* The open connections, protected by global_lock. When the server is switched
+ * off, it waits until they have ended. */
+typedef struct rtsp_connection {
+  LIST_ENTRY(rtsp_connection) link;
+  http_connection_t *hc;
+} rtsp_connection_t;
+
+static LIST_HEAD(,rtsp_connection) rtsp_connections;
+static tvh_cond_t rtsp_connections_cond;
 
 static void rtsp_close_session(session_t *rs);
 static void rtsp_free_session(session_t *rs);
@@ -285,7 +296,7 @@ static char *
 rtsp_check_urlbase(char *u)
 {
   char *p, *s;
-  int t;
+  int port, valid;
 
   if (*u == '/' || strncmp(u, "stream=", 7) == 0)
     return u;
@@ -296,27 +307,21 @@ rtsp_check_urlbase(char *u)
   p = strchr(u, '/');
   if (p)
     *p = '\0';
+  /* (Without a port, it should be 554, but VLC does not follow that rule.) */
+  port = -1;
   if ((s = strchr(u, ':')) != NULL) {
     *s = '\0';
-    t = atoi(s + 1);
-    if (t != rtsp_port) {
-      if (rtsp_nat_port <= 0 || t != rtsp_nat_port)
-        return NULL;
-    }
-  } else {
-#if 0 /* VLC is broken */
-    if (rtsp_port != 554)
-      return NULL;
-#endif
+    port = atoi(s + 1);
   }
-  if (strcmp(u, rtsp_ip)) {
-    if (rtsp_nat_ip == NULL)
-      return NULL;
-    if (rtsp_is_nat_active()) {
-      if (rtsp_nat_ip[0] != '*' && strcmp(u, rtsp_nat_ip))
-        return NULL;
-    }
-  }
+  tvh_mutex_lock(&rtsp_lock);
+  valid = rtsp_ip != NULL && rtsp_nat_ip != NULL;
+  if (s != NULL && port != rtsp_port && (rtsp_nat_port <= 0 || port != rtsp_nat_port))
+    valid = 0;
+  if (valid && strcmp(u, rtsp_ip) && rtsp_is_nat_active())
+    valid = rtsp_nat_ip[0] == '*' || strcmp(u, rtsp_nat_ip) == 0;
+  tvh_mutex_unlock(&rtsp_lock);
+  if (!valid)
+    return NULL;
   return p ? p + 1 : u + strlen(u);
 }
 
@@ -350,13 +355,17 @@ rtsp_parse_args(http_connection_t *hc, char *u)
 }
 
 /*
- *
+ * Copy the address at which this client reaches the server. Call with rtsp_lock
+ * held.
  */
-static inline const char *
+static void
 rtsp_conn_ip(http_connection_t *hc, char *buf, size_t buflen, int *port)
 {
   const char *used_ip = rtsp_ip;
+  char local_ip[50];
   int used_port = rtsp_port, local;
+
+  lock_assert(&rtsp_lock);
 
   if (!rtsp_is_nat_active())
     goto end;
@@ -370,8 +379,8 @@ rtsp_conn_ip(http_connection_t *hc, char *buf, size_t buflen, int *port)
 
   if (used_ip == NULL || used_ip[0] == '*' || used_ip[0] == '\0') {
     if (local) {
-      tcp_get_str_from_ip(hc->hc_local_ip, buf, buflen);
-      used_ip = buf;
+      tcp_get_str_from_ip(hc->hc_local_ip, local_ip, sizeof(local_ip));
+      used_ip = local_ip;
     } else {
       used_ip = "127.0.0.1";
     }
@@ -379,7 +388,7 @@ rtsp_conn_ip(http_connection_t *hc, char *buf, size_t buflen, int *port)
 
 end:
   *port = used_port > 0 ? used_port : 554;
-  return used_ip;
+  strlcpy(buf, used_ip, buflen);
 }
 
 /*
@@ -1523,8 +1532,7 @@ rtsp_process_describe(http_connection_t *hc)
   char *u = tvh_strdupa(hc->hc_url);
   session_t *rs;
   htsbuf_queue_t q;
-  char buf[96], buf1[46];
-  const char *used_ip = NULL;
+  char buf[320], used_ip[256];
   int r = HTTP_STATUS_BAD_REQUEST;
   int stream, first = 1, valid, used_port;
 
@@ -1570,20 +1578,19 @@ rtsp_process_describe(http_connection_t *hc)
     }
     rtsp_describe_session(rs, &q);
   }
+  if (first && !hc->hc_session)
+    rtsp_describe_header(NULL, &q);
+  rtsp_conn_ip(hc, used_ip, sizeof(used_ip), &used_port);
   tvh_mutex_unlock(&rtsp_lock);
 
-  if (first) {
-    if (hc->hc_session) {
-      http_error(hc, HTTP_STATUS_BAD_SESSION);
-      return 0;
-    }
-    rtsp_describe_header(NULL, &q);
+  if (first && hc->hc_session) {
+    http_error(hc, HTTP_STATUS_BAD_SESSION);
+    return 0;
   }
 
   http_arg_init(&args);
   if (hc->hc_session)
     http_arg_set(&args, "Session", hc->hc_session);
-  used_ip = rtsp_conn_ip(hc, buf1, sizeof(buf1), &used_port);
   if ((stream > 0) && (used_port != 554))
     snprintf(buf, sizeof(buf), "rtsp://%s:%d/stream=%i", used_ip, used_port, stream);
   else if ((stream > 0) && (used_port == 554))
@@ -1616,8 +1623,7 @@ rtsp_process_play(http_connection_t *hc, int cmd)
 {
   session_t *rs;
   int errcode = HTTP_STATUS_BAD_REQUEST, valid = 0, i, stream, used_port;
-  char buf[256], buf1[46], *u = tvh_strdupa(hc->hc_url);
-  const char *used_ip = NULL;
+  char buf[320], used_ip[256], *u = tvh_strdupa(hc->hc_url);
   http_arg_list_t args;
 
   http_arg_init(&args);
@@ -1675,7 +1681,7 @@ rtsp_process_play(http_connection_t *hc, int cmd)
     snprintf(buf, sizeof(buf), "%d", rs->stream);
     http_arg_set(&args, "com.ses.streamID", buf);
   } else {
-    used_ip = rtsp_conn_ip(hc, buf1, sizeof(buf1), &used_port);
+    rtsp_conn_ip(hc, used_ip, sizeof(used_ip), &used_port);
     if (used_port != 554)
       snprintf(buf, sizeof(buf), "url=rtsp://%s:%d/stream=%d", used_ip, used_port, rs->stream);
     else
@@ -1844,12 +1850,27 @@ rtsp_serve(int fd, void **opaque, struct sockaddr_storage *peer,
            struct sockaddr_storage *self)
 {
   http_connection_t hc;
+  rtsp_connection_t conn;
   access_t aa;
   char buf[128];
   void *tcp;
 
+  /* Note: global_lock held on entry */
+  if (rtsp_server == NULL) {
+    /* The server was switched off before this thread started. */
+    close(fd);
+    return;
+  }
+
   memset(&hc, 0, sizeof(http_connection_t));
-  *opaque = &hc;
+  hc.hc_subsys  = LS_SATIPS;
+  hc.hc_fd      = fd;
+  hc.hc_peer    = peer;
+  hc.hc_self    = self;
+  hc.hc_process = rtsp_process_request;
+  hc.hc_cseq    = 1;
+  *opaque = conn.hc = &hc;
+  LIST_INSERT_HEAD(&rtsp_connections, &conn, link);
 
   memset(&aa, 0, sizeof(aa));
   strcpy(buf, "SAT>IP Client ");
@@ -1858,27 +1879,20 @@ rtsp_serve(int fd, void **opaque, struct sockaddr_storage *peer,
 
   tcp = tcp_connection_launch(fd, 1, rtsp_stream_status, &aa);
 
-  /* Note: global_lock held on entry */
   tvh_mutex_unlock(&global_lock);
-
-  hc.hc_subsys  = LS_SATIPS;
-  hc.hc_fd      = fd;
-  hc.hc_peer    = peer;
-  hc.hc_self    = self;
-  hc.hc_process = rtsp_process_request;
-  hc.hc_cseq    = 1;
 
   http_serve_requests(&hc);
 
   rtsp_flush_requests(&hc);
 
-  close(fd);
-
   /* Note: leave global_lock held for parent */
   tvh_mutex_lock(&global_lock);
   *opaque = NULL;
+  close(fd);
 
   tcp_connection_land(tcp);
+  LIST_REMOVE(&conn, link);
+  tvh_cond_signal(&rtsp_connections_cond, 1);
 }
 
 /*
@@ -1939,6 +1953,26 @@ rtsp_close_sessions(void)
 }
 
 /*
+ * Stop listening and close all connections. No request is running and no
+ * session is left when this returns.
+ */
+static void
+rtsp_shutdown(void)
+{
+  rtsp_connection_t *conn;
+
+  tvh_mutex_lock(&global_lock);
+  tcp_server_delete(rtsp_server);
+  rtsp_server = NULL;
+  LIST_FOREACH(conn, &rtsp_connections, link)
+    http_cancel(conn->hc);
+  while (LIST_FIRST(&rtsp_connections) != NULL)
+    tvh_cond_wait(&rtsp_connections_cond, &global_lock);
+  tvh_mutex_unlock(&global_lock);
+  rtsp_close_sessions();
+}
+
+/*
  *
  */
 void satip_server_rtsp_init
@@ -1950,40 +1984,37 @@ void satip_server_rtsp_init
     .stop   = NULL,
     .cancel = http_cancel
   };
+  static int initialized = 0;
   int reg = 0;
   uint8_t rnd[4];
-  char *s;
-  if (!rtsp_server) {
+  if (!initialized) {
+    initialized = 1;
     uuid_random(rnd, sizeof(rnd));
-    session_number = *(uint32_t *)rnd;
+    memcpy(&session_number, rnd, sizeof(rnd));
     TAILQ_INIT(&rtsp_sessions);
-    tvh_mutex_init(&rtsp_lock, NULL);
+    tvh_cond_init(&rtsp_connections_cond, 1);
     satip_rtp_init(1);
   }
   if (rtsp_port != port && rtsp_server) {
-    rtsp_close_sessions();
-    tcp_server_delete(rtsp_server);
-    rtsp_server = NULL;
+    rtsp_shutdown();
     reg = 1;
   }
-  s = rtsp_ip;
-  rtsp_ip = tvh_strdup(bindaddr);
-  free(s);
+  tvh_mutex_lock(&rtsp_lock);
+  tvh_str_set(&rtsp_ip, bindaddr);
   rtsp_port = port;
   rtsp_descramble = descramble;
   rtsp_rewrite_pmt = rewrite_pmt;
   rtsp_muxcnf = muxcnf;
-  s = rtp_src_ip;
-  rtp_src_ip = rtp_src ? tvh_strdup(rtp_src) : NULL;
-  free(s);
-  s = rtsp_nat_ip;
-  rtsp_nat_ip = nat_ip ? tvh_strdup(nat_ip) : NULL;
-  free(s);
+  tvh_str_set(&rtp_src_ip, rtp_src);
+  tvh_str_set(&rtsp_nat_ip, nat_ip ?: "");
   rtsp_nat_port = nat_port;
+  tvh_mutex_unlock(&rtsp_lock);
+  tvh_mutex_lock(&global_lock);
   if (!rtsp_server)
     rtsp_server = tcp_server_create(LS_SATIPS, "SAT>IP RTSP", bindaddr, port, &ops, NULL);
   if (reg)
     tcp_server_register(rtsp_server);
+  tvh_mutex_unlock(&global_lock);
 }
 
 void satip_server_rtsp_register(void)
@@ -1994,20 +2025,15 @@ void satip_server_rtsp_register(void)
 
 void satip_server_rtsp_done(void)
 {
-  tvh_mutex_lock(&global_lock);
-  if (rtsp_server)
-    tcp_server_delete(rtsp_server);
-  tvh_mutex_unlock(&global_lock);
-  if (rtsp_server)
-    rtsp_close_sessions();
-  tvh_mutex_lock(&global_lock);
-  rtsp_server = NULL;
+  rtsp_shutdown();
+  tvh_mutex_lock(&rtsp_lock);
   rtsp_port = -1;
   rtsp_nat_port = -1;
-  free(rtsp_ip);
-  free(rtp_src_ip);
-  free(rtsp_nat_ip);
-  rtsp_ip = rtp_src_ip = rtsp_nat_ip = NULL;
+  tvh_str_set(&rtsp_ip, NULL);
+  tvh_str_set(&rtp_src_ip, NULL);
+  tvh_str_set(&rtsp_nat_ip, NULL);
+  tvh_mutex_unlock(&rtsp_lock);
+  tvh_mutex_lock(&global_lock);
   satip_rtp_done();
   tvh_mutex_unlock(&global_lock);
 }
