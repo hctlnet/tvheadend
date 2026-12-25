@@ -185,6 +185,7 @@ import { serialized } from '@/utils/serialized'
 import { formatMuxFrequency } from './muxFrequency'
 import { allBothWays, hasBothWays, scanWayActions, type ScanWay } from './scanWays'
 import { offersBissKey } from './bissKey'
+import { subMuxesOf } from './blindscan'
 import {
   columnLabel,
   COLUMN_PRESETS,
@@ -1384,15 +1385,9 @@ function onKeydown(ev: KeyboardEvent) {
             break
           }
       break
-    case ' ': {
-      const u = r ? selectableUuid(r) : null
-      if (u) {
-        toggleSelected(u)
-        anchor = u
-      }
-      if (r) focusNet.value = r.network ?? r.net ?? null
+    case ' ':
+      if (r) toggleRow(r)
       break
-    }
     case 'Enter':
       if (r) onRowDblclick(r)
       break
@@ -1511,6 +1506,17 @@ function onRowClick(r: FlatRow, ev: MouseEvent) {
   anchor = uuid
   if (ev.ctrlKey || ev.metaKey) toggleSelected(uuid)
   else setSelected(new Set([uuid]))
+}
+
+/* The checkbox of a row, or Space on the active one. As with a click on the
+ * row, the next Shift click selects from here, and "Add" uses its network. */
+function toggleRow(r: FlatRow) {
+  const uuid = selectableUuid(r)
+  if (uuid) {
+    toggleSelected(uuid)
+    anchor = uuid
+  }
+  focusNet.value = r.network ?? r.net ?? null
 }
 
 function toggleSelected(uuid: string) {
@@ -1668,6 +1674,20 @@ function onEditorClose() {
   editingNets = []
 }
 
+/* The number of muxes that are deleted together with the selected ones because
+ * they are unpacked from them, including those that the tree hides, but without
+ * those that are selected themselves. (nets: the networks that are deleted as a
+ * whole) */
+function selectedSubMuxes(nets: Set<string>): number {
+  const muxes = selection.value.filter((x) => x.kind === 'mux' && !nets.has(x.net.uuid))
+  const chosen = new Set(muxes.map((x) => x.uuid))
+  const below = new Set<string>()
+  for (const x of muxes)
+    for (const { row } of subMuxesOf(muxRows.get(x.net.uuid) ?? [], x.uuid))
+      if (!chosen.has(row.uuid)) below.add(row.uuid)
+  return below.size
+}
+
 async function onDelete() {
   const sel = selection.value
   if (!sel.length) return
@@ -1688,16 +1708,26 @@ async function onDelete() {
       ? t('Do you really want to delete {0}? A network is deleted with all its muxes and services.', what)
       : t('Do you really want to delete {0}?', what),
   ]
+  const below = selectedSubMuxes(new Set(sel.filter((x) => x.kind === 'network').map((x) => x.uuid)))
+  if (below)
+    question.push(
+      tn(
+        'The {0} sub-mux unpacked from the selection is deleted as well, with its services.',
+        'The {0} sub-muxes unpacked from the selection are deleted as well, with their services.',
+        below,
+      ),
+    )
   const closed = selectionClosed.value
   if (closed) question.push(tn('{0} of them is in a closed row.', '{0} of them are in closed rows.', closed))
   const ok = await confirmDialog.ask(question.join(' '), { severity: 'danger' })
   if (!ok) return
   try {
     await apiCall('idnode/delete', { uuid: JSON.stringify(sel.map((x) => x.uuid)) })
+    setSelected(new Set())
   } catch (e) {
+    /* (whatever still exists stays selected) */
     toast.error(`${t('Failed to delete')}: ${apiErrorMessage(e)}`)
   }
-  setSelected(new Set())
   if (nets) {
     void reload()
     return
@@ -2759,6 +2789,7 @@ onMounted(() => {
               <input
                 type="checkbox"
                 :checked="allSelected"
+                :disabled="!visibleSelectable.length"
                 :aria-label="t('Select all shown')"
                 @change="toggleAll"
               />
@@ -2827,7 +2858,7 @@ onMounted(() => {
                 type="checkbox"
                 :checked="selected.has(selectableUuid(r) as string)"
                 :aria-label="t('Select')"
-                @click.stop="toggleSelected(selectableUuid(r) as string)"
+                @click.stop="toggleRow(r)"
                 @dblclick.stop
               />
             </td>

@@ -2499,6 +2499,31 @@ describe('DvbMuxTreeView selection', () => {
     expect(sel.some((r) => r.includes('11494H'))).toBe(true)
   })
 
+  it('uses the row whose checkbox was clicked for a Shift range and for Add', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await expand(w, 'IPTV Automatic Network')
+    await expand(w, 'Astra (4)')
+    await pick(w, 'Channel One')
+    await rowOf(w, '10700V').find('td.mux-tree__select-cell input').trigger('click')
+    await pick(w, '10702V', { shiftKey: true })
+    expect(selectedTexts(w).map((x) => x.slice(0, 6))).toEqual(['10700V', '10701V', '10702V'])
+    await pick(w, 'Channel One')
+    await rowOf(w, '10700V').find('td.mux-tree__select-cell input').trigger('click')
+    await button(w, 'Add').trigger('click')
+    await flushPromises()
+    expect(editor(w).attrs['parent-scoped']).toMatchObject({ params: { uuid: 'n1' } })
+  })
+
+  it('disables "select all" while no selectable row is shown', async () => {
+    const w = await mountTree()
+    const all = () => w.find('thead input[type="checkbox"]')
+    expect(all().attributes('disabled')).toBeDefined()
+    await expand(w, 'Astra (1)')
+    expect(all().attributes('disabled')).toBeUndefined()
+  })
+
   it('edits several of a kind at once, not a mux and a service together', async () => {
     const w = await mountBothOpen()
     await expand(w, '11494H')
@@ -2529,6 +2554,39 @@ describe('DvbMuxTreeView selection', () => {
     await button(w, 'Delete').trigger('click')
     await flushPromises()
     expect(stubs.toast.error).toHaveBeenCalledWith('Failed to delete: in use')
+    /* it can be tried again */
+    expect(selectedTexts(w)).toHaveLength(1)
+    s.gate = undefined
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(calls('idnode/delete')).toHaveLength(2)
+    expect(selectedTexts(w)).toHaveLength(0)
+  })
+
+  it('shows how many sub-muxes are deleted together with the muxes', async () => {
+    const s = server()
+    multistream(s)
+    const w = await mountTree(s)
+    const asked = () => spies.confirm.mock.calls[spies.confirm.mock.calls.length - 1][0]
+    await expand(w, 'Astra (4)')
+    await pick(w, '12226V')
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(asked()).toContain('The 2 sub-muxes unpacked from the selection are deleted as well')
+    /* one of them is selected itself, the other one is ignored and hidden */
+    muxOf(s, 't1a').enabled = -1
+    await button(w, 'Reload').trigger('click')
+    await flushPromises()
+    await pick(w, '12226V')
+    await pick(w, 'ISI 14', { ctrlKey: true })
+    expect(shows(w, 'ISI 3')).toBe(false)
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(asked()).toContain('The 1 sub-mux unpacked from the selection is deleted as well')
+    await pick(w, '11494H')
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(asked()).not.toContain('sub-mux')
   })
 })
 
