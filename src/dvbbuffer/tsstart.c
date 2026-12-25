@@ -31,10 +31,10 @@
 #include "streaming.h"
 #include "packet.h"
 
-#define TSS_MAXBYTES (24 << 20)     /* bytes: held at most this much (the backlog
-                                       of a clear service: a start point is looked
-                                       for in all of it; what is passed on without
-                                       one is DVBBUFFER_START_BURST at most) */
+#define TSS_MAXBYTES (24 << 20)     /* bytes: at most this much is held, always the
+                                       newest (the start point is near the end;
+                                       without one, DVBBUFFER_START_BURST at most
+                                       is passed on) */
 #define TSS_ES_SCAN     4096        /* ES bytes checked for a keyframe */
 #define TSS_CHUNK        100        /* TS packets per message passed on */
 #define TSS_RETRY     100000        /* us: waiting for a keyframe, the hold is
@@ -456,6 +456,24 @@ tss_flush(dvbbuffer_tsstart_t *ts, int deliver)
   ts->ts_qbytes = 0;
 }
 
+/* Drops the oldest held data until no more than max bytes are left. Returns the
+ * number of bytes that were dropped. */
+static size_t
+tss_drop_oldest(dvbbuffer_tsstart_t *ts, size_t max)
+{
+  streaming_message_t *sm;
+  size_t n, cut = 0;
+
+  while (ts->ts_qbytes > max && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
+    TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
+    n = pktbuf_len(sm->sm_data);
+    ts->ts_qbytes -= MIN(n, ts->ts_qbytes);
+    cut += n;
+    streaming_msg_free(sm);
+  }
+  return cut;
+}
+
 /* the hold is given up - no start point in it, or none to find: what is
  * passed on as it is, is the newest of it, and no more than a consumer's
  * queue takes. (All of it went on: up to 24 MiB at once into a queue of
@@ -464,16 +482,8 @@ tss_flush(dvbbuffer_tsstart_t *ts, int deliver)
 static void
 tss_pass_newest(dvbbuffer_tsstart_t *ts)
 {
-  streaming_message_t *sm;
-  size_t n, cut = 0;
+  const size_t cut = tss_drop_oldest(ts, DVBBUFFER_START_BURST);
 
-  while (ts->ts_qbytes > DVBBUFFER_START_BURST && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
-    TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
-    n = pktbuf_len(sm->sm_data);
-    ts->ts_qbytes -= MIN(n, ts->ts_qbytes);
-    cut += n;
-    streaming_msg_free(sm);
-  }
   if (cut)
     tvhdebug(LS_DVBBUFFER, "live start (TS): the oldest %zu kB of the hold left out, "
              "%zu kB passed", cut / 1024, ts->ts_qbytes / 1024);
@@ -916,11 +926,7 @@ tss_hold(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
       return;
     }
     /* (held meanwhile: no more than will be passed) */
-    while (ts->ts_qbytes > DVBBUFFER_START_BURST && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
-      TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
-      ts->ts_qbytes -= MIN(pktbuf_len(sm->sm_data), ts->ts_qbytes);
-      streaming_msg_free(sm);
-    }
+    tss_drop_oldest(ts, DVBBUFFER_START_BURST);
     ts->ts_last = now;
     return;
   }
@@ -941,8 +947,14 @@ tss_hold(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
   if (lead)
     ts->ts_lead_seen = 1;
   ts->ts_last = now;
+  if (!ts->ts_armed)
+    return;
+  /* The backlog may be larger than what is held here: many seconds of a service
+   * with a high bit rate. The start point is near the end, so the oldest part
+   * is dropped. */
+  tss_drop_oldest(ts, TSS_MAXBYTES);
   /* safety: something else than a backlog burst - pass it as it is */
-  if (ts->ts_armed && (now - ts->ts_first > dvbbuffer_hold_time() || ts->ts_qbytes > TSS_MAXBYTES)) {
+  if (now - ts->ts_first > dvbbuffer_hold_time()) {
     tvhdebug(LS_DVBBUFFER, "live start (TS): no start point after %"PRId64" ms in "
              "%zu kB, the newest passed as they are", (now - ts->ts_first) / 1000,
              ts->ts_qbytes / 1024);
