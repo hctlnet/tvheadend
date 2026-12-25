@@ -30,6 +30,8 @@
 #define SDR_READ_SIZE 131072
 #define SDR_READ_WAIT  100     /* ms: the thread looks for a new order this often while it reads */
 #define SDR_IDLE_CLOSE 5       /* s: a radio without a mux stays open this long */
+#define SDR_SILENT     5       /* s: a radio that sends nothing for this long has failed */
+#define SDR_SILENT_END 1       /* s: ... and is not kept for the next mux if it was silent this long */
 
 /*
  * The level, with the automatic gain (the gain control of the tuner itself
@@ -224,6 +226,7 @@ sdr_frontend_read
   size_t n;
   uint64_t bytes = 0;
   uint64_t lost;
+  int64_t last = getfastmonoclock();
   int odd = 0;
   double clip = 0;
   ssize_t r;
@@ -263,7 +266,12 @@ sdr_frontend_read
       r--;
       odd = 0;
     }
-    if (r < 0) {
+    /* A radio can also fall silent without an error, for example if the
+     * computer with the rtl_tcp server is switched off or if all USB transfers
+     * of a stick have failed. */
+    if (r > 0)
+      last = getfastmonoclock();
+    if (r < 0 || getfastmonoclock() - last > sec2mono(SDR_SILENT)) {
       failed = 1;
       break;
     }
@@ -302,7 +310,10 @@ sdr_frontend_read
     have -= n;
   }
 
-  if (buf == NULL || packer == NULL)
+  /* If the radio was silent at the end, it is opened again for the next mux,
+   * which shows at once whether it is still there. Otherwise a scan would try
+   * one mux after the other over a dead connection. */
+  if (buf == NULL || packer == NULL || getfastmonoclock() - last > sec2mono(SDR_SILENT_END))
     failed = 1;
   if (packer)
     decap_iq_packer_destroy(packer);
