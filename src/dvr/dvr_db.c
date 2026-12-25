@@ -284,7 +284,7 @@ static void
 dvr_entry_dont_rerecord(dvr_entry_t *de, int dont_rerecord)
 {
   dont_rerecord = dont_rerecord ? 1 : 0;
-  if (de->de_dont_rerecord ? 1 : 0 != dont_rerecord) {
+  if ((de->de_dont_rerecord ? 1 : 0) != dont_rerecord) {
     dvr_entry_trace(de, "don't rerecord change %d", dont_rerecord);
     de->de_dont_rerecord = dont_rerecord;
     dvr_entry_changed(de);
@@ -1686,6 +1686,7 @@ dvr_entry_rerecord(dvr_entry_t *de)
     return 0;
   if ((de2 = de->de_parent) != NULL) {
     if (de->de_sched_state == DVR_COMPLETED &&
+        de->de_last_error == SM_CODE_OK &&      /* (it has not been aborted) */
         de->de_errors == 0 &&
         de->de_data_errors < de2->de_data_errors) {
       fsize1 = dvr_get_filesize(de, DVR_FILESIZE_TOTAL);
@@ -6498,14 +6499,19 @@ dvr_entry_cancel(dvr_entry_t *de, int rerecord)
 {
   dvr_entry_t *parent = de->de_parent;
 
+  /* Cancel is not valid for finished recordings */
+  if (de->de_sched_state == DVR_COMPLETED || de->de_sched_state == DVR_MISSED_TIME)
+    return de;
+
+  /* The parent plans the next showing as soon as this entry is gone, so it has to
+   * know beforehand that no other recording is wanted. */
+  if (parent && !rerecord)
+    dvr_entry_dont_rerecord(parent, 1);
+
   switch(de->de_sched_state) {
   case DVR_RECORDING:
     dvr_stop_recording(de, SM_CODE_ABORTED, 1, 0);
     break;
-  /* Cancel is not valid for finished recordings */
-  case DVR_COMPLETED:
-  case DVR_MISSED_TIME:
-    return de;
   case DVR_SCHEDULED:
   case DVR_NOSTATE:
     dvr_entry_destroy(de, 1);
@@ -6516,12 +6522,8 @@ dvr_entry_cancel(dvr_entry_t *de, int rerecord)
     abort();
   }
 
-  if (parent) {
-    if (!rerecord)
-      dvr_entry_dont_rerecord(parent, 1);
-    else
-      dvr_entry_rerecord(parent);
-  }
+  if (parent && rerecord)
+    dvr_entry_rerecord(parent);
 
   return de;
 }
@@ -6575,6 +6577,9 @@ dvr_entry_cancel_delete_remove(dvr_entry_t *de, int rerecord, int _delete)
   dvr_autorec_entry_t *dae = de->de_autorec;
   int save;
 
+  if (parent && !rerecord)      /* (see dvr_entry_cancel()) */
+    dvr_entry_dont_rerecord(parent, 1);
+
   switch(de->de_sched_state) {
   case DVR_RECORDING:
     dvr_stop_recording(de, SM_CODE_ABORTED, 1, 0);
@@ -6597,12 +6602,8 @@ dvr_entry_cancel_delete_remove(dvr_entry_t *de, int rerecord, int _delete)
     abort();
   }
 
-  if (parent) {
-    if (!rerecord)
-      dvr_entry_dont_rerecord(parent, 1);
-    else
-      dvr_entry_rerecord(parent);
-  }
+  if (parent && rerecord)
+    dvr_entry_rerecord(parent);
 
   // Trigger autorec update in case of max sched count limit
   if (dae && dae->dae_max_sched_count > 0)
