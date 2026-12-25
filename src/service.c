@@ -534,10 +534,10 @@ service_channel_usable(service_t *s, channel_t *ch, int flags, const char *varia
 /**
  * Is there an instance that runs or may be started with this weight?
  */
-static int
-service_instance_usable(service_instance_list_t *sil, int weight)
+int
+service_instance_usable(const service_instance_list_t *sil, int weight)
 {
-  service_instance_t *si;
+  const service_instance_t *si;
 
   TAILQ_FOREACH(si, sil, si_link)
     if (!si->si_mark && !si->si_error &&
@@ -801,10 +801,18 @@ enlist:
     si = next;
   }
 
-  /* Failed */
+  /* Failed: if every instance has been tried, report what went wrong with
+   * them. Otherwise the remaining ones are busy. */
   if(si == NULL) {
-    if (*error < SM_CODE_NO_FREE_ADAPTER)
-      *error = SM_CODE_NO_FREE_ADAPTER;
+    r = 0;
+    TAILQ_FOREACH(si, sil, si_link) {
+      if (si->si_error == 0) {
+        r = 0;
+        break;
+      }
+      r = MAX(r, si->si_error);
+    }
+    *error = MAX(*error, r ?: SM_CODE_NO_FREE_ADAPTER);
     return NULL;
   }
 

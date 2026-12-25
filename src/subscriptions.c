@@ -420,7 +420,7 @@ subscription_reschedule(void)
   service_t *t;
   service_instance_t *si;
   streaming_message_t *sm;
-  int error, postpone = INT_MAX, postpone2;
+  int error, postpone = INT_MAX, postpone2, more, again = 0;
   assert(reenter == 0);
   reenter = 1;
 
@@ -475,9 +475,14 @@ subscription_reschedule(void)
     s->ths_current_instance = si;
 
     if(si == NULL) {
+      /* After a tuning failure, the remaining instances are tried without
+       * delay. Once all of them have failed, the client must be told. */
+      more = error == SM_CODE_TUNING_FAILED &&
+             service_instance_usable(&s->ths_instances, s->ths_weight);
+      again |= more;
       if (s->ths_last_error != error ||
           s->ths_last_find + sec2mono(2) >= mclk() ||
-          error == SM_CODE_TUNING_FAILED) {
+          more) {
         tvhtrace(LS_SUBSCRIPTION, "%04X: instance not available, retrying", shortid(s));
         if (s->ths_last_error != error)
           s->ths_last_find = mclk();
@@ -514,7 +519,7 @@ subscription_reschedule(void)
 
   if (postpone <= 0 || postpone == INT_MAX)
     postpone = 2;
-  subscription_delayed_reschedule(sec2mono(postpone));
+  subscription_delayed_reschedule(again ? 0 : sec2mono(postpone));
   reenter = 0;
 }
 

@@ -433,6 +433,8 @@ static inline service_t *service_find_by_uuid(const char *uuid)
 static inline service_t *service_find_by_uuid0(tvh_uuid_t *uuid)
   { return idnode_find0(uuid, &service_class, NULL); }
 
+int service_instance_usable(const service_instance_list_t *sil, int weight);
+
 service_instance_t *service_find_instance(struct service *s,
                                           struct channel *ch,
                                           struct tvh_input *source,
