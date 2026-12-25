@@ -209,7 +209,9 @@ int sort_nanos(uint8_t *dest, const uint8_t *src, int len)
     int j, n;
     n = 0x100;
     for (j = 0; j < len;) {
-      int l = src[j + 1] + 2;
+      int l = j + 1 < len ? src[j + 1] + 2 : 2;
+      if (j + l > len)
+        return -1;
       if (src[j] == c) {
         if (w + l > len)
           return -1;

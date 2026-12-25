@@ -320,7 +320,7 @@ cwc_decode_card_data_reply(cwc_t *cwc, uint8_t *msg, int len)
 
   plen = (msg[1] & 0xf) << 8 | msg[2];
 
-  if(plen < 14) {
+  if(plen < 14 || plen > len - 3) {
     tvhinfo(cwc->cc_subsys, "%s: Invalid card data reply (message)", cwc->cc_name);
     return -1;
   }
@@ -526,7 +526,7 @@ cwc_read_message
   }
 
   msglen = (buf[0] << 8) | buf[1];
-  if (msglen > len) {
+  if (msglen > len - 2) {
     if (tvheadend_is_running())
       tvhinfo(cwc->cc_subsys, "%s: %s: Invalid message size: %d",
               cwc->cc_name, state, msglen);

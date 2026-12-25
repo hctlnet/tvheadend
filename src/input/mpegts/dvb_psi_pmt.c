@@ -156,7 +156,7 @@ psi_desc_ca
     provid = extract_2byte(buffer + 4);
 
     //Add extra providers, if any
-    for (i = 17; i < size; i += 15){
+    for (i = 17; i + 4 <= size; i += 15){
       uint16_t xpid = extract_pid(buffer + i);
       uint16_t xprovid = extract_2byte(buffer + i + 2);
 
