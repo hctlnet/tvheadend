@@ -3600,6 +3600,25 @@ htsp_service_has_lang ( service_t *t, const char *lang )
   return found || !sound;
 }
 
+/* The entry of a network in the summary of the services, added if missing */
+static htsmsg_t *
+htsp_services_network ( htsmsg_t *nets, const char *net, const char *orb )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *e;
+
+  HTSMSG_FOREACH(f, nets)
+    if ((e = htsmsg_field_get_map(f)) != NULL &&
+        !strcmp(htsmsg_get_str(e, "network") ?: "", net ?: ""))
+      return e;
+  e = htsmsg_create_map();
+  if (net)
+    htsmsg_add_str(e, "network", net);
+  if (orb)
+    htsmsg_add_str(e, "orbital", orb);
+  return htsmsg_add_msg(nets, NULL, e);
+}
+
 /**
  * The services (not only those of a channel). Arguments, all optional:
  * orbital ("19.2E"), network (its name), language (of the sound, ISO 639-2),
@@ -3617,7 +3636,7 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
   int all = htsmsg_get_u32_or_default(in, "all", 0);
   int summary = htsmsg_get_u32_or_default(in, "summary", 0);
   const int where = !htsp_anonymize(htsp);
-  htsmsg_t *out = htsmsg_create_map(), *l, *nets = NULL, *e;
+  htsmsg_t *out = htsmsg_create_map(), *l, *e;
   const char *net, *orb;
   char obuf[16];
   uint32_t total = 0;
@@ -3625,8 +3644,6 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
 
   if (lang)
     lang = lang_code_get(lang);
-  if (summary)
-    nets = htsmsg_create_map();
   l = htsmsg_create_list();
   TAILQ_FOREACH(t, &service_all, s_all_link) {
     if (t->s_status == SERVICE_ZOMBIE || (!all && !t->s_enabled))
@@ -3640,16 +3657,7 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
     if (network && (net == NULL || strcmp(network, net)))
       continue;
     if (summary) {
-      if ((e = htsmsg_get_map(nets, net ?: "")) == NULL) {
-        e = htsmsg_create_map();
-        if (net)
-          htsmsg_add_str(e, "network", net);
-        if (orb)
-          htsmsg_add_str(e, "orbital", orb);
-        htsmsg_add_u32(e, "services", 0);
-        htsmsg_add_msg(nets, net ?: "", e);
-        e = htsmsg_get_map(nets, net ?: "");
-      }
+      e = htsp_services_network(l, net, orb);
       htsmsg_set_u32(e, "services", htsmsg_get_u32_or_default(e, "services", 0) + 1);
       total++;
       continue;
@@ -3662,11 +3670,6 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
     total++;
   }
   if (summary) {
-    htsmsg_field_t *f;
-    HTSMSG_FOREACH(f, nets)
-      if ((e = htsmsg_field_get_map(f)) != NULL)
-        htsmsg_add_msg(l, NULL, htsmsg_copy(e));
-    htsmsg_destroy(nets);
     htsmsg_add_msg(out, "networks", l);
   } else {
     htsmsg_add_msg(out, "services", l);
