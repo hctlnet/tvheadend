@@ -153,6 +153,9 @@ void sdr_source_gain_set ( sdr_source_t *ss, int index );
  * librtlsdr has) */
 int sdr_source_gain_value ( const sdr_source_t *ss, int index );
 void sdr_source_close ( sdr_source_t *ss );
+/* For how many ms after a command of the frontend (such as a new gain) samples
+ * may still arrive that were taken before it. 0: almost none */
+int sdr_source_delay ( const sdr_source_t *ss );
 /* A radio stays open between muxes, because a scan of a band tunes one after
  * the other. While it is idle, its samples are dropped. Those of an rtl_tcp
  * server have to be read for that by calling sdr_source_drop() again and again.
@@ -163,5 +166,56 @@ int sdr_source_drop ( sdr_source_t *ss, int timeout_ms );
 /* Tunes an open radio, with the same arguments as for opening it. -1: not
  * possible, it has to be closed and opened again. */
 int sdr_source_retune ( sdr_source_t *ss, uint32_t freq, int gain, int ppm, int direct );
+
+/*
+ * The automatic gain of the tuner (sdr_agc.c). It evaluates the samples of
+ * each period and chooses the gain to set.
+ */
+#define SDR_AGC_BANDS 128             /* of the window, for its spectrum (a power of two) */
+#define SDR_AGC_TRIES 16              /* the most gains that a search tries */
+
+typedef struct sdr_agc_try {
+  int    index;         /* the gain ... */
+  int    gain;          /* ... in tenths of a dB */
+  double level;         /* with it: the level (RMS) as a part of full scale, */
+  double clip;          /* the share of the samples at the limits, */
+  double contrast;      /* and how far the signals stand out of the noise, in dB */
+} sdr_agc_try_t;
+
+typedef struct sdr_agc {
+  /* the results */
+  int           level;        /* of the last period, 0..65535 of full scale */
+  double        clip;         /* the share of its samples at the limits */
+  int           index;        /* the gain it chose, -1: none to control */
+  int           now;          /* that gain in tenths of a dB, or SDR_GAIN_UNKNOWN */
+  int           search;       /* it is still looking for the first gain */
+  sdr_agc_try_t tried[SDR_AGC_TRIES]; /* what the search has tried */
+  int           ntried;
+
+  /* the tuner */
+  int           gains;        /* 0: none to control */
+  int           delay;        /* ms until a change shows in the samples */
+  int         (*value)(const void *src, int index);
+  const void   *src;
+
+  /* the state between two periods */
+  int           ceiling;      /* the gain it does not go beyond */
+  int           settle;       /* the periods left out after a change */
+  int           risen;        /* periods in which the last step up may still prove wrong */
+  int           hold;         /* periods until the next step up is allowed, ... */
+  int           hold_next;    /* ... and until the one after that if it proves wrong */
+
+  /* the period */
+  double        sum;
+  size_t        count, clipped, bytes;
+  double        band[SDR_AGC_BANDS];
+
+  float         window[SDR_AGC_BANDS], cosine[SDR_AGC_BANDS / 2], sine[SDR_AGC_BANDS / 2];
+} sdr_agc_t;
+
+void sdr_agc_init
+  ( sdr_agc_t *a, int gains, int delay, int (*value)(const void *src, int index), const void *src );
+int sdr_agc_samples ( sdr_agc_t *a, const uint8_t *iq, size_t n );
+void sdr_agc_describe ( const sdr_agc_t *a, char *buf, size_t size );
 
 #endif /* __TVH_SDR_PRIVATE_H__ */

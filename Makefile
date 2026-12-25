@@ -489,6 +489,7 @@ I18N-C += $(SRCS-DECAP)
 # stages that take them
 SRCS-SDR = \
 	src/input/mpegts/sdr/sdr.c \
+	src/input/mpegts/sdr/sdr_agc.c \
 	src/input/mpegts/sdr/sdr_frontend.c \
 	src/input/mpegts/sdr/sdr_source.c
 SRCS-${CONFIG_SDR} += $(SRCS-SDR)

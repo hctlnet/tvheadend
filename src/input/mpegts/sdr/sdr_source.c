@@ -531,6 +531,12 @@ sdr_source_open
   return ss;
 }
 
+int
+sdr_source_delay ( const sdr_source_t *ss )
+{
+  return ss->ss_fd >= 0 ? SDR_TCP_DELAY : 0;
+}
+
 void
 sdr_source_idle ( sdr_source_t *ss )
 {
