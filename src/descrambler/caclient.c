@@ -214,24 +214,32 @@ static void
 caclient_class_moveup(idnode_t *self)
 {
   caclient_t *cac = (caclient_t *)self;
-  caclient_t *prev = TAILQ_PREV(cac, caclient_entry_queue, cac_link);
+  caclient_t *prev;
+
+  tvh_mutex_lock(&caclients_mutex);
+  prev = TAILQ_PREV(cac, caclient_entry_queue, cac_link);
   if (prev) {
     TAILQ_REMOVE(&caclients, cac, cac_link);
     TAILQ_INSERT_BEFORE(prev, cac, cac_link);
     caclient_reindex();
   }
+  tvh_mutex_unlock(&caclients_mutex);
 }
 
 static void
 caclient_class_movedown(idnode_t *self)
 {
   caclient_t *cac = (caclient_t *)self;
-  caclient_t *next = TAILQ_NEXT(cac, cac_link);
+  caclient_t *next;
+
+  tvh_mutex_lock(&caclients_mutex);
+  next = TAILQ_NEXT(cac, cac_link);
   if (next) {
     TAILQ_REMOVE(&caclients, cac, cac_link);
     TAILQ_INSERT_AFTER(&caclients, next, cac, cac_link);
     caclient_reindex();
   }
+  tvh_mutex_unlock(&caclients_mutex);
 }
 
 static const void *

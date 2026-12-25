@@ -132,17 +132,11 @@ dvbcam_unregister_ddci(dvbcam_active_cam_t *ac, dvbcam_active_service_t *as)
     return;
   lddci = as->lddci;
   if (lddci) {
-    th_descrambler_t *td = (th_descrambler_t *)as;
-    service_t *t = td->td_service;
-    th_descrambler_runtime_t *dr = t->s_descramble;
-
-    /* unassign the service from the DD CI CAM */
+    /* Unassign the service from the DD CI CAM. We do not hold the lock of its
+     * streams here, so dvbcam_descramble_ddci() resets the pointers of the
+     * service when it notices this in the input thread. */
     as->lddci = NULL;
-    linuxdvb_ddci_unassign(lddci, t);
-    if (dr) {
-      dr->dr_descrambler = NULL;
-      dr->dr_descramble = NULL;
-    }
+    linuxdvb_ddci_unassign(lddci, ((th_descrambler_t *)as)->td_service);
   }
 }
 
@@ -408,8 +402,15 @@ dvbcam_descramble_ddci(service_t *t, elementary_stream_t *st, const uint8_t *tsb
   th_descrambler_runtime_t  *dr = ((mpegts_service_t *)t)->s_descramble;
   dvbcam_active_service_t   *as = (dvbcam_active_service_t *)dr->dr_descrambler;
 
-  if (as->ac != NULL)
-    linuxdvb_ddci_put(as->ac->ca->lca_transport->lddci, t, tsb, len);
+  tvh_mutex_lock(&dvbcam_mutex);
+  if (as->lddci) {
+    linuxdvb_ddci_put(as->lddci, t, tsb, len);
+  } else {
+    /* The CAM has been unregistered */
+    dr->dr_descrambler = NULL;
+    dr->dr_descramble = NULL;
+  }
+  tvh_mutex_unlock(&dvbcam_mutex);
 
   return 1;
 }

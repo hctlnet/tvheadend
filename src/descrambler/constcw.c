@@ -201,7 +201,9 @@ constcw_service_start(caclient_t *cac, service_t *t)
   td->td_service       = t;
   td->td_stop          = constcw_service_destroy;
   td->td_ecm_reset     = constcw_ecm_reset;
+  tvh_mutex_lock(&t->s_stream_mutex);
   LIST_INSERT_HEAD(&t->s_descramblers, td, td_service_link);
+  tvh_mutex_unlock(&t->s_stream_mutex);
 
   LIST_INSERT_HEAD(&ccw->ccw_services, ct, cs_link);
 

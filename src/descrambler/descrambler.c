@@ -601,9 +601,14 @@ descrambler_service_stop ( service_t *t )
   void *p;
   int i;
 
-  while ((td = LIST_FIRST(&t->s_descramblers)) != NULL)
-    td->td_stop(td);
+  /* The threads of the clients walk through this list to pass on a key */
   tvh_mutex_lock(&t->s_stream_mutex);
+  while ((td = LIST_FIRST(&t->s_descramblers)) != NULL) {
+    LIST_SAFE_REMOVE(td, td_service_link);
+    tvh_mutex_unlock(&t->s_stream_mutex);
+    td->td_stop(td);
+    tvh_mutex_lock(&t->s_stream_mutex);
+  }
   dr = t->s_descramble;
   t->s_descramble = NULL;
   t->s_descrambler = NULL;

@@ -71,7 +71,7 @@ tsdebugcw_service_destroy(th_descrambler_t *td)
   }
   tvh_mutex_unlock(&tsdebugcw_mutex);
 
-  LIST_REMOVE(td, td_service_link);
+  LIST_SAFE_REMOVE(td, td_service_link);
   free(ct->td_nicename);
   free(ct);
 }
