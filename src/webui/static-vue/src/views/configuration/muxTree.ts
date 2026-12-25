@@ -1010,10 +1010,19 @@ export function isCarrier(node: MuxTreeNode, sid: number | undefined): boolean {
   return sid !== undefined && !!node.carriers?.includes(sid)
 }
 
-/* the services of a mux that are its own: not those that carry its
- * sub-muxes or finds */
-export function ownServiceCount(node: MuxTreeNode): number {
-  return Math.max(0, (node.row.num_svc ?? 0) - (node.carriers?.length ?? 0))
+/* the services of a mux, undefined while they are not known */
+export type LoadedServices = (node: MuxTreeNode) => readonly ServiceRow[] | undefined
+
+/* The services of a mux that are its own: not those that carry its
+ * sub-muxes or finds. A sub-mux can still name a service that has been
+ * deleted, so the carriers are looked up among the services of the mux
+ * once these are loaded. */
+export function ownServiceCount(node: MuxTreeNode, loaded?: LoadedServices): number {
+  const all = node.row.num_svc ?? 0
+  if (!node.carriers?.length) return all
+  const known = loaded?.(node)
+  const carriers = known ? known.filter((s) => isCarrier(node, s.sid)).length : node.carriers.length
+  return Math.max(0, all - carriers)
 }
 
 /* input streams by number, then the others by label, those of one label by
@@ -1361,11 +1370,14 @@ export function buildMuxTree(
 
 /* the services and channels of a node and of all sub-muxes below it (the
  * services that carry sub-muxes not with their parent) */
-export function subtreeCounts(node: MuxTreeNode): { svc: number; chn: number } {
-  let svc = ownServiceCount(node)
+export function subtreeCounts(
+  node: MuxTreeNode,
+  loaded?: LoadedServices,
+): { svc: number; chn: number } {
+  let svc = ownServiceCount(node, loaded)
   let chn = node.row.num_chn ?? 0
   for (const c of node.children) {
-    const sub = subtreeCounts(c)
+    const sub = subtreeCounts(c, loaded)
     svc += sub.svc
     chn += sub.chn
   }

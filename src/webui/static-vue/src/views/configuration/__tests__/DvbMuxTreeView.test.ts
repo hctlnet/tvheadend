@@ -566,6 +566,19 @@ describe('DvbMuxTreeView T2-MI and carrier services', () => {
     expect(rowTexts(w).some((r) => /^–\s*SID 801/.test(r))).toBe(false)
   })
 
+  it('shows the other services of the parent after a service that carried a sub-mux was deleted', async () => {
+    const s = server()
+    t2mi(s)
+    s.services = s.services.filter((x) => x.uuid !== 's81')
+    muxOf(s, 'p1').num_svc = 2
+    const w = await mountTree(s)
+    await expand(w, 'Astra (4)')
+    const cells = rowOf(w, '12285V').findAll('td.mux-tree__num')
+    expect(cells[0].text()).toBe('27')
+    expect(cells[0].attributes('title')).toBe('1 own + 26 in sub-muxes')
+    expect(shows(w, 'Info')).toBe(true)
+  })
+
   it('does not open the parent for a carrier service the name search finds', async () => {
     const s = server()
     t2mi(s)
@@ -1365,6 +1378,26 @@ describe('DvbMuxTreeView Hide', () => {
     expect(asked[asked.length - 1].hidemode).toBe('none')
     await hide(w, 'none')
     expect(shows(w, '10717V')).toBe(true)
+  })
+
+  it('shows the number of services if the Hide mode leaves out all of them', async () => {
+    const s = server()
+    s.services[0].enabled = false
+    const w = await mountTree(s)
+    await hide(w, 'all')
+    /* (the server leaves the disabled service out) */
+    const services = s.services
+    s.services = []
+    await expand(w, 'Astra (1)')
+    await expand(w, '11494H')
+    expect(rowTexts(w)).toContain('1 service hidden')
+    /* the row offers no actions */
+    const row = rowOf(w, '1 service hidden')
+    expect(row.findAll('input, button')).toHaveLength(0)
+    s.services = services
+    await hide(w, 'none')
+    expect(shows(w, 'service hidden')).toBe(false)
+    expect(shows(w, 'Das Erste HD')).toBe(true)
   })
 
   it('asks the search in the service names by the Hide mode too', async () => {

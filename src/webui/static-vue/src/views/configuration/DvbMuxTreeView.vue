@@ -260,6 +260,7 @@ import {
   tuningLabel,
   type DecapStage,
   type IdFormat,
+  type LoadedServices,
   type MuxHead,
   type MuxRow,
   type MuxTreeNode,
@@ -317,6 +318,8 @@ interface FlatRow {
   hasChildren: boolean
   open: boolean
   loading?: boolean
+  /* stands for the services of a mux that the Hide mode leaves out: their number */
+  hidden?: number
   /* a network or transponder row: its name uses the address column too (a
    * transponder: its tuning there) */
   wide?: boolean
@@ -1104,6 +1107,13 @@ watch(hideMode, () => {
   void searchServiceNames()
 })
 
+/* The services of the muxes of a network if all of them are loaded (with a Hide
+ * mode, the server leaves some out) */
+function allServicesOf(net: NetworkEntry | undefined): LoadedServices {
+  const byMux = net && serverHide.value === 'none' ? services.value[net.uuid] : undefined
+  return (node) => byMux && (byMux.get(node.row.uuid) ?? [])
+}
+
 /* the depth of the muxes of a network: below its group and its row */
 const MUX_DEPTH = 2
 
@@ -1135,10 +1145,21 @@ function flatRows(all: boolean): FlatRow[] {
       })
       return
     }
-    for (const svc of list.get(row.uuid) ?? [])
-      if (!isCarrier(node, svc.sid)) out.push({ key: svc.uuid, depth, service: svc, net, hasChildren: false, open: false })
+    const own = (list.get(row.uuid) ?? []).filter((svc) => !isCarrier(node, svc.sid))
+    for (const svc of own) out.push({ key: svc.uuid, depth, service: svc, net, hasChildren: false, open: false })
+    /* (otherwise the mux would open to nothing although its count shows some) */
+    if (!own.length && serverHide.value !== 'none')
+      out.push({
+        key: `${row.uuid}:services:hidden`,
+        depth,
+        net,
+        hasChildren: false,
+        open: false,
+        hidden: ownServiceCount(node),
+      })
   }
   const walk = (net: NetworkEntry, nodes: MuxTreeNode[], depth: number, f: TreeFilterResult | null, inMatch: boolean) => {
+    const loaded = allServicesOf(net)
     for (const node of nodes) {
       if (f && !inMatch && !f.show.has(node.key)) continue
       const forced = !!f && !inMatch && f.open.has(node.key) && !filterClosed.value.has(node.key)
@@ -1151,7 +1172,7 @@ function flatRows(all: boolean): FlatRow[] {
       }
       const wide = depth === MUX_DEPTH && !isSubMux(node.row)
       /* (a station is one row with its service: that is not listed below it) */
-      const svc = ownServiceCount(node) > 0 && !isOneRow(node)
+      const svc = ownServiceCount(node, loaded) > 0 && !isOneRow(node)
       const way = !!f && !inMatch && !self
       out.push({ key: node.key, depth, node, net, hasChildren: node.children.length > 0 || svc, open, wide, way })
       if (!open) continue
@@ -2546,19 +2567,21 @@ function tsidTitle(row: MuxRow): string | undefined {
 
 /* Services and Channels: a mux with sub-muxes, and a group, count all
  * levels below */
-function countLabel(node: MuxTreeNode, what: 'svc' | 'chn'): string {
+function countLabel(node: MuxTreeNode, what: 'svc' | 'chn', net?: NetworkEntry): string {
+  const loaded = allServicesOf(net)
   if (!node.virtual && !countMuxes(node.children)) {
     const own = what === 'svc' ? node.row.num_svc : node.row.num_chn
-    return own === undefined ? '' : String(what === 'svc' ? ownServiceCount(node) : own)
+    return own === undefined ? '' : String(what === 'svc' ? ownServiceCount(node, loaded) : own)
   }
-  return String(subtreeCounts(node)[what])
+  return String(subtreeCounts(node, loaded)[what])
 }
 
 /* the services that carry its sub-muxes are not its own */
-function countTitle(node: MuxTreeNode, what: 'svc' | 'chn'): string | undefined {
+function countTitle(node: MuxTreeNode, what: 'svc' | 'chn', net?: NetworkEntry): string | undefined {
   if (node.virtual || !countMuxes(node.children)) return undefined
-  const own = what === 'svc' ? ownServiceCount(node) : (node.row.num_chn ?? 0)
-  const rest = subtreeCounts(node)[what] - own
+  const loaded = allServicesOf(net)
+  const own = what === 'svc' ? ownServiceCount(node, loaded) : (node.row.num_chn ?? 0)
+  const rest = subtreeCounts(node, loaded)[what] - own
   return tn('{0} own + {1} in sub-muxes', '{0} own + {1} in sub-muxes', rest, own, rest)
 }
 
@@ -2914,6 +2937,9 @@ onMounted(() => {
               <template v-else-if="r.loading">
                 <span class="mux-tree__muted">{{ t('Loading…') }}</span>
               </template>
+              <template v-else-if="r.hidden">
+                <span class="mux-tree__muted">{{ tn('{0} service hidden', '{0} services hidden', r.hidden) }}</span>
+              </template>
               <template v-else-if="r.service">
                 <template v-if="r.service.svcname">{{ r.service.svcname }}</template>
                 <!-- (no name: what its data is, when its PMT tells) -->
@@ -2995,11 +3021,11 @@ onMounted(() => {
                   · {{ t('idle queue') }}
                 </span>
               </td>
-              <td v-if="col.svc" class="mux-tree__num" :title="countTitle(r.node, 'svc')">
-                {{ countLabel(r.node, 'svc') }}
+              <td v-if="col.svc" class="mux-tree__num" :title="countTitle(r.node, 'svc', r.net)">
+                {{ countLabel(r.node, 'svc', r.net) }}
               </td>
-              <td v-if="col.chn" class="mux-tree__num" :title="countTitle(r.node, 'chn')">
-                {{ countLabel(r.node, 'chn') }}
+              <td v-if="col.chn" class="mux-tree__num" :title="countTitle(r.node, 'chn', r.net)">
+                {{ countLabel(r.node, 'chn', r.net) }}
               </td>
             </template>
             <!-- a group or a find: no mux, the sums of the sub-muxes below it -->
@@ -3021,10 +3047,10 @@ onMounted(() => {
               </td>
               <td v-if="col.scan" />
               <td v-if="col.svc" class="mux-tree__num">
-                {{ r.virtual.children.length ? countLabel(r.virtual, 'svc') : '' }}
+                {{ r.virtual.children.length ? countLabel(r.virtual, 'svc', r.net) : '' }}
               </td>
               <td v-if="col.chn" class="mux-tree__num">
-                {{ r.virtual.children.length ? countLabel(r.virtual, 'chn') : '' }}
+                {{ r.virtual.children.length ? countLabel(r.virtual, 'chn', r.net) : '' }}
               </td>
             </template>
             <template v-else-if="r.service">
@@ -3066,7 +3092,7 @@ onMounted(() => {
             </template>
             <td v-else-if="spanColumns" :colspan="spanColumns" />
             <!-- the fields of the grids: a row shows those its kind has, as its grid does -->
-            <template v-if="!r.loading && !r.group">
+            <template v-if="!r.loading && !r.hidden && !r.group">
               <td v-for="fc in fieldCols" :key="fc.field" class="mux-tree__field" :data-field="fc.field">
                 <component
                   :is="fieldCell(r, fc)?.def.cellComponent"
