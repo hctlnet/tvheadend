@@ -62,4 +62,8 @@ int dsmcc_oc_complete ( dsmcc_oc_t *oc );
  * modules being collected */
 void dsmcc_oc_stats ( dsmcc_oc_t *oc, int *modules, int *read, int *missing );
 
+/* whether the carousel holds more than the limits allow. In this case, some of
+ * its files or directories are missing */
+int dsmcc_oc_truncated ( const dsmcc_oc_t *oc );
+
 #endif /* __TVH_DSMCC_OC_H__ */
