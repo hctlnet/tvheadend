@@ -1533,6 +1533,7 @@ mpegts_input_table_feed_create ( mpegts_input_t *mi, mpegts_mux_t *mm, const uin
   mtf->mtf_len = llen;
   mtf->mtf_backlog = 0;
   memcpy(mtf->mtf_tsb, tsb, llen);
+  mpegts_mux_grab(mm);
   mtf->mtf_mux = mm;
   mi->mi_table_queue_size += llen;
   memoryinfo_alloc(&mpegts_input_table_memoryinfo, sizeof(mpegts_table_feed_t) + llen);
@@ -2431,6 +2432,8 @@ mpegts_input_table_thread ( void *aux )
     tvh_mutex_unlock(&global_lock);
 
     /* Cleanup */
+    if (mtf->mtf_mux)
+      mpegts_mux_release(mtf->mtf_mux);
     free(mtf);
     tvh_mutex_lock(&mi->mi_output_lock);
   }
@@ -2439,6 +2442,8 @@ mpegts_input_table_thread ( void *aux )
   while ((mtf = TAILQ_FIRST(&mi->mi_table_queue)) != NULL) {
     memoryinfo_free(&mpegts_input_table_memoryinfo, sizeof(mpegts_table_feed_t) + mtf->mtf_len);
     TAILQ_REMOVE(&mi->mi_table_queue, mtf, mtf_link);
+    if (mtf->mtf_mux)
+      mpegts_mux_release(mtf->mtf_mux);
     free(mtf);
   }
   mi->mi_table_queue_size = 0;
@@ -2473,8 +2478,10 @@ mpegts_input_flush_mux
   /* Flush table Q */
   tvh_mutex_lock(&mi->mi_output_lock);
   TAILQ_FOREACH(mtf, &mi->mi_table_queue, mtf_link) {
-    if (mtf->mtf_mux == mm)
+    if (mtf->mtf_mux == mm) {
+      mpegts_mux_release(mm);
       mtf->mtf_mux = NULL;
+    }
   }
   tvh_mutex_unlock(&mi->mi_output_lock);
   /* mux active must be NULL here */
