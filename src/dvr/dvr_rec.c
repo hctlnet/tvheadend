@@ -291,6 +291,16 @@ dvr_rec_unsubscribe(dvr_entry_t *de)
 }
 
 /**
+ * Is this the thread that makes the recording? It cannot stop the recording,
+ * because dvr_rec_unsubscribe() waits for its end.
+ */
+int
+dvr_rec_in_thread(const dvr_entry_t *de)
+{
+  return de->de_s != NULL && pthread_equal(de->de_thread, pthread_self());
+}
+
+/**
  *
  */
 void

@@ -4208,8 +4208,13 @@ dvr_stop_recording(dvr_entry_t *de, int stopcode, int saveconf, int clone)
   dvr_rs_state_t rec_state = de->de_rec_state;
   dvr_autorec_entry_t *dae = de->de_autorec;
 
-  if (!clone)
+  if (!clone) {
+    if (dvr_rec_in_thread(de)) {
+      dvr_stop_recording_deferred(de, stopcode);
+      return;
+    }
     dvr_rec_unsubscribe(de);
+  }
 
   de->de_dont_reschedule = 1;
 

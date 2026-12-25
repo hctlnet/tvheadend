@@ -647,6 +647,8 @@ void dvr_rec_unsubscribe(dvr_entry_t *de);
 
 void dvr_rec_migrate(dvr_entry_t *de_old, dvr_entry_t *de_new);
 
+int dvr_rec_in_thread(const dvr_entry_t *de);
+
 void dvr_event_replaced(epg_broadcast_t *e, epg_broadcast_t *new_e);
 
 void dvr_event_removed(epg_broadcast_t *e);
