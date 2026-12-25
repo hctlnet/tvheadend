@@ -6,8 +6,10 @@
  * (MuxPidsDialog.vue shows it): the check before it, the confirmation
  * before a dish is turned, the question every second, and the stop.
  *
- * The server keeps one view per mux and creates it with the first question
- * that is not a stop. So the stop of a view is sent only once the question
+ * The server keeps one view per mux, which all pages that show this mux
+ * share. Each page gives itself a name and sends it along, so the server
+ * knows when the last of them has left. It creates the view with the first
+ * question that is not a stop. So the stop is sent only once the question
  * still on its way has been answered: sent at once it could overtake that
  * question, which would then create the view again for a page that no
  * longer looks at it. The next view is opened after that stop. An answer
@@ -27,6 +29,13 @@ const POLL_MS = 1000
 const RATE_SPAN = 3
 /* the longest a stop waits for the answer to the question on its way */
 const STOP_WAIT_MS = 3000
+
+/* a name for the page: it only has to differ from those of the few other
+ * pages that show the same mux at the same time (crypto.randomUUID() is not
+ * available on a plain http address) */
+function pageName(): string {
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12)
+}
 
 /* resolves once p has settled, at the latest after ms */
 function settledWithin(p: Promise<unknown>, ms: number): Promise<void> {
@@ -49,6 +58,7 @@ export function usePidLive(o: {
    * holds */
   onNewView?: () => void
 }) {
+  const page = pageName()
   const state = ref<'checking' | 'confirm' | 'live' | 'failed'>('checking')
   const failure = ref('')
   /* no input takes the mux now (the view waits for one) */
@@ -97,6 +107,7 @@ export function usePidLive(o: {
   async function poll(uuid: string, id: number) {
     const asked = apiCall<PidLive>(API, {
       uuid,
+      page,
       view: secView,
       gen: secGen,
       /* with the streams inside: those whose rows are open are unpacked */
@@ -162,7 +173,7 @@ export function usePidLive(o: {
     const mine = (async () => {
       if (before) await before
       if (asked) await settledWithin(asked, STOP_WAIT_MS)
-      await apiCall(API, { uuid, op: 'stop' }).catch(() => undefined)
+      await apiCall(API, { uuid, page, op: 'stop' }).catch(() => undefined)
     })()
     stopping = mine
     void mine.then(() => {

@@ -1041,6 +1041,26 @@ describe('MuxPidsDialog', () => {
     w.unmount()
   })
 
+  it('gives itself a name, sends it with each question and with the stop, and shares it with no other page', async () => {
+    serve({ live: false, active: true })
+    const first = await mountDialog()
+    const second = await mountDialog()
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    await first.setProps({ visible: false })
+    await flushPromises()
+    const named = stubs.apiMock.mock.calls
+      .filter(([ep, p]) => ep === 'mpegts/mux/pids' && (p as Row).op !== 'check')
+      .map(([, p]) => p as Row)
+    const names = [...new Set(named.map((p) => p.page))]
+    expect(names).toHaveLength(2)
+    for (const n of names) expect(String(n)).toMatch(/^[0-9a-z-]{8,31}$/)
+    /* the stop names the page that left, the first one */
+    expect(named.filter((p) => p.op === 'stop').map((p) => p.page)).toEqual([named[0].page])
+    second.unmount()
+    first.unmount()
+  })
+
   it('does not wait for an answer that never comes: the stop goes after a while, then the next view', async () => {
     let polls = 0
     stubs.apiMock.mockImplementation((ep: string, params: Row = {}) => {

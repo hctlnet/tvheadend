@@ -1497,8 +1497,9 @@ htsmsg_t *mpegts_pidstats_msg ( struct mpegts_pidstats *ps, int n );
  * What the PIDs of a mux carry, live (mpegts_pidlive.c): the page asks
  * every second, a measurement no page asks for ends
  */
-htsmsg_t *mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_t gen,
-                                int inside, const char *open, int64_t igen );
+htsmsg_t *mpegts_pidlive_poll ( const char *uuid, const char *page, int stop, int move,
+                                int64_t view, int64_t gen, int inside, const char *open,
+                                int64_t igen );
 htsmsg_t *mpegts_pidlive_check ( const char *uuid );
 void mpegts_pidlive_done ( void );
 void mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found );
@@ -1577,6 +1578,7 @@ typedef struct mpegts_pidlive_sub mpegts_pidlive_sub_t;
 mpegts_pidlive_sub_t *mpegts_pidlive_sub_start
   ( mpegts_mux_t *mm, int weight, int flags, const char **err );
 void mpegts_pidlive_sub_stop ( mpegts_pidlive_sub_t *ss );
+void mpegts_pidlive_sub_flags ( mpegts_pidlive_sub_t *ss, int flags );
 htsmsg_t *mpegts_pidlive_sub_msg
   ( mpegts_pidlive_sub_t *ss, mpegts_mux_t *mm, const char *open, int64_t gen );
 /* station logos a stream sends (mpegts_logo.c): the logo of a service as
