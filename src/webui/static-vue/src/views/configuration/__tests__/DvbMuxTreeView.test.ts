@@ -227,6 +227,10 @@ function serve(s: FakeServer) {
     if (ep === 'decap/stage/list') return { entries: s.stages }
     if (ep === 'idnode/class') return s.classes?.[String(params.name)] ?? {}
     if (ep === 'decap/submux/create') return s.create?.shift() ?? {}
+    if (ep === 'idnode/load') {
+      const uuids = JSON.parse(String(params.uuid)) as string[]
+      return { entries: [...s.muxes, ...s.services].filter((r) => uuids.includes(String(r.uuid))) }
+    }
     return {}
   })
 }
@@ -2844,16 +2848,102 @@ describe('DvbMuxTreeView live updates', () => {
     expect(calls('mpegts/mux/grid')).toHaveLength(before + 1)
   })
 
-  it('a new mux reloads the open networks at once, the closed ones when they open', async () => {
+  it('reloads all networks if the one of a new mux is unknown, closed ones when they open', async () => {
     const s = server()
     const w = await mountTree(s)
     await expand(w, 'Astra (1)')
     await expand(w, 'IPTV Automatic Network')
     await expand(w, 'IPTV Automatic Network')
-    const before = calls('mpegts/mux/grid')
+    s.gate = (ep) => (ep === 'idnode/load' ? Promise.reject(new Error('timeout')) : undefined)
+    const asked = (from: number) =>
+      calls('mpegts/mux/grid').slice(from).map((c) => (c.filter as Array<{ value: string }>)[0].value)
+    const before = calls('mpegts/mux/grid').length
     await notify('mpegts_mux', { create: ['new'] })
-    const after = calls('mpegts/mux/grid').slice(before.length)
-    expect(after.map((c) => (c.filter as Array<{ value: string }>)[0].value)).toEqual(['^n1$'])
+    expect(asked(before)).toEqual(['^n1$'])
+    await expand(w, 'IPTV Automatic Network')
+    expect(asked(before)).toEqual(['^n1$', '^n2$'])
+  })
+
+  it('reloads only the network of a new mux or service', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    await expand(w, 'Astra (1)')
+    await expand(w, '11494H')
+    await expand(w, 'IPTV Automatic Network')
+    const muxCalls = calls('mpegts/mux/grid').length
+    const svcCalls = calls('mpegts/service/grid').length
+    const asked = (ep: string, from: number) =>
+      calls(ep).slice(from).map((c) => (c.filter as Array<{ value: string }>)[0].value)
+    s.muxes.push({ ...s.muxes[1], uuid: 'i2', name: 'Channel Two' })
+    s.networks[1].num_mux = 2
+    await notify('mpegts_mux', { create: ['i2'] })
+    expect(asked('mpegts/mux/grid', muxCalls)).toEqual(['^n2$'])
+    expect(shows(w, 'Channel Two')).toBe(true)
+    s.services.push({ uuid: 's2', svcname: 'arte HD', sid: 10302, network: 'Astra', multiplex_uuid: 'm1', enabled: true })
+    muxOf(s, 'm1').num_svc = 2
+    await notify('service', { create: ['s2'] })
+    expect(asked('mpegts/service/grid', svcCalls)).toEqual(['^Astra$'])
+    expect(shows(w, 'arte HD')).toBe(true)
+    /* two requests, because the server expects entries of one kind in each */
+    expect(calls('idnode/load').map((c) => c.uuid)).toEqual(['["i2"]', '["s2"]'])
+  })
+
+  it('updates the mux count of a closed network when a mux is added or deleted', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    s.muxes.push({ ...s.muxes[0], uuid: 'm2', name: '11523H' })
+    s.networks[0].num_mux = 2
+    await notify('mpegts_mux', { create: ['m2'] })
+    expect(shows(w, 'Astra (2)')).toBe(true)
+    s.muxes.pop()
+    s.networks[0].num_mux = 1
+    await notify('mpegts_mux', { delete: ['m2'] })
+    expect(shows(w, 'Astra (1)')).toBe(true)
+  })
+
+  it('reloads a network that changed while it was loading for the first time', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    const gate = holdMuxGrid(s)
+    await expand(w, 'Astra (1)')
+    s.muxes.push({ ...s.muxes[0], uuid: 'm2', name: '11523H' })
+    s.networks[0].num_mux = 2
+    await notify('mpegts_mux', { create: ['m2'] })
+    expect(calls('mpegts/mux/grid')).toHaveLength(1)
+    gate.stop()
+    await flushPromises()
+    /* (the answer that was on its way may be older than the new mux) */
+    expect(calls('mpegts/mux/grid')).toHaveLength(2)
+    expect(shows(w, '11523H')).toBe(true)
+  })
+
+  it('requests the services of a renamed network by its new name', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    await expand(w, 'Astra (1)')
+    await expand(w, '11494H')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      /* a scan is running that was started before the rename */
+      muxOf(s, 'm1').scan_state = 1
+      await rowOf(w, '11494H').find('button.mux-tree__scan').trigger('click')
+      await flushPromises()
+      s.networks[0].networkname = 'Astra 19.2E'
+      muxOf(s, 'm1').network = s.services[0].network = 'Astra 19.2E'
+      fireComet('mpegts_network', { change: ['n1'] })
+      await vi.advanceTimersByTimeAsync(1500)
+      const asked = () => (calls('mpegts/service/grid').pop()?.filter as Array<{ value: string }>)[0].value
+      expect(asked()).toBe('^Astra 19\\.2E$')
+      expect(shows(w, 'Das Erste HD')).toBe(true)
+      muxOf(s, 'm1').scan_state = 0
+      const before = calls('mpegts/service/grid').length
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(calls('mpegts/service/grid').length).toBeGreaterThan(before)
+      expect(asked()).toBe('^Astra 19\\.2E$')
+      expect(shows(w, 'Das Erste HD')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('loads the services of a closed network that changed when it opens', async () => {
@@ -2962,6 +3052,7 @@ describe('DvbMuxTreeView live updates', () => {
     expect(calls('mpegts/service/grid')).toHaveLength(before)
     await hide(w, 'default')
     before = calls('mpegts/service/grid').length
+    s.services.push({ uuid: 'elsewhere', svcname: 'New', sid: 7, network: 'Astra', multiplex_uuid: 'm1', enabled: true })
     await notify('service', { change: ['elsewhere'] })
     expect(calls('mpegts/service/grid')).toHaveLength(before + 1)
     await notify('mpegts_mux', { change: ['m1'] })

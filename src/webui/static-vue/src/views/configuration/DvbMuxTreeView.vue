@@ -36,7 +36,8 @@
  *
  * Live: Comet notifications of muxes and services (collected for a
  * second) reload the networks they belong to when these are open; a
- * closed network is marked and loads when it opens.
+ * closed network is marked and loads when it opens. The server is asked
+ * for the network of a new mux or service (`idnode/load`).
  * The "On" box of a row enables a mux or service at once.
  *
  * The networks come from `mpegts/network/grid` (all of them: the muxes
@@ -453,7 +454,7 @@ const serviceList = computed(() => listOf(SERVICE_FIELDS, 'service'))
 /* a field chosen that the rows loaded do not have yet: they load again */
 watch(muxList, (now, before) => {
   if (!listAddsField(now, before)) return
-  for (const net of networks.value) if (trees.value[net.uuid]) void loadMuxes(net, false)
+  for (const net of networks.value) if (hasMuxes(net.uuid)) void loadMuxes(net, false)
 })
 watch(serviceList, (now, before) => {
   if (!listAddsField(now, before)) return
@@ -550,6 +551,7 @@ function setLoadError(what: string, e?: unknown) {
 const loadNetworks = serialized<void>(fetchNetworks, () => 'networks')
 
 async function fetchNetworks() {
+  const namesBefore = new Map(networks.value.map((n) => [n.uuid, n.serverName]))
   try {
     const grid = await apiCall<GridResponse<Record<string, unknown>>>('mpegts/network/grid', {
       start: 0,
@@ -575,6 +577,13 @@ async function fetchNetworks() {
     dropGoneNetworks()
   } catch (e) {
     setLoadError('networks', e)
+    return
+  }
+  /* Services are requested by the name of their network. After the network has
+   * been renamed, a request with the old name may have returned nothing. */
+  for (const n of networks.value) {
+    const before = namesBefore.get(n.uuid)
+    if (before !== undefined && before !== n.serverName) refreshServices(n)
   }
 }
 
@@ -598,6 +607,17 @@ function dropGoneNetworks() {
 /* a network that is gone by the time its muxes or services come: they
  * are not put back */
 const isKnown = (net: NetworkEntry) => networks.value.some((n) => n.uuid === net.uuid)
+/* The current entry of a network. The entries are created anew whenever the
+ * networks are loaded, while a scan that is followed or the editor of a mux may
+ * still refer to an old one. */
+const currentNet = (net: NetworkEntry) => networks.value.find((n) => n.uuid === net.uuid) ?? net
+
+/* The networks whose services are being loaded (for the muxes: loadingNets) */
+const loadingServices = new Set<string>()
+/* Loaded, or being loaded for the first time. A change makes both load again,
+ * because an answer that is on its way may be older than the change. */
+const hasMuxes = (uuid: string) => !!trees.value[uuid] || loadingNets.value.has(uuid)
+const hasServices = (uuid: string) => !!services.value[uuid] || loadingServices.has(uuid)
 
 /* The stages of the server: what the sub-mux dialog offers, the titles of
  * the group rows. A server without them (or a failed load: "Reload" asks
@@ -710,7 +730,9 @@ function loadServices(net: NetworkEntry): Promise<void> {
   return loadServicesOf(net)
 }
 
-async function fetchServices(net: NetworkEntry) {
+async function fetchServices(asked: NetworkEntry) {
+  const net = currentNet(asked)
+  loadingServices.add(net.uuid)
   try {
     const grid = await apiCall<GridResponse<ServiceRow>>('mpegts/service/grid', {
       start: 0,
@@ -728,12 +750,14 @@ async function fetchServices(net: NetworkEntry) {
     setLoadError(`services:${net.uuid}`)
   } catch (e) {
     if (isKnown(net)) setLoadError(`services:${net.uuid}`, e)
+  } finally {
+    loadingServices.delete(net.uuid)
   }
 }
 
-/* once loaded, the services follow scans and edits */
+/* once requested, the services follow scans and edits */
 function refreshServices(net: NetworkEntry) {
-  if (services.value[net.uuid]) void loadServices(net)
+  if (hasServices(net.uuid)) void loadServices(net)
 }
 
 function serviceTitle(s: ServiceRow): string {
@@ -848,9 +872,9 @@ async function reload() {
   if (!stagesLoaded) void loadStages()
   await loadNetworks()
   const svcNets = new Map(servicesWanted.value)
-  for (const n of networks.value) if (services.value[n.uuid]) svcNets.set(n.uuid, n)
+  for (const n of networks.value) if (hasServices(n.uuid)) svcNets.set(n.uuid, n)
   const wanted = (n: NetworkEntry) =>
-    !!trees.value[n.uuid] || (muxCount(n) > 0 && (expanded.value.has(n.uuid) || filterOn.value))
+    hasMuxes(n.uuid) || (muxCount(n) > 0 && (expanded.value.has(n.uuid) || filterOn.value))
   for (const n of networks.value) {
     if (!wanted(n)) setLoadError(`muxes:${n.uuid}`)
     if (!svcNets.has(n.uuid)) setLoadError(`services:${n.uuid}`)
@@ -1868,74 +1892,110 @@ function redeemStale() {
   }
 }
 watch([openNets, staleMuxes, staleServices, filterOn], redeemStale)
+/* the muxes and services that were changed or deleted, and the new ones */
 const pendingMux = new Set<string>()
 const pendingSvc = new Set<string>()
-let pendingMuxCreate = false
-let pendingSvcCreate = false
+const pendingNewMux = new Set<string>()
+const pendingNewSvc = new Set<string>()
 let pendingNetworks = false
 let cometTimer: number | undefined
 
 function onNotification(kind: 'mux' | 'service' | 'network', msg: IdnodeNotification) {
   const uuids = [...(msg.change ?? []), ...(msg.delete ?? [])]
-  const created = (msg.create ?? []).length > 0
-  if (!uuids.length && !created) return
+  const created = msg.create ?? []
+  if (!uuids.length && !created.length) return
   if (kind === 'network') pendingNetworks = true
-  else if (kind === 'mux') {
-    for (const u of uuids) pendingMux.add(u)
-    if (created) pendingMuxCreate = true
-  } else {
-    for (const u of uuids) pendingSvc.add(u)
-    if (created) pendingSvcCreate = true
+  else {
+    const [known, fresh] = kind === 'mux' ? [pendingMux, pendingNewMux] : [pendingSvc, pendingNewSvc]
+    for (const u of uuids) known.add(u)
+    for (const u of created) fresh.add(u)
+    /* The number of muxes of the network has changed. The server reports a
+     * change of the network only if the new mux is scanned. */
+    if (kind === 'mux' && (created.length || msg.delete?.length)) pendingNetworks = true
   }
   if (cometTimer === undefined) cometTimer = window.setTimeout(applyNotifications, 1000)
 }
 
+/* What is requested for a row that is not known yet. A mux has the uuid of its
+ * network; a service has its mux and the name of its network. */
+interface NewRow {
+  network_uuid?: string
+  multiplex_uuid?: string
+  network?: string
+}
+
+/* The networks of these muxes or services, by uuid. A message only names the
+ * row, so the server is asked. If it does not answer, it may be any of the
+ * networks. */
+async function networksOfNew(uuids: Set<string>, netOfMux: Map<string, string>): Promise<string[]> {
+  if (!uuids.size) return []
+  let rows: NewRow[] | undefined
+  try {
+    const grid = await apiCall<GridResponse<NewRow>>('idnode/load', {
+      uuid: JSON.stringify([...uuids]),
+      grid: 1,
+      list: 'network_uuid,multiplex_uuid,network',
+    })
+    rows = grid.entries
+  } catch {
+    /* (rows stays undefined) */
+  }
+  if (!rows) return networks.value.map((n) => n.uuid)
+  const out = new Set<string>()
+  for (const r of rows) {
+    const uuid = r.network_uuid ?? netOfMux.get(r.multiplex_uuid ?? '')
+    if (uuid) out.add(uuid)
+    else for (const n of networks.value) if (n.serverName === r.network) out.add(n.uuid)
+  }
+  return [...out]
+}
+
 async function applyNotifications() {
   cometTimer = undefined
-  const muxNets = new Set<NetworkEntry>()
-  const svcNets = new Set<NetworkEntry>()
+  /* the networks whose muxes or services are loaded again, by uuid */
+  const muxNets = new Set<string>()
+  const svcNets = new Set<string>()
   /* the network of a mux by the rows loaded, not by the trees: a tree
    * leaves out what Hide leaves out, and a mux enabled again elsewhere is
    * to come back */
-  if (pendingMux.size) {
-    const netOfMux = new Map<string, NetworkEntry>()
-    for (const net of networks.value)
-      for (const r of muxRows.get(net.uuid) ?? []) netOfMux.set(r.uuid, net)
-    for (const u of pendingMux) {
-      const net = netOfMux.get(u)
-      if (net) muxNets.add(net)
-    }
+  const netOfMux = new Map<string, string>()
+  for (const [net, rows] of muxRows) for (const r of rows) netOfMux.set(r.uuid, net)
+  for (const u of pendingMux) {
+    const net = netOfMux.get(u)
+    if (net) muxNets.add(net)
   }
   /* a service found by name only: the search runs again */
   const hit = new Set([...serviceHits.value.values()].flat().map((x) => x.uuid))
-  let search = pendingSvcCreate
-  let unknownSvc = false
-  for (const u of pendingSvc) {
-    const e = index.value.get(u)
-    if (e?.kind === 'service' && services.value[e.net.uuid]) svcNets.add(e.net)
-    else if (!e) unknownSvc = true
-    if (hit.has(u)) search = true
-  }
+  let search = pendingNewSvc.size > 0
+  const newMux = new Set(pendingNewMux)
+  const newSvc = new Set(pendingNewSvc)
   /* With a Hide mode the server leaves services out, and no list here
    * knows them: a mux that changed may be enabled again - its services
    * come with it, no message of theirs says so -, and a service that is
    * not known here may be one that shows now (enabled elsewhere, verified
    * by a scan): as a new one */
   const hide = serverHide.value !== 'none'
-  if (hide) for (const n of muxNets) if (services.value[n.uuid]) svcNets.add(n)
-  /* a new one: its network is not known here, the loaded ones reload */
-  if (pendingMuxCreate) for (const n of networks.value) if (trees.value[n.uuid]) muxNets.add(n)
-  if (pendingSvcCreate || (hide && unknownSvc))
-    for (const n of networks.value) if (services.value[n.uuid]) svcNets.add(n)
+  if (hide) for (const n of muxNets) svcNets.add(n)
+  for (const u of pendingSvc) {
+    const e = index.value.get(u)
+    if (e?.kind === 'service') svcNets.add(e.net.uuid)
+    else if (!e && hide) newSvc.add(u)
+    if (hit.has(u)) search = true
+  }
   const nets = pendingNetworks
-  pendingMux.clear()
-  pendingSvc.clear()
-  pendingMuxCreate = pendingSvcCreate = pendingNetworks = false
+  for (const set of [pendingMux, pendingSvc, pendingNewMux, pendingNewSvc]) set.clear()
+  pendingNetworks = false
   if (nets) await loadNetworks()
+  const [newMuxNets, newSvcNets] = await Promise.all([
+    networksOfNew(newMux, netOfMux),
+    networksOfNew(newSvc, netOfMux),
+  ])
+  for (const n of newMuxNets) muxNets.add(n)
+  for (const n of newSvcNets) svcNets.add(n)
   /* (the muxes of a network whose scan is followed come with its poll,
    * pollScans: one follower of a scan) */
-  for (const n of muxNets) if (!scanPolls.has(n.uuid)) markStale(staleMuxes, n.uuid, true)
-  for (const n of svcNets) markStale(staleServices, n.uuid, true)
+  for (const n of muxNets) if (hasMuxes(n) && !scanPolls.has(n)) markStale(staleMuxes, n, true)
+  for (const n of svcNets) if (hasServices(n)) markStale(staleServices, n, true)
   redeemStale()
   if (search && hitsOn.value) void searchServiceNames()
 }
