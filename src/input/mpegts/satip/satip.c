@@ -1149,8 +1149,8 @@ satip_discovery_timerq_cb(void *aux)
       continue;
     }
 
-    d->http_client = http_client_connect(d, HTTP_VERSION_1_1, d->url.scheme,
-                                         d->url.host, d->url.port, NULL);
+    d->http_client = http_client_create(d, HTTP_VERSION_1_1, d->url.scheme,
+                                        d->url.host, d->url.port, NULL);
     if (d->http_client == NULL)
       satip_discovery_destroy(d, 1);
     else {

@@ -108,16 +108,38 @@ ip_check_is_local_address
 }
 
 /**
- *
+ * Look up the addresses of a host. If the name server does not answer, this
+ * takes many seconds. With numeric set, the host must be an address, and
+ * nothing is looked up. Returns zero or an error for gai_strerror().
  */
 int
-tcp_connect(const char *hostname, int port, const char *bindaddr,
-            char *errbuf, size_t errbufsize, int timeout)
+tcp_resolve(const char *hostname, int port, int numeric, struct addrinfo **ai)
 {
-  int fd = -1, r, res, err;
-  struct addrinfo *ai, *rai = NULL, hints;
-  struct sockaddr_storage bindip;
+  struct addrinfo hints;
   char portstr[6];
+
+  snprintf(portstr, sizeof(portstr), "%u", port);
+  memset(&hints, 0, sizeof(struct addrinfo));
+  hints.ai_family = AF_UNSPEC;
+  /* (a stream socket: without it each address comes once per socket type,
+   * and a host that does not answer was tried three times) */
+  hints.ai_socktype = SOCK_STREAM;
+  if (numeric)
+    hints.ai_flags = AI_NUMERICHOST;
+  return getaddrinfo(hostname, portstr, &hints, ai);
+}
+
+/**
+ * Connect to one of the addresses found by tcp_resolve(). With a negative
+ * timeout, this does not wait for the connection.
+ */
+int
+tcp_connect_to(const struct addrinfo *ai, const char *hostname, const char *bindaddr,
+               char *errbuf, size_t errbufsize, int timeout)
+{
+  int fd = -1, r, err;
+  const struct addrinfo *rai = NULL;
+  struct sockaddr_storage bindip;
   socklen_t errlen = sizeof(err);
 
   errbuf[0] = '\0';
@@ -129,18 +151,6 @@ tcp_connect(const char *hostname, int port, const char *bindaddr,
       snprintf(errbuf, errbufsize, "Cannot bind to addr '%s'", bindaddr);
       return -1;
     }
-  }
-
-  snprintf(portstr, 6, "%u", port);
-  memset(&hints, 0, sizeof(struct addrinfo));
-  hints.ai_family = AF_UNSPEC;
-  /* (a stream socket: without it each address comes once per socket type,
-   * and a host that does not answer was tried three times) */
-  hints.ai_socktype = SOCK_STREAM;
-  res = getaddrinfo(hostname, portstr, &hints, &ai);
-  if (res != 0) {
-    snprintf(errbuf, errbufsize, "%s", gai_strerror(res));
-    return -1;
   }
 
 again:
@@ -245,14 +255,31 @@ again:
   err = 1;
   setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (void *)&err, errlen);
 
-  freeaddrinfo(ai);
   return fd;
 
 error:
   if (fd >= 0)
     close(fd);
-  freeaddrinfo(ai);
   return -1;
+}
+
+/**
+ *
+ */
+int
+tcp_connect(const char *hostname, int port, const char *bindaddr,
+            char *errbuf, size_t errbufsize, int timeout)
+{
+  struct addrinfo *ai;
+  int r;
+
+  if ((r = tcp_resolve(hostname, port, 0, &ai)) != 0) {
+    snprintf(errbuf, errbufsize, "%s", gai_strerror(r));
+    return -1;
+  }
+  r = tcp_connect_to(ai, hostname, bindaddr, errbuf, errbufsize, timeout);
+  freeaddrinfo(ai);
+  return r;
 }
 
 

@@ -126,6 +126,7 @@ download_fetch_complete(http_client_t *hc)
   if (dn->http_client == NULL)
     goto out;
 
+  dn->http_done = 1;
   if (hc->hc_code == HTTP_STATUS_OK && hc->hc_result == 0 && hc->hc_data_size > 0)
     dn->process(dn->aux, last_url, hc->hc_url, hc->hc_data, hc->hc_data_size);
   else
@@ -140,6 +141,25 @@ out:
 
   urlreset(&u);
   return 0;
+}
+
+/*
+ * The connection could not be made, or it was lost before the file was complete.
+ * This may be temporary, so the owner is not told to stop. It tries again later.
+ */
+static void
+download_fetch_closed(http_client_t *hc, int err)
+{
+  download_t *dn = hc->hc_aux;
+
+  if (err == 0 || http_client_callback_lock(hc, &global_lock))
+    return;
+  if (dn->http_client == hc && !dn->http_done) {
+    dn->http_done = 1;
+    tvherror(dn->subsys, "unable to fetch data from url: %s", strerror(err));
+    mtimer_arm_rel(&dn->fetch_timer, download_fetch_done, hc, 0);
+  }
+  tvh_mutex_unlock(&global_lock);
 }
 
 /*
@@ -275,7 +295,7 @@ download_fetch(void *aux)
     tvherror(dn->subsys, "wrong url");
     goto stop;
   }
-  hc = http_client_connect(dn, HTTP_VERSION_1_1, u.scheme, u.host, u.port, NULL);
+  hc = http_client_create(dn, HTTP_VERSION_1_1, u.scheme, u.host, u.port, NULL);
   if (hc == NULL) {
     tvherror(dn->subsys, "unable to open http client");
     goto stop;
@@ -283,15 +303,16 @@ download_fetch(void *aux)
   hc->hc_handle_location = 1;
   hc->hc_data_limit = DOWNLOAD_MAX;
   hc->hc_data_complete = download_fetch_complete;
+  hc->hc_conn_closed = download_fetch_closed;
+  dn->http_client = hc;
+  dn->http_done = 0;
   http_client_register(hc);
   http_client_ssl_peer_verify(hc, dn->ssl_peer_verify);
   if (http_client_simple(hc, &u) < 0) {
-    http_client_close(hc);
     tvherror(dn->subsys, "unable to send http command");
-    goto stop;
+    dn->http_client = NULL;
+    http_client_close(hc);
   }
-
-  dn->http_client = hc;
   goto done;
 
 stop:

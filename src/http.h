@@ -361,7 +361,7 @@ struct http_client {
   tvh_mutex_t  hc_mutex;
 
   int          hc_id;
-  int          hc_fd;
+  int          hc_fd;           /* -1 while there is no connection */
   char        *hc_scheme;
   char        *hc_host;
   int          hc_port;
@@ -406,6 +406,9 @@ struct http_client {
   int          hc_refcnt;       /* callback protection - outside hc_mutex */
   int          hc_redirects;
   int          hc_result;
+  struct http_client_lookup *hc_lookup; /* looking up the address of hc_host */
+  unsigned int hc_connect:1;    /* connect before the first command is sent */
+  unsigned int hc_in_send:1;    /* http_client_send() returns the error itself */
   unsigned int hc_shutdown:1;
   unsigned int hc_sending:1;
   unsigned int hc_einprogress:1;
@@ -456,6 +459,8 @@ struct http_client {
   int     (*hc_data_complete)(http_client_t *hc);
   int     (*hc_rtp_data_received)(http_client_t *hc, void *buf, size_t len);
   int     (*hc_rtp_data_complete)(http_client_t *hc);
+  /* The connection has been closed, or it could not be made. This is not called
+   * for an error that http_client_send() returns to its caller. */
   void    (*hc_conn_closed)  (http_client_t *hc, int err);
 };
 
@@ -464,6 +469,22 @@ void http_client_done ( void );
 
 const char * http_client_con2str(http_state_t state);
 
+/*
+ * Create the client for a server. It connects when it sends its first command.
+ *
+ * If the client has been registered by then, the name of the server is looked
+ * up in the background, and the caller does not have to wait for the result.
+ * The HTTP thread reports an error later by calling hc_conn_closed.
+ */
+http_client_t*
+http_client_create ( void *aux, http_ver_t ver, const char *scheme,
+                     const char *host, int port, const char *bindaddr );
+
+/*
+ * Create a client and connect it at once. This waits until the name of the
+ * server has been looked up, which can take many seconds. Do not call it with
+ * global_lock held.
+ */
 http_client_t*
 http_client_connect ( void *aux, http_ver_t ver, const char *scheme,
                       const char *host, int port, const char *bindaddr );

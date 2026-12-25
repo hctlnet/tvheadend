@@ -115,6 +115,13 @@ int ip_check_is_local_address(const struct sockaddr_storage *peer,
 
 int socket_set_dscp(int sockfd, uint32_t dscp, char *errbuf, size_t errbufsize);
 
+struct addrinfo;
+
+int tcp_resolve(const char *hostname, int port, int numeric, struct addrinfo **ai);
+
+int tcp_connect_to(const struct addrinfo *ai, const char *hostname, const char *bindaddr,
+                   char *errbuf, size_t errbufsize, int timeout);
+
 int tcp_connect(const char *hostname, int port, const char *bindaddr,
                 char *errbuf, size_t errbufsize, int timeout);
 
