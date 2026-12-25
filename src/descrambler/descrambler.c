@@ -483,6 +483,27 @@ descrambler_quick_ecm ( mpegts_service_t *t, int pid )
 }
 
 /*
+ * Does the service take its ECMs from this PID? More than one service may take
+ * them from the same PID. Call with s_stream_mutex held.
+ */
+static int
+descrambler_ecm_pid ( mpegts_service_t *t, int pid )
+{
+  elementary_stream_t *st;
+  caid_t *ca;
+
+  if (t->s_dvb_prefcapid_lock == PREFCAPID_FORCE && t->s_dvb_prefcapid != pid)
+    return 0;
+  TAILQ_FOREACH(st, &t->s_components.set_filter, es_filter_link) {
+    if (st->es_pid != pid) continue;
+    LIST_FOREACH(ca, &st->es_caids, link)
+      if (ca->use && (!t->s_dvb_forcecaid || t->s_dvb_forcecaid == ca->caid))
+        return 1;
+  }
+  return 0;
+}
+
+/*
  * This routine is called from two places
  * a) start a new service
  * b) restart a running service with possible caid changes
@@ -1020,6 +1041,10 @@ end:
   tvh_mutex_unlock(&t->s_stream_mutex);
 }
 
+/*
+ * The clients of the service get the next ECMs even if they have not changed.
+ * Call with s_stream_mutex held.
+ */
 void
 descrambler_flush_table_data( service_t *t )
 {
@@ -1027,16 +1052,23 @@ descrambler_flush_table_data( service_t *t )
   mpegts_mux_t *mux = ms->s_dvb_mux;
   descrambler_table_t *dt;
   descrambler_section_t *ds;
+  descrambler_ecmsec_t *des;
+
+  lock_assert(&t->s_stream_mutex);
 
   if (mux == NULL)
     return;
   tvhtrace(LS_DESCRAMBLER, "flush table data for service \"%s\"", ms->s_dvb_svcname);
+  if (t->s_descramble)
+    t->s_descramble->dr_ecm_resend = 1;
   tvh_mutex_lock(&mux->mm_descrambler_lock);
   TAILQ_FOREACH(dt, &mux->mm_descrambler_tables, link) {
-    if (dt->table == NULL || dt->table->mt_service != ms)
+    if (dt->table == NULL || (dt->table->mt_flags & MT_FAST) == 0 ||
+        !descrambler_ecm_pid(ms, dt->table->mt_pid))
       continue;
     TAILQ_FOREACH(ds, &dt->sections, link)
-      descrambler_destroy_all_ecmsecs(ds);
+      LIST_FOREACH(des, &ds->ecmsecs, link)
+        des->resend = 1;
   }
   tvh_mutex_unlock(&mux->mm_descrambler_lock);
 }
@@ -1536,6 +1568,144 @@ end:
   return dr->dr_ca_count;
 }
 
+/*
+ * An ECM has been sent for the service. Call with s_stream_mutex held.
+ */
+static void
+descrambler_ecm_sent
+  ( mpegts_service_t *t, int pid, const uint8_t *ptr, int64_t clk )
+{
+  th_descrambler_runtime_t *dr = t->s_descramble;
+  th_descrambler_key_t *tk;
+  elementary_stream_t *st;
+  caid_t *ca;
+  uint8_t ki;
+  int i, j;
+
+  if (!dr->dr_quick_ecm) {
+    dr->dr_quick_ecm = descrambler_quick_ecm(t, pid);
+    if (dr->dr_quick_ecm)
+      tvhdebug(LS_DESCRAMBLER, "quick ECM enabled for service '%s'",
+               t->s_dvb_svcname);
+  }
+  if ((ptr[0] & 0xfe) != 0x80) /* 0x80 = even, 0x81 = odd */
+    return;
+  j = ptr[0] & 1;
+  if (dr->dr_ecm_parity == ECM_PARITY_81EVEN_80ODD)
+    j ^= 1;
+  dr->dr_ecm_start[j] = clk;
+  ki = 1 << (j + 6); /* 0x40 = even, 0x80 = odd */
+  for (i = 0; i < DESCRAMBLER_MAX_KEYS; i++) {
+    tk = &dr->dr_keys[i];
+    if (dr->dr_quick_ecm)
+      tk->key_valid &= ~ki;
+    TAILQ_FOREACH(st, &t->s_components.set_filter, es_filter_link) {
+      if (st->es_pid != pid) continue;
+      LIST_FOREACH(ca, &st->es_caids, link) {
+        if (ca->use == 0) continue;
+        tk->key_csa.csa_ecm = (caid_is_videoguard(ca->caid) && (ptr[4] != 0 && (ptr[2] - ptr[4]) == 4)) ? 4 : 0;
+        tvhtrace(LS_DESCRAMBLER, "key ecm=%X (caid=%04X)", tk->key_csa.csa_ecm, ca->caid);
+      }
+    }
+    if (tk->key_pid == 0) break;
+  }
+}
+
+/*
+ * The last ECM of the service has been repeated, so its keys are still valid.
+ * Call with s_stream_mutex held.
+ */
+static void
+descrambler_ecm_repeated ( mpegts_service_t *t, int64_t clk )
+{
+  th_descrambler_runtime_t *dr = t->s_descramble;
+  th_descrambler_key_t *tk;
+  int64_t clk2, clk3;
+  int i, j;
+
+  for (i = 0; i < DESCRAMBLER_MAX_KEYS; i++) {
+    tk = &dr->dr_keys[i];
+    for (j = 0; j < 2; j++) {
+      clk2 = dr->dr_ecm_start[j];
+      clk3 = tk->key_timestamp[j];
+      if (clk3 > 0 && clk3 >= clk2 && clk3 + ms2mono(200) <= clk) {
+        tk->key_timestamp[j] = clk;
+        tvhtrace(LS_DESCRAMBLER, "ECM: %s key[%d] for service \"%s\" still valid",
+                                 j == 0 ? "Even" : "Odd",
+                                 tk->key_pid, t->s_dvb_svcname);
+      }
+    }
+  }
+}
+
+/*
+ * Tell the services that take their ECMs from this PID about an ECM. If it goes
+ * to a client although it has not changed, this is only done for the services
+ * that have not had an ECM yet or have asked for one. For the others, it is a
+ * repetition. The input holds mi_output_lock while it calls the fast tables, so
+ * none of the services can stop in the meantime.
+ */
+static void
+descrambler_ecm_received
+  ( mpegts_table_t *mt, const uint8_t *ptr, int len, int number,
+    int sent, int repeated, int64_t clk )
+{
+  th_descrambler_runtime_t *dr;
+  mpegts_mux_t *mm = mt->mt_mux;
+  mpegts_service_t *t;
+  service_t *s;
+  int found = 0;
+
+  if (mm->mm_active == NULL)
+    return;
+  lock_assert(&mm->mm_active->mmi_input->mi_output_lock);
+
+  LIST_FOREACH(s, &mm->mm_transports, s_active_link) {
+    if (s->s_type != STYPE_STD)
+      continue;
+    t = (mpegts_service_t *)s;
+    tvh_mutex_lock(&s->s_stream_mutex);
+    dr = s->s_descramble;
+    if (dr && descrambler_ecm_pid(t, mt->mt_pid)) {
+      found = 1;
+      if (sent && (!repeated || dr->dr_ecm_resend ||
+                   (!dr->dr_ecm_start[0] && !dr->dr_ecm_start[1]))) {
+        dr->dr_ecm_resend = 0;
+        descrambler_ecm_sent(t, mt->mt_pid, ptr, clk);
+        tvhtrace(LS_DESCRAMBLER, "ECM message %02x:%02x (section %d, len %d, pid %d) for service \"%s\"",
+                 ptr[0], ptr[1], number, len, mt->mt_pid, t->s_dvb_svcname);
+      } else {
+        descrambler_ecm_repeated(t, clk);
+      }
+    }
+    tvh_mutex_unlock(&s->s_stream_mutex);
+  }
+  if (!found && sent)
+    tvhtrace(LS_DESCRAMBLER, "Unknown fast table message %02x (section %d, len %d, pid %d)",
+             ptr[0], number, len, mt->mt_pid);
+}
+
+static void
+descrambler_emm_trace ( mpegts_table_t *mt, const uint8_t *ptr, int len )
+{
+  const char *s;
+
+  if (mt->mt_pid == DVB_PAT_PID)      s = "PAT";
+  else if (mt->mt_pid == DVB_CAT_PID) s = "CAT";
+  else                                s = "EMM";
+  if (len >= 18)
+    tvhtrace(LS_DESCRAMBLER_EMM, "%s message %02x:{%02x:%02x}:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x (len %d, pid %d)",
+             s, ptr[0], ptr[1], ptr[2], ptr[3], ptr[4], ptr[5], ptr[6], ptr[7],
+             ptr[8], ptr[9], ptr[10], ptr[11], ptr[12], ptr[13], ptr[14], ptr[15],
+             ptr[16], ptr[17], len, mt->mt_pid);
+  else if (len >= 6)
+    tvhtrace(LS_DESCRAMBLER_EMM, "%s message %02x:{%02x:%02x}:%02x:%02x:%02x (len %d, pid %d)",
+             s, ptr[0], ptr[1], ptr[2], ptr[3], ptr[4], ptr[5], len, mt->mt_pid);
+  else if (len >= 4)
+    tvhtrace(LS_DESCRAMBLER_EMM, "%s message %02x:{%02x:%02x}:%02x (len %d, pid %d)",
+             s, ptr[0], ptr[1], ptr[2], ptr[3], len, mt->mt_pid);
+}
+
 static int
 descrambler_table_callback
   (mpegts_table_t *mt, const uint8_t *ptr, int len, int tableid)
@@ -1543,16 +1713,10 @@ descrambler_table_callback
   descrambler_table_t *dt;
   descrambler_section_t *ds;
   descrambler_ecmsec_t *des;
-  th_descrambler_runtime_t *dr;
-  th_descrambler_key_t *tk;
   LIST_HEAD(,descrambler_ecmsec) sections;
   int emm = (mt->mt_flags & MT_FAST) == 0;
-  mpegts_service_t *t;
-  int64_t clk, clk2, clk3;
-  uint8_t ki;
-  int i, j;
-  caid_t *ca;
-  elementary_stream_t *st;
+  int sent = 0, repeated = 0, number = 0;
+  int64_t clk;
 
   if (len < 6)
     return 0;
@@ -1596,8 +1760,14 @@ descrambler_table_callback
       }
       des->changed = 2;
     } else {
-      des->changed = des->last_data != NULL ? 1 : 0;
+      des->changed = des->last_data == NULL ? 0 : des->resend ? 3 : 1;
     }
+    des->resend = 0;
+    if (des->changed >= 2) {    /* pass it to the client */
+      number = des->number;
+      sent = 1;
+    }
+    repeated |= des->changed & 1;
     des->callback = ds->callback;
     des->opaque = ds->opaque;
     atomic_add(&des->refcnt, 1);
@@ -1605,89 +1775,16 @@ descrambler_table_callback
   }
   tvh_mutex_unlock(&mt->mt_mux->mm_descrambler_lock);
 
-  LIST_FOREACH(des, &sections, active_link) {
-    if (des->changed == 2) {
+  /* The keys are requested from this moment */
+  if (!emm)
+    descrambler_ecm_received(mt, ptr, len, number, sent, repeated, clk);
+
+  LIST_FOREACH(des, &sections, active_link)
+    if (des->changed >= 2) {
       des->callback(des->opaque, mt->mt_pid, ptr, len, emm);
-      if (!emm) { /* ECM */
-        if ((t = mt->mt_service) != NULL) {
-          tvh_mutex_lock(&t->s_stream_mutex);
-          /* The keys are requested from this moment */
-          dr = t->s_descramble;
-          if (dr) {
-            if (!dr->dr_quick_ecm && !des->quick_ecm_called) {
-              des->quick_ecm_called = 1;
-              dr->dr_quick_ecm = descrambler_quick_ecm(mt->mt_service, mt->mt_pid);
-              if (dr->dr_quick_ecm)
-                tvhdebug(LS_DESCRAMBLER, "quick ECM enabled for service '%s'",
-                         t->s_dvb_svcname);
-            }
-            if ((ptr[0] & 0xfe) == 0x80) { /* 0x80 = even, 0x81 = odd */
-              j = ptr[0] & 1;
-              if (dr->dr_ecm_parity == ECM_PARITY_81EVEN_80ODD)
-                j ^= 1;
-              dr->dr_ecm_start[j] = clk;
-              ki = 1 << (j + 6); /* 0x40 = even, 0x80 = odd */
-              for (i = 0; i < DESCRAMBLER_MAX_KEYS; i++) {
-                tk = &dr->dr_keys[i];
-                if (dr->dr_quick_ecm)
-                  tk->key_valid &= ~ki;
-                TAILQ_FOREACH(st, &mt->mt_service->s_components.set_filter, es_filter_link) {
-                  if (st->es_pid != mt->mt_pid) continue;
-                    LIST_FOREACH(ca, &st->es_caids, link) {
-                    if (ca->use == 0) continue;
-                    tk->key_csa.csa_ecm = (caid_is_videoguard(ca->caid) && (ptr[4] != 0 && (ptr[2] - ptr[4]) == 4)) ? 4 : 0;
-                    tvhtrace(LS_DESCRAMBLER, "key ecm=%X (caid=%04X)", tk->key_csa.csa_ecm, ca->caid);
-                  }
-                }
-                if (tk->key_pid == 0) break;
-              }
-            }
-            tvhtrace(LS_DESCRAMBLER, "ECM message %02x:%02x (section %d, len %d, pid %d) for service \"%s\"",
-                     ptr[0], ptr[1], des->number, len, mt->mt_pid, t->s_dvb_svcname);
-          }
-          tvh_mutex_unlock(&t->s_stream_mutex);
-        } else
-          tvhtrace(LS_DESCRAMBLER, "Unknown fast table message %02x (section %d, len %d, pid %d)",
-                   ptr[0], des->number, len, mt->mt_pid);
-      } else if (tvhtrace_enabled()) {
-        const char *s;
-        if (mt->mt_pid == DVB_PAT_PID)      s = "PAT";
-        else if (mt->mt_pid == DVB_CAT_PID) s = "CAT";
-        else                                s = "EMM";
-        if (len >= 18)
-          tvhtrace(LS_DESCRAMBLER_EMM, "%s message %02x:{%02x:%02x}:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x (len %d, pid %d)",
-                   s, ptr[0], ptr[1], ptr[2], ptr[3], ptr[4], ptr[5], ptr[6], ptr[7],
-                   ptr[8], ptr[9], ptr[10], ptr[11], ptr[12], ptr[13], ptr[14], ptr[15],
-                   ptr[16], ptr[17], len, mt->mt_pid);
-        else if (len >= 6)
-          tvhtrace(LS_DESCRAMBLER_EMM, "%s message %02x:{%02x:%02x}:%02x:%02x:%02x (len %d, pid %d)",
-                   s, ptr[0], ptr[1], ptr[2], ptr[3], ptr[4], ptr[5], len, mt->mt_pid);
-        else if (len >= 4)
-          tvhtrace(LS_DESCRAMBLER_EMM, "%s message %02x:{%02x:%02x}:%02x (len %d, pid %d)",
-                   s, ptr[0], ptr[1], ptr[2], ptr[3], len, mt->mt_pid);
-      }
-    } else if (des->changed == 1 && !emm) {
-      if ((t = mt->mt_service) != NULL) {
-        tvh_mutex_lock(&t->s_stream_mutex);
-        if ((dr = t->s_descramble) != NULL) {
-          for (i = 0; i < DESCRAMBLER_MAX_KEYS; i++) {
-            tk = &dr->dr_keys[i];
-            for (j = 0; j < 2; j++) {
-              clk2 = dr->dr_ecm_start[j];
-              clk3 = tk->key_timestamp[j];
-              if (clk3 > 0 && clk3 >= clk2 && clk3 + ms2mono(200) <= clk) {
-                tk->key_timestamp[j] = clk;
-                tvhtrace(LS_DESCRAMBLER, "ECM: %s key[%d] for service \"%s\" still valid",
-                                         j == 0 ? "Even" : "Odd",
-                                         tk->key_pid, t->s_dvb_svcname);
-              }
-            }
-          }
-        }
-        tvh_mutex_unlock(&t->s_stream_mutex);
-      }
+      if (emm && tvhtrace_enabled())
+        descrambler_emm_trace(mt, ptr, len);
     }
-  }
 
   while ((des = LIST_FIRST(&sections)) != NULL) {
     LIST_REMOVE(des, active_link);
@@ -1698,8 +1795,7 @@ descrambler_table_callback
 
 static int
 descrambler_open_pid_( mpegts_mux_t *mux, void *opaque, int pid,
-                       descrambler_section_callback_t callback,
-                       service_t *service )
+                       descrambler_section_callback_t callback )
 {
   descrambler_table_t *dt;
   descrambler_section_t *ds;
@@ -1727,8 +1823,6 @@ descrambler_open_pid_( mpegts_mux_t *mux, void *opaque, int pid,
                                  dt, (flags & MT_FAST) ? "ecm" : "emm",
                                  LS_TBL_CSA, MT_FULL | MT_DEFER | flags, pid,
                                  MPS_WEIGHT_CA);
-    if (dt->table)
-      dt->table->mt_service = (mpegts_service_t *)service;
     TAILQ_INSERT_TAIL(&mux->mm_descrambler_tables, dt, link);
   }
   ds = tvh_calloc(1, sizeof(*ds));
@@ -1742,13 +1836,12 @@ descrambler_open_pid_( mpegts_mux_t *mux, void *opaque, int pid,
 
 int
 descrambler_open_pid( mpegts_mux_t *mux, void *opaque, int pid,
-                      descrambler_section_callback_t callback,
-                      service_t *service )
+                      descrambler_section_callback_t callback )
 {
   int res;
 
   tvh_mutex_lock(&mux->mm_descrambler_lock);
-  res = descrambler_open_pid_(mux, opaque, pid, callback, service);
+  res = descrambler_open_pid_(mux, opaque, pid, callback);
   tvh_mutex_unlock(&mux->mm_descrambler_lock);
   return res;
 }
@@ -1794,6 +1887,28 @@ descrambler_close_pid( mpegts_mux_t *mux, void *opaque, int pid )
   return res;
 }
 
+/*
+ * The client needs the current ECM of an open PID for one more service. It gets
+ * the next one, even if that has not changed.
+ */
+void
+descrambler_resend_ecm( mpegts_mux_t *mux, void *opaque, int pid )
+{
+  descrambler_table_t *dt;
+  descrambler_section_t *ds;
+  descrambler_ecmsec_t *des;
+
+  pid &= 0x1fff;
+  tvh_mutex_lock(&mux->mm_descrambler_lock);
+  TAILQ_FOREACH(dt, &mux->mm_descrambler_tables, link)
+    if (dt->table->mt_pid == pid && (dt->table->mt_flags & MT_FAST) != 0)
+      TAILQ_FOREACH(ds, &dt->sections, link)
+        if (ds->opaque == opaque)
+          LIST_FOREACH(des, &ds->ecmsecs, link)
+            des->resend = 1;
+  tvh_mutex_unlock(&mux->mm_descrambler_lock);
+}
+
 void
 descrambler_flush_tables( mpegts_mux_t *mux )
 {
@@ -1831,7 +1946,7 @@ static void descrambler_cat_entry
         tvhtrace(LS_DESCRAMBLER, "attach emm caid %04X (%i) prov %06X (%i) pid %04X (%i)",
                                  caid, caid, prov, prov, pid, pid);
         emm->pid = pid;
-        descrambler_open_pid_(mux, emm->opaque, pid, emm->callback, NULL);
+        descrambler_open_pid_(mux, emm->opaque, pid, emm->callback);
         break; // Only open a PID once
       }
     }
@@ -1923,7 +2038,7 @@ unlock:
     tvhtrace(LS_DESCRAMBLER,
              "attach emm caid %04X (%i) pid %04X (%i) - direct",
              caid, caid, pid, pid);
-    descrambler_open_pid_(mux, opaque, pid, callback, NULL);
+    descrambler_open_pid_(mux, opaque, pid, callback);
   }
   tvh_mutex_unlock(&mux->mm_descrambler_lock);
   return 1;

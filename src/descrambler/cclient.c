@@ -589,8 +589,11 @@ cc_flush_services(cclient_t *cc)
 {
   cc_service_t *ct;
 
-  LIST_FOREACH(ct, &cc->cc_services, cs_link)
+  LIST_FOREACH(ct, &cc->cc_services, cs_link) {
+    tvh_mutex_lock(&ct->td_service->s_stream_mutex);
     descrambler_flush_table_data(ct->td_service);
+    tvh_mutex_unlock(&ct->td_service->s_stream_mutex);
+  }
 }
 
 /**
@@ -1224,7 +1227,7 @@ add:
 
   for (i = 0; i < ct->cs_epids.count; i++) {
     pid = DESCRAMBLER_ECM_PID(ct->cs_epids.pids[i].pid);
-    descrambler_open_pid(ct->cs_mux, ct, pid, cc_table_input, t);
+    descrambler_open_pid(ct->cs_mux, ct, pid, cc_table_input);
   }
 
   if (reuse & 2) {

@@ -410,7 +410,7 @@ capmt_pid_open(capmt_t *capmt, capmt_opaque_t *o, mpegts_mux_t *mux, mpegts_serv
   mpegts_mux_grab(mux);
   o->mux = mux;
   tvh_mutex_unlock(&capmt->capmt_mutex);
-  descrambler_open_pid(mux, o, pid, capmt_table_input, (service_t *)s);
+  descrambler_open_pid(mux, o, pid, capmt_table_input);
   tvh_mutex_lock(&capmt->capmt_mutex);
   if (o->mux != mux) {        /* capmt_pid_close() was faster */
     tvh_mutex_unlock(&capmt->capmt_mutex);
@@ -2408,7 +2408,9 @@ capmt_caid_change(th_descrambler_t *td)
     /* OSCam stopped descrambling and gets a new CA PMT: the ECM it was
      * working on is gone - the current one has to go out again, also if
      * it did not change (as cc_flush_services() does for cclient) */
+    tvh_mutex_lock(&t->s_stream_mutex);
     descrambler_flush_table_data((service_t *)t);
+    tvh_mutex_unlock(&t->s_stream_mutex);
     capmt_notify_server(capmt, ct, 1);
   }
 }

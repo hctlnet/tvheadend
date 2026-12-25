@@ -100,6 +100,7 @@ typedef struct th_descrambler_runtime {
   uint32_t dr_external:1;
   uint32_t dr_skip:1;
   uint32_t dr_quick_ecm:1;
+  uint32_t dr_ecm_resend:1;    /* the clients get the current ECM once more */
   uint32_t dr_key_const:1;
   uint32_t dr_key_multipid:1;
   uint32_t dr_ring:1;          /* started from a ring backlog (dvbbuffer): queue
@@ -132,8 +133,8 @@ typedef struct descrambler_ecmsec {
   LIST_ENTRY(descrambler_ecmsec) active_link;
   int       refcnt;
   uint8_t   changed;
+  uint8_t   resend;
   uint8_t   number;
-  uint8_t   quick_ecm_called;
   uint8_t  *last_data;
   int       last_data_len;
   descrambler_section_callback_t callback;
@@ -216,9 +217,9 @@ int  descrambler_descramble    ( struct service *t,
                                  const uint8_t *tsb, int len );
 void descrambler_flush_table_data( struct service *t );
 int  descrambler_open_pid      ( struct mpegts_mux *mux, void *opaque, int pid,
-                                 descrambler_section_callback_t callback,
-                                 struct service *service );
+                                 descrambler_section_callback_t callback );
 int  descrambler_close_pid     ( struct mpegts_mux *mux, void *opaque, int pid );
+void descrambler_resend_ecm    ( struct mpegts_mux *mux, void *opaque, int pid );
 void descrambler_flush_tables  ( struct mpegts_mux *mux );
 void descrambler_cat_data      ( struct mpegts_mux *mux, const uint8_t *data, int len );
 int  descrambler_open_emm      ( struct mpegts_mux *mux, void *opaque,
