@@ -173,6 +173,8 @@ typedef struct http_connection {
 
   char *hc_username;
   char *hc_password;
+  char *hc_username_dec;  /* URL-decoded, tried if the others are not valid */
+  char *hc_password_dec;
   char *hc_authhdr;
   char *hc_nonce;
   int   hc_nonce_stale;   /* the request carried a nonce we no longer know */

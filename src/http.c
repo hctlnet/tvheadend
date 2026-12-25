@@ -1164,23 +1164,39 @@ http_access_verify(http_connection_t *hc, int mask)
   if (hc->hc_access)
     return access_verify2(hc->hc_access, mask);
 
+  /* The first call for a request, global_lock is not held yet. It protects the
+   * tickets, the passwords and the access entries. */
+
   /* tickets */
+  tvh_mutex_lock(&global_lock);
   http_access_verify_ticket(hc);
-  if (hc->hc_access && !access_verify2(hc->hc_access, mask))
-    return 0;
-
-  http_access_verify_auth(hc);
-  if (hc->hc_access && !access_verify2(hc->hc_access, mask))
-    return 0;
-
-  access_destroy(hc->hc_access);
-  if (http_verify_prepare(hc, &v)) {
-    hc->hc_access = NULL;
-    return -1;
+  if (hc->hc_access == NULL || access_verify2(hc->hc_access, mask)) {
+    access_destroy(hc->hc_access);
+    http_access_verify_auth(hc);
   }
-  hc->hc_access = access_get(hc->hc_peer, hc->hc_username,
-                             http_verify_callback, &v);
-  http_verify_free(&v);
+  tvh_mutex_unlock(&global_lock);
+  if (hc->hc_access && !access_verify2(hc->hc_access, mask))
+    return 0;
+
+  while (1) {
+    access_destroy(hc->hc_access);
+    hc->hc_access = NULL;
+    if (http_verify_prepare(hc, &v))
+      return -1;
+    tvh_mutex_lock(&global_lock);
+    hc->hc_access = access_get(hc->hc_peer, hc->hc_username,
+                               http_verify_callback, &v);
+    tvh_mutex_unlock(&global_lock);
+    http_verify_free(&v);
+    if (hc->hc_access->aa_rights || hc->hc_username_dec == NULL)
+      break;
+    /* not valid, see process_request() */
+    hc->hc_username = hc->hc_username_dec;
+    hc->hc_password = hc->hc_password_dec;
+    hc->hc_username_dec = hc->hc_password_dec = NULL;
+    hc->hc_representative = hc->hc_username;
+  }
+
   if (hc->hc_access) {
     r = access_verify2(hc->hc_access, mask);
     if (r == 0) {
@@ -1438,9 +1454,9 @@ http_process_request(http_connection_t *hc, htsbuf_queue_t *spill)
 static int
 process_request(http_connection_t *hc, htsbuf_queue_t *spill)
 {
-  char *v, *argv[2];
+  char *v, *argv[2], *username = NULL, *password = NULL;
   int n, rval = -1;
-  char authbuf[150];
+  char peer[50];
 
   hc->hc_url_orig = tvh_strdupa(hc->hc_url);
 
@@ -1457,12 +1473,14 @@ process_request(http_connection_t *hc, htsbuf_queue_t *spill)
     }
   }
 
-  tcp_get_str_from_ip(hc->hc_peer, authbuf, sizeof(authbuf));
+  tcp_get_str_from_ip(hc->hc_peer, peer, sizeof(peer));
 
-  hc->hc_peer_ipstr = tvh_strdupa(authbuf);
+  hc->hc_peer_ipstr = tvh_strdupa(peer);
   hc->hc_representative = hc->hc_peer_ipstr;
   hc->hc_username = NULL;
   hc->hc_password = NULL;
+  hc->hc_username_dec = NULL;
+  hc->hc_password_dec = NULL;
   hc->hc_authhdr  = NULL;
   hc->hc_session  = NULL;
   hc->hc_nonce_stale = 0;
@@ -1503,20 +1521,17 @@ process_request(http_connection_t *hc, htsbuf_queue_t *spill)
       if (strcasecmp(argv[0], "basic") == 0) {
         if (config.http_auth == HTTP_AUTH_PLAIN ||
             config.http_auth == HTTP_AUTH_PLAIN_DIGEST) {
-          n = base64_decode((uint8_t *)authbuf, argv[1], sizeof(authbuf) - 1);
-          if (n < 0)
-            n = 0;
-          authbuf[n] = 0;
-          if((n = http_tokenize(authbuf, argv, 2, ':')) == 2) {
-            hc->hc_username = tvh_strdupa(argv[0]);
-            hc->hc_password = tvh_strdupa(argv[1]);
-            http_deescape(hc->hc_username);
-            http_deescape(hc->hc_password);
-            // No way to actually track this
-          } else {
+          n = strlen(argv[1]);
+          username = alloca(n + 1);
+          n = base64_decode((uint8_t *)username, argv[1], n);
+          username[MAX(n, 0)] = '\0';
+          /* the password may contain colons, the name may not */
+          password = strchr(username, ':');
+          if (password == NULL) {
             http_error(hc, HTTP_STATUS_UNAUTHORIZED);
             return -1;
           }
+          *password++ = '\0';
         } else {
           http_error(hc, HTTP_STATUS_UNAUTHORIZED);
           return -1;
@@ -1541,8 +1556,7 @@ process_request(http_connection_t *hc, htsbuf_queue_t *spill)
             return -1;
           }
           hc->hc_authhdr  = tvh_strdupa(argv[1]);
-          hc->hc_username = tvh_strdupa(v);
-          http_deescape(hc->hc_username);
+          username = tvh_strdupa(v);
           free(v);
         } else {
           http_error(hc, HTTP_STATUS_UNAUTHORIZED);
@@ -1555,8 +1569,21 @@ process_request(http_connection_t *hc, htsbuf_queue_t *spill)
     }
   }
 
-  if (hc->hc_username)
-    hc->hc_representative = hc->hc_username;
+  if (username) {
+    hc->hc_username = hc->hc_representative = username;
+    hc->hc_password = password;
+    /* Some clients send the name and the password URL-encoded, which no
+     * standard provides for. The decoded ones are therefore only tried if the
+     * original ones are not valid. */
+    if (strpbrk(username, "%+") || (password && strpbrk(password, "%+"))) {
+      hc->hc_username_dec = tvh_strdupa(username);
+      http_deescape(hc->hc_username_dec);
+      if (password) {
+        hc->hc_password_dec = tvh_strdupa(password);
+        http_deescape(hc->hc_password_dec);
+      }
+    }
+  }
 
   switch(hc->hc_version) {
   case RTSP_VERSION_1_0:
