@@ -1229,6 +1229,7 @@ probe_result ( mpegts_probe_t *pr, int found )
 {
   mpegts_mux_t *mm = pr->pr_mm;
   const int scan_failed = mm->mm_probe_scan_fail;
+  int moved;
 
   mm->mm_probe_scan_fail = 0;
   /* (a mux ignored or disabled meanwhile keeps the result that says so) */
@@ -1244,13 +1245,20 @@ probe_result ( mpegts_probe_t *pr, int found )
     mpegts_network_scan_next_way(mm);
     idnode_changed(&mm->mm_id);
   } else if (scan_failed || (found == 0 && pr->pr_kind != DECAP_TS)) {
-    /* (failed again: tried again) */
-    mm->mm_scan_tried = gclk();
-    mm->mm_scan_result = MM_SCAN_FAIL;
-    mpegts_mux_scan_signal_done(mm);
+    /* (a blind tune at another frequency than that of the mux has found
+     * nothing. The mux goes back to its own frequency and keeps its last
+     * result) */
+    moved = idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
+            dvb_mux_blind_moved((dvb_mux_t *)mm);
+    if (!moved) {
+      /* (failed again: tried again) */
+      mm->mm_scan_tried = gclk();
+      mm->mm_scan_result = MM_SCAN_FAIL;
+      mpegts_mux_scan_signal_done(mm);
+      idnode_changed(&mm->mm_id);
+    }
     mpegts_mux_scan_path_result(mm, MM_SCAN_FAIL);
     mpegts_network_scan_next_way(mm);
-    idnode_changed(&mm->mm_id);
     /* the failure of the scan it waited for: what one leads to (frames
      * without a find had a lock - that scan did not fail) */
     if (scan_failed)
@@ -1879,6 +1887,12 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
              streaming_code2txt(error ?: SM_CODE_TUNING_FAILED));
     probe_free(pr);
     return error ?: SM_CODE_TUNING_FAILED;
+  }
+  /* (without a scan, the result belongs to the way through which the mux is
+   * tuned now, and how it is received is collected from here on) */
+  if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE) {
+    memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
+    mm->mm_scan_rx.path = mpegts_mux_path_tuned(mm);
   }
   if (pr->pr_kind == DECAP_GS)
     pr->pr_gs = decap_gs_source_create(probe_source_out, pr);

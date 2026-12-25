@@ -109,6 +109,17 @@ mpegts_network_scan_top_tuned ( mpegts_mux_t *mm )
 #endif
 }
 
+#if ENABLE_MPEGTS_DVB
+/* whether this is the scan of a blind tune that moved the mux to another
+ * frequency and has not locked there (dvb_mux_blind_moved) */
+static int
+mpegts_network_scan_blind_moved ( mpegts_mux_t *mm )
+{
+  return idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
+         dvb_mux_blind_moved((dvb_mux_t *)mm);
+}
+#endif
+
 static void
 mpegts_network_scan_queue_del0 ( mpegts_mux_t *mm )
 {
@@ -356,7 +367,7 @@ mpegts_network_scan_inputs_taken ( mpegts_mux_t *mm )
 static int
 mpegts_network_scan_do_mux ( mpegts_mux_t *mm )
 {
-  int r, state = mm->mm_scan_state, path, flags;
+  int r, state = mm->mm_scan_state, path, flags, moved = 0;
 
   assert(state == MM_SCAN_STATE_PEND ||
          state == MM_SCAN_STATE_IPEND ||
@@ -495,13 +506,19 @@ mpegts_network_scan_do_mux ( mpegts_mux_t *mm )
 failed:
 #endif
   mpegts_network_scan_queue_del0(mm);
+#if ENABLE_MPEGTS_DVB
+  /* (a blind tune at another frequency than that of the mux says nothing about
+   * it, see mpegts_network_scan_mux_done0) */
+  moved = mpegts_network_scan_blind_moved(mm);
+#endif
   r = mpegts_network_scan_ways_result(mm, MM_SCAN_FAIL);
-  if (mm->mm_scan_result != r) {
+  if (!moved && mm->mm_scan_result != r) {
     mm->mm_scan_result = r;
     idnode_changed(&mm->mm_id);
   }
 #if ENABLE_MPEGTS_DVB
-  dvb_network_scan_failed(mm);
+  if (!moved)
+    dvb_network_scan_failed(mm);
 #endif
   mm->mm_scan_state  = MM_SCAN_STATE_IDLE;
   mm->mm_scan_weight = 0;
@@ -594,7 +611,8 @@ void
 mpegts_mux_scan_signal
   ( mpegts_mux_t *mm, int lock, int signal, int signal_scale, int snr, int snr_scale )
 {
-  if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
+  /* (a probe without a scan also reports how the mux is received) */
+  if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE && mm->mm_probe == NULL)
     return;
   mm->mm_scan_rx.told = 1;
   if (lock && !mm->mm_scan_rx.locked) {
@@ -626,17 +644,6 @@ mpegts_mux_scan_signal
     mm->mm_scan_rx.snr_n++;
   }
 }
-
-#if ENABLE_MPEGTS_DVB
-/* whether this is the scan of a blind tune that moved the mux to another
- * frequency and has not locked there (dvb_mux_blind_moved) */
-static int
-mpegts_network_scan_blind_moved ( mpegts_mux_t *mm )
-{
-  return idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
-         dvb_mux_blind_moved((dvb_mux_t *)mm);
-}
-#endif
 
 /* The result of a scan (mm_scan_result, mm_scan_snr set) is that of the way
  * it was received through, too (none: nothing of a way) - and the mux keeps
@@ -960,8 +967,10 @@ mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found )
     return;
   /* what the probe made of it (probe_result()): a mux without tables in
    * which it found something is readable */
-  if (found >= 0)
-    /* (of the way the carrier was tuned through, not of the better one) */
+  if (found >= 0 && !mpegts_network_scan_blind_moved(mm))
+    /* (this is the result of the way through which the carrier was tuned, not
+     * that of the better one. If the mux was moved to another frequency and did
+     * not lock there, these are the results at its own frequency) */
     result = mm->mm_scan_rx.path > MM_PATH_NONE && mm->mm_scan_rx.path < MM_PATHS ?
              mm->mm_path[mm->mm_scan_rx.path].result : mm->mm_scan_result;
   if (result != MM_SCAN_OK && result != MM_SCAN_PARTIAL)
@@ -1005,6 +1014,7 @@ mpegts_network_scan_mux_done0
   mpegts_network_t *mn = mm->mm_network;
   mpegts_mux_scan_state_t state = mm->mm_scan_state;
   int next_path = mpegts_network_scan_next_path(mm);
+  int moved = 0;
 
 #if ENABLE_DECAP
   /* what the stages find in it counts too */
@@ -1017,12 +1027,18 @@ mpegts_network_scan_mux_done0
     mm->mm_scan_ended = mclk();
 
 #if ENABLE_MPEGTS_DVB
-  /* a blind tune that moved the mux to another frequency found nothing
+  /* A blind tune that moved the mux to another frequency has found nothing
    * there, and the mux returns to its old frequency (dvb_mux_blindscan_done
-   * below). What this scan received does not belong to the mux at that
-   * frequency, so none of it goes to its way or counts against its tuning */
-  if (result == MM_SCAN_FAIL && mpegts_network_scan_blind_moved(mm))
+   * below). This scan says nothing about the mux at that frequency: its result,
+   * the times and the reception of the last scan stay, and nothing counts
+   * against its tuning. A user scan of both ways is finished with this one,
+   * however */
+  moved = result == MM_SCAN_FAIL && mpegts_network_scan_blind_moved(mm);
+  if (moved) {
+    mm->mm_scan_paths &= ~(1 << (state == MM_SCAN_STATE_ACTIVE &&
+                                 mm->mm_scan_rx.path > MM_PATH_NONE ? mm->mm_scan_rx.path : next_path));
     memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
+  }
 #endif
 
   /* a tune asked for from a blindscan: its result goes back to it */
@@ -1059,14 +1075,14 @@ mpegts_network_scan_mux_done0
 
   /* what a failed scan leads to (when the mux is out of its queue: the NIT
    * may describe it with other parameters, and that is tried then) */
-  if (result == MM_SCAN_FAIL)
+  if (result == MM_SCAN_FAIL && !moved)
     mpegts_network_scan_mux_failed(mm);
 
   /* a scan that ran to its end - not an interrupted one -, with whatever
    * result: when the mux was tried last, and how it was received then (a
    * scan that did not start received nothing: what the last one that ran
    * told stays) */
-  if (result != MM_SCAN_NONE) {
+  if (result != MM_SCAN_NONE && !moved) {
     mm->mm_scan_tried = gclk();
     if (state == MM_SCAN_STATE_ACTIVE)
       mpegts_mux_scan_signal_done(mm);
