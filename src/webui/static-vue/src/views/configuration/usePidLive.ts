@@ -66,6 +66,13 @@ export function usePidLive(o: {
   /* the user allowed a dish to be turned for the view (the server holds
    * every dish still until it is told so) */
   const mayMove = ref(false)
+  /* The server has not been told yet. It is told only once and remembers it
+   * as long as the page shows the view. If the page falls silent, for
+   * example because the phone is locked, the server ends the view, and the
+   * next question starts one that turns no dish. If the page repeated the
+   * permission, that view could turn the dish away from where somebody has
+   * moved it in the meantime. */
+  let tellMove = false
   /* the last answers, the newest last (they are replaced, never changed) */
   const answers = shallowRef<PidLive[]>([])
   /* the sections of the tables of the mux the page has, and of the streams
@@ -105,6 +112,7 @@ export function usePidLive(o: {
   }
 
   async function poll(uuid: string, id: number) {
+    const move = tellMove
     const asked = apiCall<PidLive>(API, {
       uuid,
       page,
@@ -114,12 +122,15 @@ export function usePidLive(o: {
       inside: 1,
       open: o.openStreams().join(','),
       igen: insideGen,
-      ...(mayMove.value ? { move: 1 } : {}),
+      ...(move ? { move: 1 } : {}),
     })
     asking = asked
     try {
       const a = await asked
       if (id !== run) return
+      if (move) tellMove = false
+      /* (not if the user has allowed it while this question was on its way) */
+      if (!tellMove) mayMove.value = a.move === true
       /* (another view than the one asked with: all its sections came) */
       if (typeof a.view === 'number' && a.view !== secView) {
         const first = secView < 0
@@ -190,7 +201,7 @@ export function usePidLive(o: {
     state.value = 'checking'
     failure.value = ''
     noTuner.value = false
-    mayMove.value = false
+    mayMove.value = tellMove = false
     /* (the stop of the view before goes first: it would end this one where
      * both are of the same mux) */
     if (stopping) {
@@ -216,9 +227,9 @@ export function usePidLive(o: {
    * shows that view. */
   function allowMove() {
     if (state.value === 'confirm' && shown) {
-      mayMove.value = true
+      mayMove.value = tellMove = true
       start(shown)
-    } else if (state.value === 'live' && liveUuid) mayMove.value = true
+    } else if (state.value === 'live' && liveUuid) mayMove.value = tellMove = true
   }
 
   return { state, failure, noTuner, mayMove, answers, sections, insideSecs, open, allowMove, stop }

@@ -296,7 +296,8 @@ api_mpegts_mux_scan
  * one would move a dish, else its statistics now - the first question
  * starts it, "stop" reports that the page leaves (the view ends with its last
  * page); "page": the name that the page gave itself, which tells the pages of a
- * view apart; "move": a dish may be turned for it */
+ * view apart; "move": a dish may be turned for it. The server remembers this as
+ * long as the page keeps asking, and "move" in the answer says so */
 static int
 api_mpegts_mux_pids
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )

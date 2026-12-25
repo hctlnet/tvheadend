@@ -980,6 +980,7 @@ pidlive_run ( pidlive_t *pl )
  * the last one. The view does not turn a dish (SUBSCRIPTION_NOMOVE: neither at
  * its start nor when it tries another way or tuner) unless a page sends move,
  * which means that the user has agreed, and only as long as that page stays.
+ * "move" in the answer tells the page whether it has this permission.
  * "dish_held" tells that the view does not run and that a tuner could take the
  * mux by turning a dish. The statistics since it
  * started (mpegts_pidstats_msg(), all PIDs) - the page takes the rates from
@@ -1046,6 +1047,10 @@ mpegts_pidlive_poll ( const char *uuid, const char *page, int stop, int move, in
     tvh_mutex_unlock(&mi->mi_output_lock);
 
   htsmsg_add_s64(m, "age", mono2ms(mclk() - pl->pl_started));
+  /* The page sends "move" only once. If it has been silent for too long, its
+   * permission is gone, and the page learns that here. */
+  pg = pidlive_page_find(pl, page);
+  htsmsg_add_bool(m, "move", pg != NULL && pg->move);
   htsmsg_add_bool(m, "running", htsmsg_get_s64_or_default(m, "packets", 0) > 0);
   if (mi) {
     mi->mi_display_name(mi, buf, sizeof(buf));
