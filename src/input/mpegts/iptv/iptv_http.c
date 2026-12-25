@@ -83,7 +83,10 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
    * sequence sync
    */
   if (!hp->hls_url2) {
-    seq = htsmsg_get_s64_or_default(m, "media-sequence", -1);
+    /* RFC 8216, section 4.3.3: a list of segments always has a target duration,
+     * and the numbers start at zero if there is no media sequence */
+    seq = htsmsg_get_s64_or_default(m, "targetduration", -1) >= 0 ? 0 : -1;
+    seq = htsmsg_get_s64_or_default(m, "media-sequence", seq);
     if (seq >= 0) {
       hp->hls_url2 = 1;
       hp->hls_m3u = m;
@@ -158,6 +161,8 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
           htsmsg_destroy(hp->hls_key);
           hp->hls_key = key;
           hp->hls_seq++;
+        } else {
+          htsmsg_destroy(key);
         }
         return (char *)s;
       }
@@ -364,42 +369,6 @@ iptv_http_reconnect ( http_client_t *hc, const char *url )
 }
 
 /*
- * Allocates a string with the absolute URL obtained by merging the absolute base and the relative URLs
- */
-static char *
-merge_absolute_and_relative_urls ( const char *absolute_url, const char *relative_url )
-{
-  const char *path, *end;
-  char *res;
-  size_t len;
-
-  /* the path is the part between the host and the query */
-  path = strstr(absolute_url, "://");
-  path = path ? path + 3 : absolute_url;
-  path += strcspn(path, "/?#");
-  end = path + strcspn(path, "?#");
-
-  /* http://test/ab/cd becomes http://test/ab/ */
-  while (end > path && end[-1] != '/')
-    end--;
-
-  /* http://test/ab/ becomes http://test/, and there is nothing above that */
-  while (strncmp(relative_url, "../", 3) == 0) {
-    relative_url += 3;
-    if (end > path + 1)
-      for (end--; end[-1] != '/'; end--);
-  }
-
-  len = end - absolute_url;
-  res = tvh_malloc(len + 1 + strlen(relative_url) + 1);
-  memcpy(res, absolute_url, len);
-  if (end == path)
-    res[len++] = '/';
-  strcpy(res + len, relative_url);
-  return res;
-}
-
-/*
  * Fetch the list again. The server may have closed the connection while we were
  * waiting.
  */
@@ -447,8 +416,8 @@ iptv_http_complete
   const char *s;
   char *url;
   htsmsg_t *m, *m2;
-  int r;
-  char * absolute_key_url = NULL;
+  int64_t seq;
+  int r, i;
 
   if (hp == NULL || hp->shutdown || hp->im == NULL)
     return 0;
@@ -476,6 +445,9 @@ url:
         tvherror(LS_IPTV, "m3u contents parsing failed");
       goto fin;
     }
+    /* An encrypted segment may be followed by a clear one (an advertisement) */
+    hp->hls_encrypted = 0;
+    hp->hls_aes128.tmp_len = 0;
     if (hp->hls_key) {
       s = htsmsg_get_str(hp->hls_key, "METHOD");
       if (s == NULL || strcmp(s, "AES-128")) {
@@ -491,17 +463,16 @@ url:
           goto end;
         }
         hex2bin(hp->hls_aes128.iv, sizeof(hp->hls_aes128.iv), s + 2);
+      } else {
+        /* RFC 8216, section 5.2: use the number of the segment */
+        seq = hp->hls_seq - 1;
+        for (i = AES_BLOCK_SIZE - 1; i >= AES_BLOCK_SIZE - 8; i--, seq >>= 8)
+          hp->hls_aes128.iv[i] = seq & 0xff;
       }
       s = htsmsg_get_str(hp->hls_key, "URI");
       if (s == NULL) {
         tvherror(LS_IPTV, "no URI in KEY attribute");
         goto end;
-      }
-      if (strncmp(s, "../", 3) == 0) {
-        tvhtrace(LS_IPTV, "KEY URI: relative URL detected (%s), rewriting it", s);
-        absolute_key_url = merge_absolute_and_relative_urls(url, s);
-        s = absolute_key_url;
-        tvhtrace(LS_IPTV, "new KEY URI: '%s'", s);
       }
       hp->hls_encrypted = 1;
       if (strcmp(hp->hls_key_url ?: "", s)) {
@@ -519,7 +490,6 @@ new_m3u:
     iptv_http_reconnect(hc, url);
 end:
     free(url);
-    free(absolute_key_url);
 fin:
     htsmsg_destroy(m);
   } else {
