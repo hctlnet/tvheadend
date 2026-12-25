@@ -337,7 +337,8 @@ struct linuxdvb_satconf
    */
   mtimer_t               ls_diseqc_timer;
   int                    ls_diseqc_idx;
-  int                    ls_diseqc_again;  /* a device asks to be called again after its wait */
+  int                    ls_diseqc_again;  /* a device asks to be called again after its wait
+                                              (LINUXDVB_AGAIN_...) */
   linuxdvb_satconf_ele_t *ls_diseqc_lse;   /* the element ls_diseqc_timer goes on with */
   mpegts_input_t        *ls_diseqc_fe;     /* the tuner the commands of that wait went
                                               through (ls_drive then, or ls_frontend):
@@ -392,7 +393,20 @@ struct linuxdvb_satconf
   pid_t                  ls_ext_pid;          /* its process (group), until it answered */
   uint32_t               ls_ext_cmd_position; /* started for this position */
   int64_t                ls_ext_started;      /* mclk() it started */
+  /* the arrival of the dish, which the external command confirms */
+  int                    ls_ext_check;        /* the command has sent the dish to the position that
+                                                 the satconf assumes, but has not confirmed its
+                                                 arrival yet; while a command runs: it only has to
+                                                 confirm the arrival */
+  int                    ls_ext_tells;        /* > 0: it has answered 0 (the dish is there) before;
+                                                 < 0: the number of arrivals at which it did not */
+  int                    ls_ext_waits;        /* how often the running tune has waited for the dish */
+  int                    ls_ext_left;         /* ... the seconds it was to wait the last time */
 };
+
+/* ls_diseqc_again: why a device wants to be called again */
+#define LINUXDVB_AGAIN_ANSWER  1  /* its command has not answered yet */
+#define LINUXDVB_AGAIN_ARRIVED 2  /* the dish has had the time it needs: is it there? */
 
 /*
  * Elementary satconf entry
@@ -662,13 +676,17 @@ void linuxdvb_lnb_polarizer_cancel ( linuxdvb_lnb_t *lnb );
 void linuxdvb_switch_destroy  ( linuxdvb_diseqc_t *ld );
 void linuxdvb_rotor_destroy   ( linuxdvb_diseqc_t *ld );
 int linuxdvb_rotor_positioned ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
+/* ... it should be there by now, but the external command has not confirmed it */
+int linuxdvb_rotor_unconfirmed ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
 /* the external rotor command of the satconf started for the position of
  * this rotor has not answered yet */
 int linuxdvb_rotor_extcmd_pending ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
 int linuxdvb_rotor_ext_where ( const char *cmd );
 int linuxdvb_rotor_ext_slot ( linuxdvb_diseqc_t *ld );
 void linuxdvb_rotor_ext_seen ( linuxdvb_satconf_t *ls, int slot );
-/* ... it is not waited for any more: where the dish stops is not known */
+/* ... it is no longer waited for, and it is not known where the dish stops
+ * (unless the command only had to confirm that the dish is where it should
+ * be) */
 void linuxdvb_rotor_extcmd_cancel ( linuxdvb_satconf_t *lsp );
 void linuxdvb_en50494_destroy ( linuxdvb_diseqc_t *ld );
 
@@ -709,6 +727,9 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_ele_create0
   (const char *uuid, htsmsg_t *conf, linuxdvb_satconf_t *ls);
 
 void linuxdvb_satconf_ele_destroy ( linuxdvb_satconf_ele_t *ls );
+
+/* from now on it is not known where the dish of the satconf stands */
+void linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls );
 
 htsmsg_t *linuxdvb_satconf_type_list ( void *o, const char *lang );
 
@@ -971,7 +992,9 @@ int linuxdvb_frontend_live_found
 typedef struct linuxdvb_blindscan_path {
   int rf_done;                 /* the RF input is reserved */
   int rf_tries;                /* ... was busy this often */
-  int started;                 /* the first commands went out */
+  int started;                 /* the first commands have been sent (for the
+                                  rotor: a wait that a stopped mux left has been
+                                  ended) */
   int idx;                     /* the DiSEqC device to go on with */
   int tries;                   /* ... called this often, its command has not answered */
 } linuxdvb_blindscan_path_t;
@@ -987,7 +1010,6 @@ void linuxdvb_satconf_blindscan_rotor_done ( linuxdvb_satconf_ele_t *lse );
 /* ... a live view leaves the dish where it stands (with global_lock): it
  * begins without the move, where the dish stands is not known from then on */
 void linuxdvb_satconf_blindscan_stay ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe );
-void linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls );
 /* the RF path of a satconf element for a frequency and polarisation (RF
  * input, DiSEqC switch or Unicable command, voltage, tone) as a tune sets it
  * up, without tuning: 0 with the frequency to give the demodulator (kHz) in

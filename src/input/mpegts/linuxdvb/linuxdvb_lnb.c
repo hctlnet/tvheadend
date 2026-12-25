@@ -428,7 +428,7 @@ linuxdvb_lnb_polarizer_tune
   if (lnb->lnb_pol_rd < 0 && linuxdvb_lnb_polarizer_start(lnb, lm))
     return 0;
   if ((wait = linuxdvb_lnb_polarizer_answer(lnb)) < 0) {
-    lsp->ls_diseqc_again = 1;
+    lsp->ls_diseqc_again = LINUXDVB_AGAIN_ANSWER;
     return 1;
   }
   return wait;
