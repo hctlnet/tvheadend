@@ -1610,14 +1610,68 @@ dvr_entry_clone(dvr_entry_t *de)
   return n == NULL ? de : n;
 }
 
+/* Deletes the worse of two recordings of a programme. This is done later, because
+ * the callers of dvr_entry_rerecord() still use the entry and may be iterating
+ * over a list that also contains the other one. */
+static void
+dvr_rerecord_delete_cb(void *aux)
+{
+  dvr_entry_cancel_delete(aux, 1);
+}
+
+static void
+dvr_rerecord_delete(dvr_entry_t *de)
+{
+  mtimer_arm_rel(&de->de_deferred_timer, dvr_rerecord_delete_cb, de, 0);
+}
+
+typedef struct dvr_rerecord_event {
+  const dvr_entry_t *de;
+  const char *variant;
+  time_t after;                         /* it must not start earlier */
+  const epg_variant_event_t *ev;        /* the first one that fits */
+} dvr_rerecord_event_t;
+
+static void
+dvr_rerecord_variant_event
+  (channel_t *ch, const char *variant, const epg_variant_event_t *ev, void *aux)
+{
+  dvr_rerecord_event_t *f = aux;
+  const time_t len = f->de->de_stop - f->de->de_start;
+
+  if (strcmp(variant, f->variant) || ev->start < f->after ||
+      (f->ev && f->ev->start <= ev->start) ||
+      labs((long)(ev->stop - ev->start - len)) > len / 5 ||
+      dvr_entry_title_cmp(f->de, ev->title) <= 0)
+    return;
+  f->ev = ev;
+}
+
+/* Finds the next showing of the programme among the events that only the
+ * regional variant of the entry has */
+static const epg_variant_event_t *
+dvr_rerecord_find_variant_event(const dvr_entry_t *de, time_t after)
+{
+  dvr_rerecord_event_t f = { .de = de, .after = after };
+
+  if (!dvr_entry_other_variant(de))
+    return NULL;
+  f.variant = channel_variant_resolve(de->de_channel, de->de_variant, NULL);
+  epg_variant_foreach(de->de_channel, dvr_rerecord_variant_event, &f);
+  return f.ev;
+}
+
 /**
- *
+ * Plans another recording of a programme if this one has too many errors. Returns
+ * 1 if the entry is such a repeated recording and has failed as well. It will be
+ * deleted, and its parent then tries the next showing.
  */
 static int
 dvr_entry_rerecord(dvr_entry_t *de)
 {
   uint32_t rerecord;
   epg_broadcast_t *e, *ev;
+  const epg_variant_event_t *vev;
   dvr_entry_t *de2;
   char buf[512];
   int64_t fsize1, fsize2;
@@ -1639,13 +1693,12 @@ dvr_entry_rerecord(dvr_entry_t *de)
       if (fsize1 / 5 < fsize2 / 6) {
         goto not_so_good;
       } else {
-        dvr_entry_cancel_delete(de2, 1);
+        dvr_rerecord_delete(de2);
       }
     } else if (de->de_sched_state == DVR_COMPLETED) {
       if (dvr_get_filesize(de, 0) < 0) {
 delete_me:
-        dvr_entry_cancel_delete(de, 0);
-        dvr_entry_rerecord(de2);
+        dvr_rerecord_delete(de);
         return 1;
       }
 not_so_good:
@@ -1681,22 +1734,41 @@ not_so_good:
   RB_FOREACH(ev, &de->de_channel->ch_epg_schedule, sched_link) {
     if (de->de_bcast == ev) continue;
     if (ev->start - pre - warm < gclk()) continue;
+    if (!dvr_entry_follows_schedule(de, ev->start)) continue;
     if (dvr_entry_fuzzy_match(de, ev, INT64_MAX))
       if (!e || e->start > ev->start)
         e = ev;
   }
+  vev = dvr_rerecord_find_variant_event(de, gclk() + pre + warm);
+  if (vev && e && e->start <= vev->start)
+    vev = NULL;
 
-  if (e == NULL)
+  if (e == NULL && vev == NULL)
     return 0;
 
-  dvr_entry_trace_time2(de, "start", e->start, "stop", e->stop,
+  dvr_entry_trace_time2(de, "start", vev ? vev->start : e->start,
+                        "stop", vev ? vev->stop : e->stop,
                         "rerecord event %s on %s",
-                        epg_broadcast_get_title(e, NULL),
-                        channel_get_name(e->channel, channel_blank_name));
+                        lang_str_get(vev ? vev->title : e->title, NULL),
+                        DVR_CH_NAME(de));
 
   snprintf(buf, sizeof(buf), _("Re-record%s%s"),
            de->de_comment ? ": " : "", de->de_comment ?: "");
   conf = htsmsg_create_map();
+  if (vev) {
+    e = NULL;
+    htsmsg_set_uuid(conf, "channel", &de->de_channel->ch_id.in_uuid);
+    htsmsg_add_u32(conf, "dvb_eid", vev->eid);
+    htsmsg_add_s64(conf, "start", vev->start);
+    htsmsg_add_s64(conf, "stop", vev->stop);
+    lang_str_serialize(vev->title, conf, "title");
+    if (vev->subtitle)
+      lang_str_serialize(vev->subtitle, conf, "subtitle");
+    if (vev->summary)
+      lang_str_serialize(vev->summary, conf, "summary");
+    if (vev->description ?: vev->summary)
+      lang_str_serialize(vev->description ?: vev->summary, conf, "description");
+  }
   htsmsg_add_uuid(conf, "config_name", &de->de_config->dvr_id.in_uuid);
   htsmsg_add_s64(conf, "start_extra", de->de_start_extra);
   htsmsg_add_s64(conf, "stop_extra", de->de_stop_extra);
