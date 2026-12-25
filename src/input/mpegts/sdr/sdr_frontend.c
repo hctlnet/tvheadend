@@ -470,8 +470,9 @@ sdr_frontend_start_mux
   sf->sf_o_gain   = sf->sf_auto_gain ? SDR_GAIN_AUTO : sf->sf_gain;
   sf->sf_o_ppm    = sf->sf_ppm;
   strlcpy(sf->sf_o_name, buf, sizeof(sf->sf_o_name));
-  /* below what the tuner reaches the converter samples the antenna itself */
-  sf->sf_o_direct = freq < SDR_DIRECT_BELOW ? (sf->sf_hf_input == 1 ? 1 : 2) : 0;
+  /* Below the range of the tuner, the converter samples the antenna directly,
+   * unless the stick shifts these frequencies up into that range. */
+  sf->sf_o_direct = freq < SDR_DIRECT_BELOW ? sf->sf_hf_input : 0;
   tvh_cond_signal(&sf->sf_work_cond, 0);
   tvh_mutex_unlock(&sf->sf_work_lock);
 
@@ -495,6 +496,7 @@ sdr_frontend_class_hf_input_list ( void *o, const char *lang )
   static const struct strtab tab[] = {
     { N_("Q"),  2 },
     { N_("I"),  1 },
+    { N_("Tuner (stick with an upconverter)"), 0 },
   };
   return strtab2htsmsg(tab, 1, lang);
 }
@@ -542,7 +544,9 @@ const idclass_t sdr_frontend_class =
       .desc     = N_("Long, medium and short wave are below what the tuner "
                      "of a stick reaches: the converter samples the antenna "
                      "directly, at one of its two inputs. Which one the "
-                     "antenna is at depends on the stick (most: Q)."),
+                     "antenna is at depends on the stick (most: Q). A stick "
+                     "with an upconverter, such as the RTL-SDR Blog V4, "
+                     "receives them through its tuner instead."),
       .off      = offsetof(sdr_frontend_t, sf_hf_input),
       .list     = sdr_frontend_class_hf_input_list,
       .def.i    = 2,
@@ -603,7 +607,8 @@ sdr_frontend_create ( sdr_device_t *sd, htsmsg_t *conf )
   sf = calloc(1, sizeof(*sf));
   sf->sf_device = sd;
   sf->sf_auto_gain = 1;
-  sf->sf_hf_input = 2;
+  /* (librtlsdr gives this name to the sticks with an upconverter) */
+  sf->sf_hf_input = !sd->sd_tcp && strstr(sd->sd_name, "RTLSDRBlog Blog V4") ? 0 : 2;
   /* (a failed create frees sf; it does not take the lock) */
   if (!mpegts_input_create0((mpegts_input_t *)sf, &sdr_frontend_class, uuid, conf))
     return NULL;

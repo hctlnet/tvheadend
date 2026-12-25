@@ -61,7 +61,8 @@ struct sdr_frontend
   int                    sf_auto_gain;  /* the gain is controlled (sdr_agc.c) ... */
   int                    sf_gain;       /* ... or it is this one, in tenths of a dB */
   int                    sf_ppm;        /* frequency correction of its crystal */
-  int                    sf_hf_input;   /* below SDR_DIRECT_BELOW: the input of the converter, 1 I, 2 Q */
+  int                    sf_hf_input;   /* below SDR_DIRECT_BELOW: the input of the converter, 1 I,
+                                           2 Q; 0: the tuner (a stick with an upconverter) */
 
   /*
    * Reception: one thread per frontend does everything with the radio - it
