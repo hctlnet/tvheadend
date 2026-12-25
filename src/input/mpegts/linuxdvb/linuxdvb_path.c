@@ -280,8 +280,9 @@ linuxdvb_path_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int wei
   return !path_prefers_other(mm, path, weight);
 }
 
-int
-linuxdvb_path_intended ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
+/* join: the subscription joins a tune of mm that runs on the tuner */
+static int
+path_intended ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int join )
 {
   int paths = path_of_frontend((linuxdvb_frontend_t *)mi, mm);
   int path, here;
@@ -294,7 +295,8 @@ linuxdvb_path_intended ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int we
     return (paths & (1 << MM_PATH_ROTOR)) ? MM_PATH_ROTOR : -1;
   /* (a mux tuned here already: the way it is tuned through - what joins it
    * takes that one) */
-  if (mm->mm_active && mm->mm_active->mmi_input == mi && mm->mm_path_tune > MM_PATH_NONE)
+  if (join && mm->mm_active && mm->mm_active->mmi_input == mi &&
+      mm->mm_path_tune > MM_PATH_NONE)
     return mm->mm_path_tune;
   if (paths != PATHS_BOTH)
     return paths == (1 << MM_PATH_FIXED) ? MM_PATH_FIXED : MM_PATH_ROTOR;
@@ -312,6 +314,52 @@ linuxdvb_path_intended ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int we
       return here;
   }
   return path;
+}
+
+int
+linuxdvb_path_intended ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
+{
+  return path_intended(mi, mm, flags, weight, 1);
+}
+
+/* whether the running tune of mm ends when the subscription starts it
+ * (mpegts_mux_instance_start) */
+static int
+path_tune_ends ( mpegts_mux_t *mm, int flags, int weight )
+{
+  return mm->mm_active != NULL &&
+         linuxdvb_path_join_ok(mm->mm_active->mmi_input, mm, flags, weight) <= 0 &&
+         mpegts_mux_tune_lighter(mm, weight);
+}
+
+int
+linuxdvb_path_next
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int *later )
+{
+  int path;
+
+  *later = 0;
+  if (!path_both(mm))
+    return MM_PATH_NONE;
+  path = path_intended(mi, mm, flags, weight, !path_tune_ends(mm, flags, weight));
+  if (path <= MM_PATH_NONE)
+    return MM_PATH_NONE;
+  *later = path != linuxdvb_path_default(mm);
+  return path;
+}
+
+int
+linuxdvb_path_of_start ( mpegts_mux_t *mm, int flags, int weight )
+{
+  if (!path_both(mm))
+    return MM_PATH_NONE;
+  if (mm->mm_active && mm->mm_path_tune > MM_PATH_NONE && !path_tune_ends(mm, flags, weight))
+    return mm->mm_path_tune;
+  if (flags & SUBSCRIPTION_PATH_FIXED)
+    return MM_PATH_FIXED;
+  if (flags & SUBSCRIPTION_PATH_ROTOR)
+    return MM_PATH_ROTOR;
+  return weight < SUBSCRIPTION_PRIO_MIN ? MM_PATH_FIXED : linuxdvb_path_default(mm);
 }
 
 int
@@ -368,13 +416,6 @@ linuxdvb_path_check
     return MI_IS_ENABLED_NEVER;
   *fallback = path == MM_PATH_ROTOR && linuxdvb_path_default(mm) != MM_PATH_ROTOR;
   return MI_IS_ENABLED_OK;
-}
-
-int
-linuxdvb_path_fixed_first ( mpegts_input_t *mi, mpegts_mux_t *mm )
-{
-  return linuxdvb_frontend_get_path(mi, mm) == MM_PATH_FIXED && path_both(mm) ?
-         LINUXDVB_FIXED_FIRST : 0;
 }
 
 void

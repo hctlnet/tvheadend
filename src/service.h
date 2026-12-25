@@ -70,11 +70,19 @@ typedef struct service_instance {
                          * the grace period has expired.
                          * The actual value is current time
                          */
-  time_t si_error_time;
+  int64_t si_error_time; /* When it failed (mono) */
   int si_weight;        /* Highest weight that holds this cand */
   int si_tuned_low;     /* Its mux runs already, but only for subscriptions
                          * below SUBSCRIPTION_PRIO_MIN (EPG, scans, muxes
                          * kept tuned) */
+  int si_way;           /* Some inputs can receive a mux in several ways:
+                         * through a fixed dish, or through one that a rotor
+                         * turns (MM_PATH_*). This is the way the input would
+                         * use now; 0 if there is only one. */
+  int si_way_later;     /* Another way is preferred for this mux */
+  int si_ways_failed;   /* The ways this instance has failed through
+                         * (1 << way) */
+  int si_ways_error;    /* The last error of these */
   int si_mark;          /* For mark & sweep */
 
   char si_source[128];
@@ -91,6 +99,15 @@ service_instance_t *service_instance_add(service_instance_list_t *sil,
                                          const char *source,
                                          int prio,
                                          int weight);
+
+/* Stores the way in which the input would receive the service now, and
+ * whether another one is preferred for its mux. An instance that has failed
+ * gets another chance if it has not been tried in this way yet, and it counts
+ * as failed again as soon as the way is one that it has failed through. */
+void service_instance_set_way(service_instance_t *si, int way, int later);
+
+/* Marks the instance as failed, in the way it was started */
+void service_instance_failed(service_instance_t *si, int error);
 
 void service_instance_destroy
   (service_instance_list_t *sil, service_instance_t *si);

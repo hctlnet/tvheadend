@@ -1166,7 +1166,7 @@ mpegts_service_enlist_raw
   ( service_t *t, tvh_input_t *ti, struct service_instance_list *sil,
     int flags, int weight )
 {
-  int p, w, r, low, added = 0, errcnt = 0;
+  int p, w, r, low, way, later, added = 0, errcnt = 0;
   mpegts_service_t      *s = (mpegts_service_t*)t;
   mpegts_input_t        *mi;
   mpegts_mux_t          *m = s->s_dvb_mux;
@@ -1220,6 +1220,10 @@ mpegts_service_enlist_raw
 
     si = service_instance_add(sil, t, mi->mi_instance, mi->mi_name, p, w);
     si->si_tuned_low = low;
+    later = 0;
+    way = mi->mi_tune_path ? mi->mi_tune_path(mi, mmi->mmi_mux, flags, weight, &later)
+                           : MM_PATH_NONE;
+    service_instance_set_way(si, way, later);
     added++;
   }
 

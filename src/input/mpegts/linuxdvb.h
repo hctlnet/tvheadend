@@ -39,6 +39,12 @@ int linuxdvb_path_of_network ( struct mpegts_network *mn );
  * as ng knows), else the fixed dish (MM_PATH_*); MM_PATH_NONE for a network
  * with one way */
 int linuxdvb_path_scan ( struct mpegts_mux *mm );
+/* The way in which the mux will be received when a subscription starts it,
+ * whichever tuner is used. This is the way of the running tune, unless that
+ * tune ends for the subscription. Otherwise it is the one the subscription asks
+ * for, or else the one chosen for the mux. MM_PATH_NONE for a network with only
+ * one way */
+int linuxdvb_path_of_start ( struct mpegts_mux *mm, int flags, int weight );
 /* before such a scan: where the dish stands now is asked of the external
  * rotor command ("where"; nothing to ask without one). The global lock is
  * let go meanwhile: the network by its uuid, the caller finds it again */

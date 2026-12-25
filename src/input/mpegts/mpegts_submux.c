@@ -1966,21 +1966,48 @@ const idclass_t mpegts_submux_input_class =
   }
 };
 
-/* A sub-mux runs on the tune of its transponder. A subscription that asks
- * for a way does not join it while the transponder is tuned through the
- * other one (mi_join_ok: -1), as it would not join the transponder */
+/* the transponder of a sub-mux: the mux at the top, which a tuner tunes */
+static mpegts_mux_t *
+submux_transponder ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *parent;
+
+  while (mpegts_mux_is_submux(mm) && (parent = mpegts_submux_parent(mm)) != NULL)
+    mm = parent;
+  return mm;
+}
+
+/* A sub-mux runs on the tune of its transponder, so a subscription joins it
+ * under the same conditions as the transponder itself (mi_join_ok): not at
+ * all if it asks for the other way (-1), and not while the other way is
+ * better and free (0). In the latter case the sub-mux only ends if nothing
+ * but background work holds the transponder; otherwise the subscription
+ * joins it as it is (mpegts_mux_instance_start) */
 static int
 submux_input_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
-  mpegts_mux_t *top = mm, *parent;
+  mpegts_mux_t *top = submux_transponder(mm);
   mpegts_input_t *ti;
 
-  while (mpegts_mux_is_submux(top) && (parent = mpegts_submux_parent(top)) != NULL)
-    top = parent;
   if (top == mm || top->mm_active == NULL || (ti = top->mm_active->mmi_input) == NULL ||
       ti->mi_join_ok == NULL)
     return 1;
-  return ti->mi_join_ok(ti, top, flags, weight) < 0 ? -1 : 1;
+  return ti->mi_join_ok(ti, top, flags, weight);
+}
+
+/* the way in which the transponder will be received: a sub-mux that failed
+ * in one way is tried again in the other one, just as the transponder is */
+static int
+submux_input_tune_path
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int *later )
+{
+  *later = 0;
+#if ENABLE_LINUXDVB
+  mpegts_mux_t *top = submux_transponder(mm);
+  if (top != mm)
+    return linuxdvb_path_of_start(top, flags, weight);
+#endif
+  return MM_PATH_NONE;
 }
 
 static int
@@ -2290,6 +2317,7 @@ mpegts_submux_init ( void )
   mi->mi_enabled      = 1;
   mi->mi_is_enabled   = submux_input_is_enabled;
   mi->mi_join_ok      = submux_input_join_ok;
+  mi->mi_tune_path    = submux_input_tune_path;
   mi->mi_get_weight   = submux_input_get_weight;
   mi->mi_get_priority = submux_input_get_priority;
   mi->mi_warm_mux     = submux_input_warm_mux;

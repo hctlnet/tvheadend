@@ -767,7 +767,6 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
 /* seconds without a lock after which a tune that had one counts as failed
  * when it ends. A client leaves some 5 to 10 seconds after the data stopped */
 #define LINUXDVB_LOST_LOCK    3
-#define LINUXDVB_FIXED_FIRST  100   /* priority the fixed way has before the rotor */
 /* the rotor is free for standing in: what uses its RF input or its tuner
  * at another mux weighs less (background work: keep, idle and scheduled
  * scans, EPG grabs, muxes kept warm) */
@@ -813,8 +812,11 @@ int linuxdvb_path_check
  * asks for the way of the tune or never moves a dish (0). One that asks
  * for the other way never joins (-1) */
 int linuxdvb_path_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight );
-/* the priority a tuner has for a mux by its way */
-int linuxdvb_path_fixed_first ( mpegts_input_t *mi, mpegts_mux_t *mm );
+/* the way in which this tuner would receive mm for a subscription, if both ways
+ * reach the position of mm (mi_tune_path). *later is set if the other one is
+ * preferred. A tuner of the preferred way goes first */
+int linuxdvb_path_next
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int *later );
 /* a tune through the way ended before the demodulator could look for the
  * carrier: the rotor did not turn, a DiSEqC command failed or the RF input
  * stayed busy. The way counts as failed for a while, as after a tune without

@@ -461,8 +461,7 @@ subscription_reschedule(void)
 
       subscription_unlink_service0(s, SM_CODE_BAD_SOURCE, SUBSCRIPTION_RESCHED_BAD);
 
-      si->si_error = s->ths_testing_error;
-      time(&si->si_error_time);
+      service_instance_failed(si, s->ths_testing_error);
 
       if (!s->ths_channel)
         s->ths_service = si->si_s;
@@ -470,16 +469,17 @@ subscription_reschedule(void)
       s->ths_last_error = 0;
     }
 
-    error = s->ths_testing_error;
+    error = 0;
     si = subscription_start_instance(s, &error);
     s->ths_current_instance = si;
 
     if(si == NULL) {
-      /* After a tuning failure, the remaining instances are tried without
+      /* After a failed start, the remaining instances are tried without
        * delay. Once all of them have failed, the client must be told. */
-      more = error == SM_CODE_TUNING_FAILED &&
+      more = (error == SM_CODE_TUNING_FAILED || error == SM_CODE_NO_FREE_ADAPTER) &&
              service_instance_usable(&s->ths_instances, s->ths_weight);
       again |= more;
+      error = MAX(error, s->ths_testing_error);
       if (s->ths_last_error != error ||
           s->ths_last_find + sec2mono(2) >= mclk() ||
           more) {

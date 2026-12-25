@@ -546,6 +546,40 @@ service_instance_usable(const service_instance_list_t *sil, int weight)
   return 0;
 }
 
+/* An instance that has failed is remembered for this many seconds while its
+ * input is not available */
+#define SERVICE_INSTANCE_FAILED_KEEP 600
+
+/**
+ * If the profile says so and there is more than one service to choose from, a
+ * service that has failed is given up as a whole: it is not tried on another
+ * tuner, nor in another way on the same one.
+ */
+static void
+service_instances_give_up(service_instance_list_t *sil, int flags)
+{
+  service_instance_t *si, *next;
+
+  if ((flags & SUBSCRIPTION_SWSERVICE) == 0)
+    return;
+  TAILQ_FOREACH(si, sil, si_link) {
+    next = TAILQ_NEXT(si, si_link);
+    if (next && next->si_s != si->si_s)
+      break;
+  }
+  if (si == NULL)
+    return;
+  TAILQ_FOREACH(si, sil, si_link) {
+    if (!si->si_error)
+      continue;
+    TAILQ_FOREACH(next, sil, si_link)
+      if (next->si_s == si->si_s) {
+        next->si_error = next->si_ways_error = MAX(next->si_error, si->si_error);
+        next->si_ways_failed = ~0;
+      }
+  }
+}
+
 /**
  * Main entry point for starting a service based on a channel
  */
@@ -563,25 +597,17 @@ service_find_instance
 
   lock_assert(&global_lock);
 
-  /* Build list */
-  r = 0;
-  if (flags & SUBSCRIPTION_SWSERVICE) {
-    TAILQ_FOREACH(si, sil, si_link) {
-      next = TAILQ_NEXT(si, si_link);
-      if (next && next->si_s != si->si_s) {
-        r++;
-        break;
-      }
-    }
+  /* Build list. What is still marked has failed, and its input was not
+   * available for the last search. */
+  for (si = TAILQ_FIRST(sil); si != NULL; si = next) {
+    next = TAILQ_NEXT(si, si_link);
+    if (si->si_mark &&
+        mclk() - si->si_error_time > sec2mono(SERVICE_INSTANCE_FAILED_KEEP))
+      service_instance_destroy(sil, si);
+    else
+      si->si_mark = 1;
   }
-  TAILQ_FOREACH(si, sil, si_link) {
-    si->si_mark = 1;
-    if (r && (flags & SUBSCRIPTION_SWSERVICE) != 0) {
-      TAILQ_FOREACH(next, sil, si_link)
-        if (next != si && si->si_s == next->si_s && si->si_error)
-          next->si_error = MAX(next->si_error, si->si_error);
-    }
-  }
+  service_instances_give_up(sil, flags);
 
   r = 0;
   if (ch) {
@@ -701,12 +727,16 @@ enlist:
     r = s->s_enlist(s, ti, sil, flags, weight);
   }
 
-  /* Clean */
+  /* Clean. An instance that has failed is kept: its input may be available
+   * again for the next search, and it would be tried once more then. */
   for(si = TAILQ_FIRST(sil); si != NULL; si = next) {
     next = TAILQ_NEXT(si, si_link);
-    if(si->si_mark)
+    if(si->si_mark && !si->si_error)
       service_instance_destroy(sil, si);
   }
+
+  /* (an instance may have become available only now) */
+  service_instances_give_up(sil, flags);
 
   /* Error handling */
   if (r) {
@@ -801,6 +831,22 @@ enlist:
     si = next;
   }
 
+  /* The mux can be received in several ways, and another one is preferred
+   * to that of the chosen instance: take the instance of the preferred way if
+   * it costs the same. This only decides between instances of the same
+   * service. Which service of a channel goes first is up to the priorities
+   * the user has set. The list is sorted by priority, so the last match is
+   * the best one. */
+  if (si && si->si_weight >= 0 && si->si_way_later) {
+    service_instance_t *best = NULL;
+    TAILQ_FOREACH(next, sil, si_link)
+      if (next->si_s == si->si_s && next->si_way > 0 && !next->si_way_later &&
+          next->si_error == 0 && next->si_weight == si->si_weight)
+        best = next;
+    if (best)
+      si = best;
+  }
+
   /* Failed: if every instance has been tried, report what went wrong with
    * them. Otherwise the remaining ones are busy. */
   if(si == NULL) {
@@ -823,7 +869,7 @@ enlist:
     tvhtrace(LS_SERVICE, "tuning failed");
     /* what the instance needs is busy (the tuner of the parent of a
      * sub-mux): it may be free later, as a tuner may */
-    si->si_error = r == SM_CODE_NO_FREE_ADAPTER ? r : SM_CODE_TUNING_FAILED;
+    service_instance_failed(si, r == SM_CODE_NO_FREE_ADAPTER ? r : SM_CODE_TUNING_FAILED);
     if (*error < si->si_error)
       *error = si->si_error;
     si = NULL;
@@ -1814,6 +1860,35 @@ service_instance_add(service_instance_list_t *sil,
   strlcpy(si->si_source, source ?: "<unknown>", sizeof(si->si_source));
   TAILQ_INSERT_SORTED(sil, si, si_link, si_cmp);
   return si;
+}
+
+/**
+ *
+ */
+void
+service_instance_set_way(service_instance_t *si, int way, int later)
+{
+  if (way > 0 && (si->si_ways_failed & (1 << way))) {
+    si->si_error = si->si_ways_error;
+  } else if (way > 0 && si->si_error) {
+    tvhdebug(LS_SERVICE, "%d: %s si %p %s has failed in one way (%s), trying another one",
+             si->si_instance, si->si_s->s_nicename, si, si->si_source,
+             streaming_code2txt(si->si_error));
+    si->si_error = 0;
+  }
+  si->si_way = way;
+  si->si_way_later = later;
+}
+
+/**
+ *
+ */
+void
+service_instance_failed(service_instance_t *si, int error)
+{
+  si->si_error = si->si_ways_error = error;
+  si->si_error_time = mclk();
+  si->si_ways_failed |= 1 << si->si_way;
 }
 
 /**

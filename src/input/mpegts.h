@@ -1030,6 +1030,11 @@ struct mpegts_input
   int  (*mi_get_priority)   (mpegts_input_t*, mpegts_mux_t *mm, int flags);
   /* optional: the way the input receives the mux (MM_PATH_*) */
   int  (*mi_get_path)       (mpegts_input_t*, mpegts_mux_t *mm);
+  /* optional: the way the input would use to start the mux for such a
+   * subscription, if the mux can be received in several ways, else
+   * MM_PATH_NONE. *later is set if another way is preferred for the mux */
+  int  (*mi_tune_path)      (mpegts_input_t*, mpegts_mux_t *mm, int flags, int weight,
+                             int *later);
   /* optional: whether a subscription of the weight joins the tune of the
    * mux the input runs. 0: it would rather take the instance chosen for
    * it - the way of that tune failed for it; < 0: it must not join - it

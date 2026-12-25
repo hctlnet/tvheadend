@@ -822,8 +822,6 @@ linuxdvb_frontend_get_priority ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags
   int r = mpegts_input_get_priority(mi, mm, flags);
   if (ls)
     r += linuxdvb_satconf_get_priority(ls, mm);
-  if (mm)
-    r += linuxdvb_path_fixed_first(mi, mm);
   return r;
 }
 
@@ -4608,6 +4606,7 @@ linuxdvb_frontend_create
   lfe->mi_get_weight   = linuxdvb_frontend_get_weight;
   lfe->mi_get_priority = linuxdvb_frontend_get_priority;
   lfe->mi_get_path     = linuxdvb_frontend_get_path;
+  lfe->mi_tune_path    = linuxdvb_path_next;
   lfe->mi_join_ok      = linuxdvb_path_join_ok;
   lfe->mi_get_grace    = linuxdvb_frontend_get_grace;
   lfe->mi_get_grace_locked = linuxdvb_frontend_get_grace_locked;
