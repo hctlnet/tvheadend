@@ -170,7 +170,7 @@ epg_variant_event_store
 {
   epg_variant_t *v;
   epg_variant_event_t *ev, *old;
-  int changed = 0;
+  int changed = 0, full;
 
   lock_assert(&global_lock);
 
@@ -193,6 +193,15 @@ epg_variant_event_store
     ev = old;
   } else {
     changed = 1;
+    /* A full schedule keeps the earlier programmes, like that of a channel. */
+    if (v->events.entries > EPG_MAX_BROADCASTS) {
+      epg_channel_warn_full(ch);
+      old = RB_LAST(&v->events);
+      full = old == ev;
+      epg_variant_event_destroy(v, old);
+      if (full)
+        return;
+    }
   }
   if (ev->stop != src->stop) {
     ev->stop = src->stop;

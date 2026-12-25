@@ -74,6 +74,7 @@ typedef struct channel
   gtimer_t              ch_epg_timer_head;
   gtimer_t              ch_epg_timer_current;
   uint32_t              ch_epg_limit;
+  tvhlog_limit_t        ch_epg_full_log;           /* epg_channel_warn_full() */
 
   /* Regional variants (channel_variants.c, epg_variants.c) */
   char                 *ch_variant;                /* the default, as set */

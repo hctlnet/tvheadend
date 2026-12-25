@@ -100,6 +100,13 @@ int epg_genre_list_contains
 /* List all available genres */
 htsmsg_t *epg_genres_list_all ( int major_only, int major_prefix, const char *lang );
 
+/*
+ * The maximum number of programmes in the schedule of a channel, which is about
+ * two weeks of programmes that last two minutes each. Without this limit, the
+ * broadcast alone would determine the number.
+ */
+#define EPG_MAX_BROADCASTS 10000
+
 /* ************************************************************************
  * Generic Object
  * ***********************************************************************/
@@ -507,6 +514,9 @@ void epg_broadcast_images_register ( void );
  * ***********************************************************************/
 
 int epg_channel_ignore_broadcast( struct channel *ch, time_t start );
+
+/* Log that a schedule of the channel exceeds EPG_MAX_BROADCASTS */
+void epg_channel_warn_full( struct channel *ch );
 /* Unlink */
 void epg_channel_unlink ( struct channel *ch );
 
