@@ -1524,8 +1524,8 @@ mpegts_mux_bouquet_rescan ( const char *src, const char *extra )
   mpegts_network_t *mn;
   mpegts_mux_t *mm;
   ssize_t l;
-  const idclass_t *ic;
-  uint32_t freq;
+  const idclass_t *ic = NULL;
+  uint32_t freq, tsid, nbid;
   int satpos;
 #endif
 
@@ -1533,7 +1533,6 @@ mpegts_mux_bouquet_rescan ( const char *src, const char *extra )
     return;
 #if ENABLE_MPEGTS_DVB
   if ((l = startswith(src, "dvb-bouquet://dvbs,")) > 0) {
-    uint32_t tsid, nbid;
     src += l;
     if ((satpos = dvb_sat_position_from_str(src)) == INT_MAX)
       return;
@@ -1549,19 +1548,13 @@ mpegts_mux_bouquet_rescan ( const char *src, const char *extra )
           mpegts_mux_scan_state_set(mm, MM_SCAN_STATE_PEND);
     return;
   }
-  if ((l = startswith(src, "dvb-bouquet://dvbt,")) > 0) {
-    uint32_t tsid, nbid;
-    if (sscanf(src, "%x,%x", &tsid, &nbid) != 2)
-      return;
+  if ((l = startswith(src, "dvb-bouquet://dvbt,")) > 0)
     ic = &dvb_mux_dvbt_class;
-    goto tsid_lookup;
-  }
-  if ((l = startswith(src, "dvb-bouquet://dvbc,")) > 0) {
-    uint32_t tsid, nbid;
-    if (sscanf(src, "%x,%x", &tsid, &nbid) != 2)
-      return;
+  else if ((l = startswith(src, "dvb-bouquet://dvbc,")) > 0)
     ic = &dvb_mux_dvbc_class;
-tsid_lookup:
+  if (ic) {
+    if (sscanf(src + l, "%x,%x", &tsid, &nbid) != 2)
+      return;
     LIST_FOREACH(mn, &mpegts_network_all, mn_global_link)
       LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link)
         if (idnode_is_instance(&mm->mm_id, ic) &&
