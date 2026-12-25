@@ -2026,6 +2026,25 @@ static int _dvr_duplicate_unique_match(dvr_entry_t *de1, dvr_entry_t *de2, void 
   return NOT_DUP;
 }
 
+/* Does the entry record a programme that only its own regional variant shows? Such
+ * an entry has the ID of that event, but no event of the schedule. It keeps the ID
+ * after the recording. */
+static int
+dvr_entry_regional(const dvr_entry_t *de)
+{
+  return de->de_bcast == NULL && de->de_dvb_eid && dvr_entry_other_variant(de);
+}
+
+/* Do the entries record different regional programmes of the same channel? These
+ * may have the same title. */
+static int
+dvr_entry_differs_by_variant(const dvr_entry_t *de, const dvr_entry_t *de2)
+{
+  return de->de_channel && de->de_channel == de2->de_channel &&
+         !channel_variant_same(de->de_channel, de->de_variant, de2->de_variant) &&
+         (dvr_entry_regional(de) || dvr_entry_regional(de2));
+}
+
 /**
  *
  */
@@ -2130,6 +2149,9 @@ static dvr_entry_t *_dvr_duplicate_event(dvr_entry_t *de)
       // if we are going on to check CRIDs, ignore any title mismatch
       // otherwise if titles are not defined or do not match, don't dedup
       if (record != DVR_AUTOREC_RECORD_UNIQUE && lang_str_compare(de->de_title, de2->de_title))
+        continue;
+
+      if (dvr_entry_differs_by_variant(de, de2))
         continue;
 
       if (match(de, de2, &aux)) {
