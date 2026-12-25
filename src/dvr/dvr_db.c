@@ -761,6 +761,10 @@ dvr_entry_retention_timer(dvr_entry_t *de)
   uint32_t retention = dvr_entry_get_retention_days(de);
   int save;
 
+  /* Until the recording is over, de_timer is for its start or its end. */
+  if (de->de_sched_state == DVR_SCHEDULED || de->de_sched_state == DVR_RECORDING)
+    return;
+
   if ((removal > 0 || retention == 0) && removal < DVR_REM_SPACE && dvr_get_filesize(de, 0) > 0) {
     stop = time_t_out_of_range((int64_t)de->de_stop + removal * (int64_t)86400);
     if (stop > gclk()) {
