@@ -135,6 +135,7 @@ struct mpegts_probe {
   char                 pr_name[256];  /* of the mux at the start, for the thread */
   decap_kind_t         pr_kind;
   int                  pr_apply;      /* make the sub-muxes of what is found */
+  int                  pr_result;     /* it decides the scan result of the mux (probe_result) */
   int                  pr_held;       /* it holds the mux for its sub-muxes (probe_hold) */
   int                  pr_queued;     /* sub-muxes it put in the scan queue */
   int                  pr_scan_weight; /* and scan them so */
@@ -1557,7 +1558,7 @@ probe_end ( mpegts_probe_t *pr, const char *why )
      * one found stays, the frames on trial wait for the next one
      * (probe_frames_verdict), the mux gets no result of its own. A
      * blindscan that waits hears what the scan had */
-    if (pr->pr_apply) {
+    if (pr->pr_result) {
       probe_result(pr, -1);
       mpegts_network_scan_blind_probed(mm, -1);
     } else
@@ -1574,19 +1575,19 @@ probe_end ( mpegts_probe_t *pr, const char *why )
     mm->mm_probe_finds = probe_finds_msg(pr);
     mm->mm_probe_fresh = 1;
     idnode_changed(&mm->mm_id);
-    if (pr->pr_apply) {
-      /* (nothing is made of a mux disabled or ignored meanwhile, as it gets
-       * no result: probe_result()) */
-      if (mm->mm_enabled == MM_ENABLE) {
-        probe_apply(pr);
-        probe_drop_services(pr);
-      }
+    /* (nothing is made of a mux disabled or ignored meanwhile, as it gets
+     * no result: probe_result()) */
+    if (pr->pr_apply && mm->mm_enabled == MM_ENABLE) {
+      probe_apply(pr);
+      probe_drop_services(pr);
+    }
+    if (pr->pr_result) {
       probe_result(pr, pr->pr_nfinds);
       /* a blindscan that waits for what the tune found */
       mpegts_network_scan_blind_probed(mm, pr->pr_nfinds);
-    }
-    else
+    } else {
       mm->mm_probe_scan_fail = 0;
+    }
   }
   probe_hold_drop(pr);
   probe_free(pr);
@@ -1880,6 +1881,16 @@ probe_timer_cb ( void *aux )
   mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));
 }
 
+/* A transponder that is tuned for its BBFrames, for good or on trial. It has no
+ * tables, so only its probe can tell whether it is received. This also applies
+ * to a network that does not look for sub-muxes, where nothing is made of the
+ * finds */
+static int
+probe_of_frames ( mpegts_mux_t *mm )
+{
+  return idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) && ((dvb_mux_t *)mm)->lm_frames != 0;
+}
+
 /* a probe of a mux: 0 started (or already running), else why not */
 int
 mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
@@ -1897,6 +1908,7 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
   strlcpy(pr->pr_name, mm->mm_nicename ?: "", sizeof(pr->pr_name));
   pr->pr_kind = mpegts_decap_mux_kind(mm);
   pr->pr_apply = apply;
+  pr->pr_result = apply || (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE && probe_of_frames(mm));
   pr->pr_pmt_find = apply && mm->mm_network->mn_pmt_find;
   /* the sub-muxes are scanned as the mux is, or by hand */
   if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE) {
@@ -1970,11 +1982,12 @@ mpegts_probe_stop ( mpegts_mux_t *mm )
   mpegts_network_scan_blind_probed(mm, -1);
 }
 
-/* whether a probe looks at a mux alongside its scan (and makes its sub-muxes) */
+/* whether a probe looks at a mux alongside its scan (and has a say in the
+ * result) */
 int
 mpegts_probe_scanning ( mpegts_mux_t *mm )
 {
-  return mm->mm_probe != NULL && mm->mm_probe->pr_apply;
+  return mm->mm_probe != NULL && mm->mm_probe->pr_result;
 }
 
 /*
@@ -1990,8 +2003,9 @@ probe_scan_cb ( void *aux )
   mm->mm_probe_scan_pending = 0;
   if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
     return;
-  /* (where the network finds no sub-muxes only for the verdict on its
-   * frames: nothing is made) */
+  /* (if the network does not look for sub-muxes, only a transponder that is
+   * tuned for its BBFrames is probed. That gives its scan a result and shows
+   * whether it has BBFrames at all, but nothing is made of the finds) */
   if (mpegts_probe_start(mm, mm->mm_scan_weight, mm->mm_network->mn_submux_find) !=
       SM_CODE_NO_FREE_ADAPTER)
     return;
@@ -2026,7 +2040,7 @@ probe_has_stages ( decap_kind_t kind )
 void
 mpegts_probe_scan ( mpegts_mux_t *mm )
 {
-  if ((!mm->mm_network->mn_submux_find && !probe_frames_on_trial(mm)) ||
+  if ((!mm->mm_network->mn_submux_find && !probe_of_frames(mm)) ||
       mm->mm_probe || mm->mm_probe_scan_pending)
     return;
   /* (a probe with no stage would only hold the input; one of frames on
@@ -2070,6 +2084,12 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
     return 0;
   if ((lm->lm_matype & 0x20) &&
       ((lm->lm_matype >> 6) == 3 || result != MM_SCAN_FAIL))
+    return 0;
+  /* In a network that does not look for sub-muxes, nothing is made of the input
+   * streams. A transponder whose TS is or was readable stays tuned for it,
+   * because its services would get nothing any more otherwise */
+  if (!mm->mm_network->mn_submux_find &&
+      (result != MM_SCAN_FAIL || LIST_FIRST(&mm->mm_services) != NULL))
     return 0;
   /* a client reads its TS (SAT>IP, a stream of the whole mux): it would get
    * none from the frames */
