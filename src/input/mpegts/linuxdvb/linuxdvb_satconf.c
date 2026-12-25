@@ -1853,6 +1853,25 @@ linuxdvb_satconf_tune_failed ( linuxdvb_satconf_t *ls, int oneshot )
     mpegts_mux_tune_failed(mm);
 }
 
+/* A tuner has set its RF path up after a wait, usually for the dish. Tuners
+ * that share the RF input could not join it until now. The scan queue of the
+ * network is told, as it would only learn of it when the first scan ends, and
+ * the other tuners would stand still until then */
+static void
+linuxdvb_satconf_setup_done ( linuxdvb_satconf_t *ls )
+{
+  const linuxdvb_frontend_t *lfe = (linuxdvb_frontend_t *)(ls->ls_drive ?: ls->ls_frontend);
+  linuxdvb_frontend_t *lfe2;
+
+  if (ls->ls_mmi == NULL || lfe->lfe_in_setup)
+    return;
+  /* (a slave that tuned at the start: its time to find a signal begins now) */
+  lfe2 = (linuxdvb_frontend_t *)ls->ls_mmi->mmi_input;
+  if (lfe2 != lfe && lfe2->lfe_tune_start > 0)
+    lfe2->lfe_tune_start = mclk();
+  mpegts_network_scan_soon(ls->ls_mmi->mmi_mux->mm_network, 0);
+}
+
 static void
 linuxdvb_satconf_ele_tune_cb ( void *o )
 {
@@ -1860,6 +1879,8 @@ linuxdvb_satconf_ele_tune_cb ( void *o )
 
   if (linuxdvb_satconf_ele_tune(lse))
     linuxdvb_satconf_tune_failed(lse->lse_parent, 1);
+  else
+    linuxdvb_satconf_setup_done(lse->lse_parent);
 }
 
 #if ENABLE_LINUXDVB_NEUMO
@@ -1876,6 +1897,8 @@ linuxdvb_satconf_rf_retry_cb ( void *o )
   lse = ls->ls_mmi_lse ?: linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux, MM_PATH_NONE);
   if (lse == NULL || linuxdvb_satconf_ele_tune(lse))
     linuxdvb_satconf_tune_failed(ls, 1);
+  else
+    linuxdvb_satconf_setup_done(ls);
 }
 #endif
 

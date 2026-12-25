@@ -153,6 +153,8 @@ struct mpegts_probe {
   probe_node_t        *pr_root;
   mtimer_t             pr_timer;
   int64_t              pr_start;
+  int64_t              pr_waits;      /* when its mux was tuned and the wait for data began */
+  int                  pr_dead;       /* the scan has ended, as the mux has no signal */
   /* with pr_lock: what the thread found and got, for the timer */
   tvh_mutex_t          pr_lock;
   int64_t              pr_first_data; /* mono, 0 none yet */
@@ -1862,8 +1864,12 @@ probe_timer_cb ( void *aux )
     return;
   }
   if (first == 0) {
-    if (now - pr->pr_start >= sec2mono(PROBE_TIME_NODATA)) {
-      probe_end(pr, "no data");
+    /* (the dish may be on its way for a minute. Nothing can come before the
+     * mux is tuned, so the time does not count) */
+    if (mpegts_mux_tune_waits(pr->pr_mm))
+      pr->pr_waits = now;
+    if (pr->pr_dead || now - pr->pr_waits >= sec2mono(PROBE_TIME_NODATA)) {
+      probe_end(pr, pr->pr_dead ? "no lock" : "no data");
       return;
     }
     mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));
@@ -1924,7 +1930,7 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
    * other way - a tune of the fixed dish after one of the rotor, or the
    * reverse */
   pr->pr_path_flags = mpegts_mux_path_tuned_flags(mm);
-  pr->pr_start = mclk();
+  pr->pr_start = pr->pr_waits = mclk();
   tvh_mutex_init(&pr->pr_lock, NULL);
   streaming_queue_init_ctrl(&pr->pr_sq, 0, PROBE_QUEUE_SIZE);
 
@@ -2291,9 +2297,14 @@ mpegts_probe_scan_result ( mpegts_mux_t *mm, int result )
   if (result != MM_SCAN_FAIL)
     return result;
   if (mpegts_probe_scanning(mm)) {
-    /* (it keeps looking: a narrow carrier may lock only after the scan
-     * gave up - the probe waits for data longer) */
+    /* (it keeps looking: the first data may come only after the scan gave
+     * up, so the probe waits longer. That does not apply if the tuner found
+     * no signal: the probe would only hold it, and then try the others) */
     mm->mm_probe_scan_fail = 1;
+    if (mpegts_mux_tune_dead(mm)) {
+      mm->mm_probe->pr_dead = 1;
+      mtimer_arm_rel(&mm->mm_probe->pr_timer, probe_timer_cb, mm->mm_probe, 0);
+    }
     return MM_SCAN_NONE;
   }
   return probe_found_any(mm) ? MM_SCAN_OK : result;
