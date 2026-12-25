@@ -764,6 +764,7 @@ epg_variant_renamed
     v[i]->name = tvh_strdup(to[i]);
   }
   free(v);
+  epg_variant_settle(ch);       /* (notifies the clients) */
 }
 
 /* **************************************************************************

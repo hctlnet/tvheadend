@@ -25,6 +25,7 @@
 #include "htsp_server.h"
 #include "input.h"
 #include "dvr/dvr.h"
+#include "subscriptions.h"
 
 /* **************************************************************************
  * Names
@@ -298,8 +299,6 @@ channel_variant_renamed
 
   if (count == 0)
     return 0;
-  epg_variant_renamed(ch, from, to, count);
-  dvr_variant_renamed(ch, from, to, count);
   /* (the same variant is in use: no change of the default) */
   if ((s = channel_variant_renamed_to(ch->ch_variant_active, from, to, count))) {
     free(ch->ch_variant_active);
@@ -310,6 +309,10 @@ channel_variant_renamed
     ch->ch_variant = tvh_strdup(s);
     r = 1;
   }
+  /* They compare names with the default variant, so that one is renamed first. */
+  epg_variant_renamed(ch, from, to, count);
+  dvr_variant_renamed(ch, from, to, count);
+  subscription_variant_renamed(ch, from, to, count);
   return r;
 }
 
@@ -934,26 +937,39 @@ variant_apply_name_kept
   return 0;
 }
 
+/* Was the service in the channel before? The target channel has all of them by
+ * now, while no other channel has gained any. */
+static int
+variant_apply_was_in
+  (const variant_apply_service_t *svc, const channel_t *ch, int target)
+{
+  return target ? svc->here : variant_service_in(svc->s, ch);
+}
+
 /* The variants of the channel whose services all got one other name: that
  * one is its new name. All names are set before, so two that change places
- * are two renames and no state in between */
-static void
-variant_apply_renames(variant_apply_t *a, channel_t *ch)
+ * are two renames and no state in between. target tells whether this is the
+ * channel that the services are assigned to. Returns 1 if the configured
+ * default variant was renamed */
+static int
+variant_apply_renames(variant_apply_t *a, channel_t *ch, int target)
 {
   const char **from = tvh_calloc(a->count, sizeof(*from));
   const char **to = tvh_calloc(a->count, sizeof(*to));
   const char *old, *new;
-  int i, j, n = 0;
+  int i, j, r, n = 0;
 
   for (i = 0; i < a->count; i++) {
     old = a->svc[i].old;
     new = a->svc[i].s->s_variant;
-    if (!a->svc[i].here || old == NULL || new == NULL || !strcmp(old, new) ||
+    if (!variant_apply_was_in(&a->svc[i], ch, target) ||
+        old == NULL || new == NULL || !strcmp(old, new) ||
         variant_apply_name_kept(a, ch, old) ||
         channel_variant_renamed_to(old, from, to, n))
       continue;
     for (j = 0; j < a->count; j++)
-      if (a->svc[j].here && !strcmp(a->svc[j].old ?: "", old) &&
+      if (variant_apply_was_in(&a->svc[j], ch, target) &&
+          !strcmp(a->svc[j].old ?: "", old) &&
           strcmp(a->svc[j].s->s_variant ?: "", new))
         break;
     if (j < a->count)             /* (split: no one new name) */
@@ -961,9 +977,49 @@ variant_apply_renames(variant_apply_t *a, channel_t *ch)
     from[n] = old;
     to[n++] = new;
   }
-  channel_variant_renamed(ch, from, to, n);
+  r = channel_variant_renamed(ch, from, to, n);
   free(from);
   free(to);
+  return r;
+}
+
+/* Has the channel already been handled for an earlier service that was renamed? */
+static int
+variant_apply_seen(const variant_apply_t *a, int svc, const channel_t *ch)
+{
+  int i;
+
+  for (i = 0; i < svc; i++)
+    if (strcmp(a->svc[i].old ?: "", a->svc[i].s->s_variant) &&
+        variant_service_in(a->svc[i].s, ch))
+      return 1;
+  return 0;
+}
+
+/* The services may belong to other channels as well. Their variants are renamed
+ * there, too, together with everything that refers to them by name. Each channel
+ * is handled only once, because two names that have been swapped would otherwise
+ * be swapped back. */
+static void
+variant_apply_others(variant_apply_t *a, const channel_t *ch)
+{
+  idnode_list_mapping_t *ilm;
+  channel_t *ch2;
+  int i;
+
+  for (i = 0; i < a->count; i++) {
+    if (!strcmp(a->svc[i].old ?: "", a->svc[i].s->s_variant))
+      continue;
+    LIST_FOREACH(ilm, &a->svc[i].s->s_channels, ilm_in1_link) {
+      ch2 = (channel_t *)ilm->ilm_in2;
+      if (ch2 == ch || variant_apply_seen(a, i, ch2))
+        continue;
+      if (variant_apply_renames(a, ch2, 0))
+        idnode_changed(&ch2->ch_id);    /* (saves and refreshes it) */
+      else
+        channel_variant_services_changed(ch2);
+    }
+  }
 }
 
 /* The channels the services were taken out of. One left without services
@@ -1036,7 +1092,6 @@ channel_variant_apply(htsmsg_t *conf)
   channel_t *ch = NULL;
   service_t *s;
   variant_apply_t a = { NULL, 0, NULL, 0 };
-  idnode_list_mapping_t *ilm;
   int i, first = -1;
 
   lock_assert(&global_lock);
@@ -1101,19 +1156,14 @@ channel_variant_apply(htsmsg_t *conf)
     service_mapper_link(s, ch, ch);
     idnode_changed(&s->s_id);
   }
-  variant_apply_renames(&a, ch);
+  variant_apply_renames(&a, ch, 1);
   /* (after the renames: this is the name the default has now) */
   if (!strempty(def) && strcmp(def, ch->ch_variant ?: "")) {
     free(ch->ch_variant);
     ch->ch_variant = tvh_strdup(def);
   }
   variant_apply_left(&a, ch, remove_empty);
-  /* the other channels a service stays in: its name is another one there too */
-  for (i = 0; i < a.count; i++)
-    if (strcmp(a.svc[i].old ?: "", a.svc[i].s->s_variant))
-      LIST_FOREACH(ilm, &a.svc[i].s->s_channels, ilm_in1_link)
-        if ((channel_t *)ilm->ilm_in2 != ch)
-          channel_variant_services_changed((channel_t *)ilm->ilm_in2);
+  variant_apply_others(&a, ch);
   variant_apply_free(&a);
   /* (refreshes, saves and tells the clients) */
   idnode_changed(&ch->ch_id);
