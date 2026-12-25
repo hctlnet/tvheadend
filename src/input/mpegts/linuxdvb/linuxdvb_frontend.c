@@ -805,10 +805,7 @@ linuxdvb_frontend_get_weight ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, 
         !linuxdvb_satconf_match_mux(master->lfe_satconf, mm,
                                     linuxdvb_path_intended(mi, mm, flags, weight))) {
       int rw = linuxdvb_frontend_rf_input_weight(master, mm, flags, weight);
-      /* (INT_MAX, being set up: not enabled anyway, and weights are
-       * subtracted from each other) */
-      if (rw != INT_MAX)
-        w = MAX(w, rw);
+      w = MAX(w, rw);
     }
   }
   return w;
@@ -931,7 +928,6 @@ linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
   return r;
 }
 
-#if ENABLE_LINUXDVB_NEUMO
 /* the tuner setting up the RF input of the master tuner (the master or one
  * of its slaves, ls_drive) has not tuned yet: the driver lets a tuner join
  * the input as a slave only after that (DTV_SET_SEC_CONFIGURED) */
@@ -942,7 +938,6 @@ linuxdvb_frontend_rf_input_in_setup ( linuxdvb_frontend_t *master )
 
   return ((linuxdvb_frontend_t *)(ls->ls_drive ?: ls->ls_frontend))->lfe_in_setup;
 }
-#endif
 
 #if ENABLE_LINUXDVB_NEUMO
 /* lfe and lfe2 are master and slave, or slaves of one master: the loop of
@@ -1085,7 +1080,7 @@ linuxdvb_frontend_on_rf_input ( linuxdvb_frontend_t *master, linuxdvb_frontend_t
 }
 
 /* the weight of what uses the RF input of the master tuner (the master and
- * its slaves); a tuner being set up is not to be taken (INT_MAX) */
+ * its slaves), or of what the input is being set up for */
 static int
 linuxdvb_frontend_rf_input_weight
   ( linuxdvb_frontend_t *master, mpegts_mux_t *mm, int flags, int weight )
@@ -1095,14 +1090,23 @@ linuxdvb_frontend_rf_input_weight
   linuxdvb_frontend_t *lfe2;
   int w = 0;
 
-  LINUXDVB_FOREACH_FRONTEND(th, la, lfe2) {
-    if (!linuxdvb_frontend_on_rf_input(master, lfe2))
-      continue;
-    if (lfe2->lfe_in_setup)
-      return INT_MAX;
-    w = MAX(w, mpegts_input_get_weight((mpegts_input_t *)lfe2, mm, flags, weight));
-  }
+  LINUXDVB_FOREACH_FRONTEND(th, la, lfe2)
+    if (linuxdvb_frontend_on_rf_input(master, lfe2))
+      w = MAX(w, mpegts_input_get_weight((mpegts_input_t *)lfe2, mm, flags, weight));
   return w;
+}
+
+/* the weight of what the RF path of a tuner is being set up for: whatever
+ * uses the input, because a slave counts on the setup of its master */
+static int
+linuxdvb_frontend_setup_weight
+  ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int flags, int weight )
+{
+  linuxdvb_frontend_t *master = lfe->lfe_master ? linuxdvb_frontend_master(lfe) : lfe;
+
+  if (lfe->lfe_type != DVB_TYPE_S || master == NULL)
+    return mpegts_input_get_weight((mpegts_input_t *)lfe, mm, flags, weight);
+  return linuxdvb_frontend_rf_input_weight(master, mm, flags, weight);
 }
 
 int
@@ -1111,15 +1115,15 @@ linuxdvb_frontend_rf_input_path
 {
   linuxdvb_frontend_t *master = lfe->lfe_master ? linuxdvb_frontend_master(lfe) : lfe;
   linuxdvb_satconf_t *ls;
-  int path, w;
+  int path;
 
   if (lfe->lfe_type != DVB_TYPE_S || master == NULL || master->lfe_type != DVB_TYPE_S ||
       (ls = master->lfe_satconf) == NULL || master->lfe_refcount <= 0 ||
       ls->ls_mmi == NULL || ls->ls_mmi_lse == NULL)
     return MM_PATH_NONE;
-  /* (INT_MAX: the input is being set up and cannot be joined yet) */
-  w = linuxdvb_frontend_rf_input_weight(master, mm, flags, weight);
-  if (w == INT_MAX || weight > w)
+  /* (while the input is being set up, it cannot be joined yet) */
+  if (linuxdvb_frontend_rf_input_in_setup(master) ||
+      weight > linuxdvb_frontend_rf_input_weight(master, mm, flags, weight))
     return MM_PATH_NONE;
   path = linuxdvb_path_of_ele(ls->ls_mmi_lse);
   return linuxdvb_satconf_match_mux(ls, mm, path) ? path : MM_PATH_NONE;
@@ -1249,10 +1253,15 @@ linuxdvb_frontend_usable
   if (idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) && ((dvb_mux_t *)mm)->lm_frames &&
       !lfe->lfe_supports_bbframes)
     return MI_IS_ENABLED_NEVER;
-  /* (it is set up for this mux - its dish may be on its way for a minute:
-   * what joins it meanwhile waits with it, as its first client does) */
+  /* The tuner is being set up for another mux, which takes up to a minute if
+   * the dish has to move. An equal or lighter subscription waits for that. A
+   * heavier one takes the tuner, just as it takes one that receives: a viewer
+   * who zaps away from a moving dish does not wait for its arrival because
+   * the mux is kept warm. What joins the tuner for the mux that it is set up
+   * for waits with it, as its first client does. */
   if (lfe->lfe_in_setup &&
-      !(mm->mm_active && mm->mm_active->mmi_input == (mpegts_input_t *)lfe))
+      !(mm->mm_active && mm->mm_active->mmi_input == (mpegts_input_t *)lfe) &&
+      weight <= linuxdvb_frontend_setup_weight(lfe, mm, flags, weight))
     return MI_IS_ENABLED_RETRY;
   return MI_IS_ENABLED_OK;
 }
@@ -1317,26 +1326,29 @@ linuxdvb_frontend_is_enabled
         }
         return MI_IS_ENABLED_RETRY; /* prefer master */
       }
+      if (linuxdvb_satconf_match_mux(lfe2->lfe_satconf, mm, path)) {
 #if ENABLE_LINUXDVB_NEUMO
-      /* not while the input is being set up (rotor, RF input busy) */
-      if (linuxdvb_frontend_rf_port(lfe) && linuxdvb_frontend_rf_input_in_setup(lfe2))
-        return MI_IS_ENABLED_RETRY;
+        /* it can only join the input once that has been set up (rotor, RF input
+         * busy), unless it is the tuner that is doing so, which then starts
+         * again */
+        if (linuxdvb_frontend_rf_port(lfe) && !lfe->lfe_in_setup &&
+            linuxdvb_frontend_rf_input_in_setup(lfe2))
+          return MI_IS_ENABLED_RETRY;
 #endif
-      if (linuxdvb_satconf_match_mux(lfe2->lfe_satconf, mm, path))
         goto ok;
-      /* the input is set up for another mux */
+      }
+      /* the input is set up for another mux, or being set up for one */
       return linuxdvb_frontend_rf_input_take(lfe, lfe2, mm, flags, weight, fallback);
     }
     if (linuxdvb_frontend_slave_of(lfe2, lfe) && lfe2->lfe_refcount > 0) {
       if (lfe->lfe_satconf == NULL)
         return MI_IS_ENABLED_NEVER;
-#if ENABLE_LINUXDVB_NEUMO
-      /* the master joins a slave's input: not while it is being set up */
-      if (linuxdvb_frontend_rf_port(lfe) && linuxdvb_frontend_rf_input_in_setup(lfe))
-        return MI_IS_ENABLED_RETRY;
-#endif
-      if (linuxdvb_satconf_match_mux(lfe->lfe_satconf, mm, path))
+      if (linuxdvb_satconf_match_mux(lfe->lfe_satconf, mm, path)) {
+        /* the master joins a slave's input: not while it is being set up */
+        if (linuxdvb_frontend_rf_input_in_setup(lfe))
+          return MI_IS_ENABLED_RETRY;
         goto ok;
+      }
       return linuxdvb_frontend_rf_input_take(lfe, lfe, mm, flags, weight, fallback);
     }
   }
@@ -1360,8 +1372,6 @@ linuxdvb_frontend_weight_but ( linuxdvb_frontend_t *lfe, const mpegts_mux_t *mm 
   const th_subscription_t *ths;
   int w = 0;
 
-  if (lfe->lfe_in_setup)
-    return INT_MAX;
   tvh_mutex_lock(&mi->mi_output_lock);
   LIST_FOREACH(mmi, &mi->mi_mux_active, mmi_active_link)
     if (mmi->mmi_mux != mm)
@@ -1930,8 +1940,6 @@ linuxdvb_frontend_start_mux
   linuxdvb_frontend_t *lfe = (linuxdvb_frontend_t*)mi, *lfe2, *master = NULL;
   int res, f;
 
-  assert(lfe->lfe_in_setup == 0);
-
   /* an input stream tuned directly: the tuning of its transponder */
   dvb_mux_isi_follow(mmi->mmi_mux);
 
@@ -1939,6 +1947,9 @@ linuxdvb_frontend_start_mux
    * heavier subscription */
   if (linuxdvb_frontend_rf_input_make_room(lfe, mmi, weight))
     return SM_CODE_NO_FREE_ADAPTER;
+
+  /* (a master counted as being set up while its slave set the input up) */
+  assert(lfe->lfe_in_setup == 0);
 
   /* the way this tune takes: the satconf tunes through its element */
   {

@@ -234,7 +234,7 @@ path_free ( mpegts_mux_t *mm, int path, int limit, const linuxdvb_frontend_t *bu
 
   LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
     if (lfe == but || !(path_of_frontend(lfe, mm) & (1 << path)) ||
-        linuxdvb_frontend_usable(lfe, mm, 0, SUBSCRIPTION_PRIO_MIN) != MI_IS_ENABLED_OK)
+        linuxdvb_frontend_usable(lfe, mm, 0, limit) != MI_IS_ENABLED_OK)
       continue;
     blocked = 0;
     LINUXDVB_FOREACH_FRONTEND(th2, la2, lfe2)

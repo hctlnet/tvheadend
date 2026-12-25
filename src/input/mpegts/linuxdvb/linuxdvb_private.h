@@ -992,8 +992,9 @@ int linuxdvb_frontend_rf_input_path
 /* the way the tuner receives a mux through (MM_PATH_*) */
 int linuxdvb_frontend_get_path ( mpegts_input_t *mi, mpegts_mux_t *mm );
 /* whether the tuner can take the mux at all now (MI_IS_ENABLED_*): it is on,
- * its device is there and gives what the mux needs, neither a setup nor a
- * blindscan has it - not what it or its RF input are used for */
+ * its device is there and gives what the mux needs, and neither a blindscan
+ * has it nor a setup for something that weighs as much. What it or its RF
+ * input are used for otherwise is not looked at */
 int linuxdvb_frontend_usable
   ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int flags, int weight );
 /* whether what lfe2 receives keeps mm off the tuner lfe (the same one, its
