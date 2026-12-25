@@ -558,11 +558,11 @@ dvr_autorec_add_series_link(const char *dvr_config_name,
   if (!event)
     return NULL;
   chname = channel_get_name(event->channel, NULL);
-  if (!chname)
+  name = epg_broadcast_get_title(event, NULL);
+  if (!chname || !name)
     return NULL;
   conf = htsmsg_create_map();
-  title = regexp_escape(epg_broadcast_get_title(event, NULL));
-  name = epg_broadcast_get_title(event, NULL);
+  title = regexp_escape(name);
   htsmsg_add_u32(conf, "enabled", 1);
   htsmsg_add_str(conf, "title", title);
   htsmsg_add_str(conf, "name", name);

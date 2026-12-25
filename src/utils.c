@@ -806,9 +806,13 @@ regexp_escape(const char* str)
   if (!str)
     return NULL;
   a = str;
-  b = tmp = tvh_malloc(strlen(str) * 2);
+  b = tmp = tvh_malloc(strlen(str) * 2 + 1);
   while (*a) {
     switch (*a) {
+      case '\\':
+      case '|':
+      case '{':
+      case '$':
       case '?':
       case '+':
       case '.':

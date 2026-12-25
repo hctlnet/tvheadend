@@ -469,8 +469,9 @@ api_dvr_autorec_create_by_series
   const char *config_uuid, *s, *title;
   int count = 0;
   char ubuf[UUID_HEX_SIZE];
-  const char * msg = " - Created from EPG query";
+  static const char msg[] = " - Created from EPG query";
   char *comment;
+  size_t len;
 
   if (!(entries = htsmsg_get_list(args, "entries"))) {
     entries = entries2 = api_dvr_entry_create_from_single(args);
@@ -489,15 +490,17 @@ api_dvr_autorec_create_by_series
     tvh_mutex_lock(&global_lock);
     if ((e = epg_broadcast_find_by_id(strtoll(s, NULL, 10)))) {
       dvr_config_t *cfg = dvr_config_find_by_list(perm->aa_dvrcfgs, config_uuid);
-      if (cfg) {
-        title = epg_broadcast_get_title(e, NULL);
-        comment = alloca(strlen(title) + strlen(msg) + 1);
-        sprintf(comment, "%s%s", title, msg);
+      title = epg_broadcast_get_title(e, NULL);
+      if (cfg && title) {
+        len = strlen(title) + sizeof(msg);
+        comment = tvh_malloc(len);
+        snprintf(comment, len, "%s%s", title, msg);
         dae = dvr_autorec_add_series_link(idnode_uuid_as_str(&cfg->dvr_id, ubuf),
                                           e,
                                           perm->aa_username,
                                           perm->aa_representative,
                                           comment);
+        free(comment);
         if (dae) {
           if (l == NULL)
             l = htsmsg_create_list();
