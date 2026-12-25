@@ -124,6 +124,12 @@ function mountDialog({ username, address }: { username?: string; address?: strin
   })
 }
 
+async function openDialog() {
+  const wrapper = mountDialog({ username: 'alice', address: '192.0.2.5' })
+  await flushPromises()
+  return wrapper
+}
+
 describe('AccessCheckDialog', () => {
   it('runs on open with the prefilled user and the session address', async () => {
     routeApi(checkResult())
@@ -182,6 +188,18 @@ describe('AccessCheckDialog', () => {
     const wrapper = mountDialog({ username: 'alice', address: '192.0.2.5' })
     await flushPromises()
     expect(rowsOf(wrapper)['Limit connections']).toBe('No limit')
+  })
+
+  it('shows the options for HTSP only if they are set', async () => {
+    routeApi(checkResult())
+    let rows = rowsOf(await openDialog())
+    expect(rows).not.toHaveProperty('Anonymize HTSP access')
+    expect(rows).not.toHaveProperty('Internal channel tags for HTSP')
+
+    routeApi(checkResult({ htsp_anonymize: true, htsp_internal_tags: true }))
+    rows = rowsOf(await openDialog())
+    expect(rows['Anonymize HTSP access']).toBe('Yes')
+    expect(rows['Internal channel tags for HTSP']).toBe('Yes')
   })
 
   it('tells an empty restriction list from no restriction', async () => {
