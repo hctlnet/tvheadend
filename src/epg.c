@@ -727,7 +727,7 @@ static epg_broadcast_t *_epg_channel_add_broadcast
                gmtime2local(ebc->start, tm1, sizeof(tm1)),
                gmtime2local(ebc->stop, tm2, sizeof(tm2)));
       ret->stop = ebc->start;
-      _epg_object_set_updated(ebc);
+      _epg_object_set_updated(ret);
       continue;
     }
     tvhtrace(LS_EPG, "remove overlap (a) event %u (%s) on %s @ %s to %s",
