@@ -946,8 +946,14 @@ mpegts_submux_scan_wait ( mpegts_mux_t *mm )
   code = atomic_get(&sm->sm_parent_code);
   if (code == SM_CODE_NO_FREE_ADAPTER || code == SM_CODE_SUBSCRIPTION_OVERRIDDEN)
     return 2;
-  if (code == 0)
+  if (code == 0) {
+    /* (a client waits until every tuner has tried the transponder. A scan
+     * gives up with a tune that has no signal, as the scan of the
+     * transponder itself does) */
+    if (mpegts_mux_tune_dead(mm))
+      return 0;
     return ++sm->sm_scan_looks <= SUBMUX_SCAN_LOOKS ? 1 : 0;
+  }
   return 0;
 }
 

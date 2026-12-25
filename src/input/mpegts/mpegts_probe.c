@@ -154,7 +154,7 @@ struct mpegts_probe {
   mtimer_t             pr_timer;
   int64_t              pr_start;
   int64_t              pr_waits;      /* when its mux was tuned and the wait for data began */
-  int                  pr_dead;       /* the scan has ended, as the mux has no signal */
+  int                  pr_dead;       /* it ends because the mux has no signal */
   /* with pr_lock: what the thread found and got, for the timer */
   tvh_mutex_t          pr_lock;
   int64_t              pr_first_data; /* mono, 0 none yet */
@@ -935,6 +935,24 @@ probe_apply_missed ( mpegts_probe_t *pr )
   }
 }
 
+/* the mux has no signal through any of its ways: its sub-muxes have failed
+ * with it, and it is not tuned once more for each of them to find that out */
+static void
+probe_submuxes_failed ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *sub;
+
+  MPEGTS_SUBMUX_FOREACH(sub, mm) {
+    if (!mpegts_mux_is_submux(sub) || sub->mm_enabled != MM_ENABLE || sub->mm_active ||
+        sub->mm_scan_state != MM_SCAN_STATE_IDLE)
+      continue;
+    sub->mm_scan_tried = gclk();
+    sub->mm_scan_result = MM_SCAN_FAIL;
+    idnode_changed(&sub->mm_id);
+    probe_submuxes_failed(sub);
+  }
+}
+
 #if ENABLE_SDR
 /* The window of a radio: a carrier of its network that was made by hand is a
  * frequency alone, with the window as its parent and no chain yet
@@ -1115,7 +1133,9 @@ probe_apply ( mpegts_probe_t *pr )
     found++;
     made += probe_apply_find(pr, pr->pr_finds[i]);
   }
-  probe_apply_missed(pr);
+  /* (a mux without a signal says nothing about its sub-muxes) */
+  if (!pr->pr_dead)
+    probe_apply_missed(pr);
 #if ENABLE_SDR
   probe_apply_carriers(pr, 1);
 #endif
@@ -1585,6 +1605,10 @@ probe_end ( mpegts_probe_t *pr, const char *why )
     }
     if (pr->pr_result) {
       probe_result(pr, pr->pr_nfinds);
+      /* (the scan may go on through its other way) */
+      if (pr->pr_dead && pr->pr_apply && mm->mm_scan_result == MM_SCAN_FAIL &&
+          mm->mm_scan_state == MM_SCAN_STATE_IDLE)
+        probe_submuxes_failed(mm);
       /* a blindscan that waits for what the tune found */
       mpegts_network_scan_blind_probed(mm, pr->pr_nfinds);
     } else {
@@ -1869,6 +1893,8 @@ probe_timer_cb ( void *aux )
     if (mpegts_mux_tune_waits(pr->pr_mm))
       pr->pr_waits = now;
     if (pr->pr_dead || now - pr->pr_waits >= sec2mono(PROBE_TIME_NODATA)) {
+      if (mpegts_mux_tune_dead(pr->pr_mm))
+        pr->pr_dead = 1;
       probe_end(pr, pr->pr_dead ? "no lock" : "no data");
       return;
     }
