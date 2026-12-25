@@ -41,6 +41,7 @@ typedef struct iptv_thread_pool {
   tvhpoll_t *poll;
   th_pipe_t pipe;
   uint32_t streams;
+  LIST_HEAD(, iptv_mux) muxes;  /* the running ones, protected by iptv_lock */
 } iptv_thread_pool_t;
 
 TAILQ_HEAD(, iptv_thread_pool) iptv_tpool;
@@ -411,6 +412,7 @@ iptv_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int weigh
     if (!ret) {
       im->im_handler = ih;
       pool->streams++;
+      LIST_INSERT_HEAD(&pool->muxes, im, im_running_link);
     } else {
       im->mm_active  = NULL;
     }
@@ -463,7 +465,12 @@ iptv_input_stop_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi )
 
   tvh_mutex_lock(&iptv_lock);
 
+  /* From here on, the thread ignores the events that it has already received
+   * for this mux. The handler may free its buffers and release the lock. */
+  LIST_REMOVE(im, im_running_link);
+  iptv_input_pause_handler((iptv_input_t *)mi, im, 1);
   mtimer_disarm(&im->im_pause_timer);
+  mtimer_disarm(&im->im_failed_timer);
 
   /* Stop */
   if (im->im_handler->stop)
@@ -539,14 +546,51 @@ iptv_input_unpause ( void *aux )
     mtimer_arm_rel(&im->im_pause_timer, iptv_input_unpause, im, sec2mono(1));
 }
 
+int
+iptv_input_is_running ( iptv_input_t *mi, const iptv_mux_t *im )
+{
+  iptv_thread_pool_t *pool = mi->mi_tpool;
+  iptv_mux_t *im2;
+
+  lock_assert(&iptv_lock);
+  LIST_FOREACH(im2, &pool->muxes, im_running_link)
+    if (im2 == im)
+      return 1;
+  return 0;
+}
+
+static void
+iptv_input_tune_failed_cb ( void *aux )
+{
+  mpegts_mux_t *mm = aux;
+  mpegts_input_t *mi;
+
+  if (mm->mm_active == NULL)
+    return;
+  mi = mm->mm_active->mmi_input;
+  mi->mi_error(mi, mm, TSS_TUNING);
+  mpegts_mux_tune_failed(mm);
+}
+
+/*
+ * This is called from the HTTP thread, which must not stop the mux itself,
+ * because it would then wait for the end of its own callback.
+ */
+void
+iptv_input_tune_failed ( iptv_mux_t *im )
+{
+  lock_assert(&global_lock);
+  mtimer_arm_rel(&im->im_failed_timer, iptv_input_tune_failed_cb, im, 0);
+}
+
 static void *
 iptv_input_thread ( void *aux )
 {
   iptv_thread_pool_t *pool = aux;
+  iptv_input_t *mi = pool->input;
   int nfds, r;
   ssize_t n;
   iptv_mux_t *im;
-  iptv_input_t *mi;
   tvhpoll_event_t ev;
 
   while ( tvheadend_is_running() ) {
@@ -565,34 +609,39 @@ iptv_input_thread ( void *aux )
     if (ev.ptr == &pool->pipe)
       break;
 
-    im = ev.ptr;
-    r  = 0;
-
     tvh_mutex_lock(&iptv_lock);
 
-    /* Only when active */
-    if (im->mm_active) {
-      mi = (iptv_input_t *)im->mm_active->mmi_input;
-      /* Get data */
-      if ((n = im->im_handler->read(mi, im)) < 0) {
-        tvherror(LS_IPTV, "read() error %s", strerror(errno));
-        im->im_handler->stop(mi, im);
-        tvh_mutex_unlock(&iptv_lock);
-        break;
-      }
+    /* The mux may have been stopped, and even deleted, since we got the event */
+    im = ev.ptr;
+    if (!iptv_input_is_running(mi, im))
+      goto next;
+
+    /* Get data */
+    n = im->im_handler->read(mi, im);
+    r = errno;
+
+    /* A handler may release the lock for a moment (iptv_pipe_read()) */
+    if (!iptv_input_is_running(mi, im))
+      goto next;
+
+    if (n < 0 && (ERRNO_AGAIN(r) || r == ECONNREFUSED)) {
+      /* There is nothing to read, or the other side has refused a packet that
+       * we sent earlier */
+      n = 0;
+    }
+    if (n < 0) {
+      tvherror(LS_IPTV, "%s - read() error %s, trying again in 1 second",
+               im->mm_nicename, strerror(r));
+      r = 1;
+    } else {
       r = iptv_input_recv_packets(im, n);
-      if (r == 1)
-        im->im_handler->pause(mi, im, 1);
     }
-
-    tvh_mutex_unlock(&iptv_lock);
-
     if (r == 1) {
-      tvh_mutex_lock(&global_lock);
-      if (im->mm_active)
-        mtimer_arm_rel(&im->im_pause_timer, iptv_input_unpause, im, sec2mono(1));
-      tvh_mutex_unlock(&global_lock);
+      im->im_handler->pause(mi, im, 1);
+      mtimer_arm_rel(&im->im_pause_timer, iptv_input_unpause, im, sec2mono(1));
     }
+next:
+    tvh_mutex_unlock(&iptv_lock);
   }
   return NULL;
 }
@@ -602,10 +651,14 @@ iptv_input_pause_handler ( iptv_input_t *mi, iptv_mux_t *im, int pause )
 {
   iptv_thread_pool_t *tpool = mi->mi_tpool;
 
-  if (pause)
+  if (!pause) {
+    iptv_input_fd_started(mi, im);
+    return;
+  }
+  if (im->mm_iptv_fd > 0)
     tvhpoll_rem1(tpool->poll, im->mm_iptv_fd);
-  else
-    tvhpoll_add1(tpool->poll, im->mm_iptv_fd, TVHPOLL_IN, im);
+  if (im->im_rtcp_info.connection_fd > 0)
+    tvhpoll_rem1(tpool->poll, im->im_rtcp_info.connection_fd);
 }
 
 void
@@ -693,8 +746,6 @@ iptv_input_fd_started ( iptv_input_t *mi, iptv_mux_t *im )
     /* Error? */
     if (tvhpoll_add1(tpool->poll, im->mm_iptv_fd, TVHPOLL_IN, im) < 0) {
       tvherror(LS_IPTV, "%s - failed to add to poll q", im->mm_nicename);
-      close(im->mm_iptv_fd);
-      im->mm_iptv_fd = -1;
       return -1;
     }
   }
@@ -704,8 +755,6 @@ iptv_input_fd_started ( iptv_input_t *mi, iptv_mux_t *im )
     /* Error? */
     if (tvhpoll_add1(tpool->poll, im->im_rtcp_info.connection_fd, TVHPOLL_IN, im) < 0) {
       tvherror(LS_IPTV, "%s - failed to add to poll q (2)", im->mm_nicename);
-      close(im->im_rtcp_info.connection_fd);
-      im->im_rtcp_info.connection_fd = -1;
       return -1;
     }
   }
@@ -1271,6 +1320,7 @@ iptv_input_thread_manage(int count, int force)
         mpegts_input_delete((mpegts_input_t *)pool->input, 0);
         tvhpoll_rem1(pool->poll, pool->pipe.rd);
         tvhpoll_destroy(pool->poll);
+        tvh_pipe_close(&pool->pipe);
         free(pool);
         iptv_tpool_count--;
         break;

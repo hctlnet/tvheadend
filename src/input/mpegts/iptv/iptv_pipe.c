@@ -91,7 +91,7 @@ iptv_pipe_stop
 static ssize_t
 iptv_pipe_read ( iptv_input_t *mi, iptv_mux_t *im )
 {
-  int r, rd = im->mm_iptv_fd;
+  int r, locked, rd = im->mm_iptv_fd;
   ssize_t res = 0;
   char buf[64*1024];
   pid_t pid;
@@ -113,11 +113,18 @@ iptv_pipe_read ( iptv_input_t *mi, iptv_mux_t *im )
         tvherror(LS_IPTV, "stdin pipe %d unexpectedly closed: %s",
                  rd, r < 0 ? strerror(errno) : "No data");
       } else {
-        /* avoid deadlock here */
-        tvh_mutex_unlock(&iptv_lock);
-        tvh_mutex_lock(&global_lock);
-        tvh_mutex_lock(&iptv_lock);
-        if (im->mm_active) {
+        /* The order of the locks is global_lock, iptv_lock. A thread that stops
+         * this mux may be waiting for us with global_lock held. */
+        locked = 0;
+        while (!locked && iptv_input_is_running(mi, im) && tvheadend_is_running()) {
+          tvh_mutex_unlock(&iptv_lock);
+          locked = tvh_mutex_trylock(&global_lock) == 0;
+          if (!locked)
+            tvh_safe_usleep(1000);
+          tvh_mutex_lock(&iptv_lock);
+        }
+        /* The mux may have been stopped, and started again, in the meantime */
+        if (locked && iptv_input_is_running(mi, im) && im->mm_iptv_fd <= 0) {
           if (iptv_pipe_start(mi, im, im->mm_iptv_url_raw, NULL)) {
             tvherror(LS_IPTV, "unable to respawn %s", im->mm_iptv_url_raw);
           } else {
@@ -125,9 +132,8 @@ iptv_pipe_read ( iptv_input_t *mi, iptv_mux_t *im )
             im->mm_iptv_respawn_last = mclk();
           }
         }
-        tvh_mutex_unlock(&iptv_lock);
-        tvh_mutex_unlock(&global_lock);
-        tvh_mutex_lock(&iptv_lock);
+        if (locked)
+          tvh_mutex_unlock(&global_lock);
       }
       break;
     }
