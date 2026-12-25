@@ -96,26 +96,27 @@ dvr_rec_set_variant(profile_chain_t *prch, dvr_entry_t *de)
 }
 
 /**
- * Which variant the recording is made of
+ * Which variant the recording is made of. Returns 1 if that is new.
  */
-static void
+static int
 dvr_rec_variant_recorded(dvr_entry_t *de, const source_info_t *si)
 {
   const char *wanted, *got;
 
   if (de->de_channel == NULL ||
       (wanted = channel_variant_resolve(de->de_channel, de->de_variant, NULL)) == NULL)
-    return;
+    return 0;
   /* (a service without a name is one of the default) */
   got = strempty(si->si_variant) ? channel_variant_default(de->de_channel) : si->si_variant;
+  if (!strcmp(de->de_variant_recorded ?: "", got))
+    return 0;
   if (strcmp(got, wanted))
     tvhwarn(LS_DVR, "\"%s\" on \"%s\": the variant '%s' cannot be had, recording '%s' "
                     "(all variants show the same)",
             lang_str_get(de->de_title, NULL), DVR_CH_NAME(de), wanted, got);
-  if (strcmp(de->de_variant_recorded ?: "", got)) {
-    free(de->de_variant_recorded);
-    de->de_variant_recorded = tvh_strdup(got);
-  }
+  free(de->de_variant_recorded);
+  de->de_variant_recorded = tvh_strdup(got);
+  return 1;
 }
 
 /**
@@ -1780,13 +1781,18 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
 {
   dvr_entry_t *de = *_de;
   profile_chain_t *prch = de->de_chain;
-  int ret = 0;
+  int ret = 0, locked;
 
   if (*started) {
-    if (muxer_reconfigure(prch->prch_muxer, ss) >= 0)
+    if (muxer_reconfigure(prch->prch_muxer, ss) >= 0) {
+      /* The new service may be one of another regional variant */
+      locked = dvr_thread_report_lock(de);
+      if (dvr_rec_variant_recorded(de, &ss->ss_si))
+        dvr_entry_changed(de);
+      if (locked)
+        dvr_thread_global_unlock(de);
       return 1;
-    tvhwarn(LS_DVR, "Unable to reconfigure \"%s\"",
-            dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL));
+    }
 
     // Try to restart the recording if the muxer doesn't
     // support reconfiguration of the streams.
@@ -1795,6 +1801,8 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
       *started = 0;
       return 0;
     }
+    tvhwarn(LS_DVR, "Unable to reconfigure \"%s\"",
+            dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL));
     dvr_thread_epilog(de, postproc);
     *dts_offset = PTS_UNSET;
     *started = 0;
