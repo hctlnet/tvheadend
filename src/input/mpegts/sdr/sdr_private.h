@@ -58,7 +58,8 @@ struct sdr_frontend
   sdr_device_t          *sf_device;
 
   /* settings */
-  int                    sf_gain;       /* tuner gain in tenths of a dB, 0: automatic */
+  int                    sf_auto_gain;  /* the gain is controlled (sdr_agc.c) ... */
+  int                    sf_gain;       /* ... or it is this one, in tenths of a dB */
   int                    sf_ppm;        /* frequency correction of its crystal */
   int                    sf_hf_input;   /* below SDR_DIRECT_BELOW: the input of the converter, 1 I, 2 Q */
 
@@ -78,7 +79,8 @@ struct sdr_frontend
   int                    sf_quit;
   mpegts_mux_instance_t *sf_mmi;        /* the order: the mux to deliver, NULL: none */
   uint32_t               sf_centre;     /*   its frequency */
-  int                    sf_o_gain;     /*   gain, correction and input as they were at the start */
+  int                    sf_o_gain;     /*   gain (or SDR_GAIN_AUTO), correction and input as they
+                                             were at the start */
   int                    sf_o_ppm;
   int                    sf_o_direct;
   char                   sf_o_name[256]; /*  the name of the frontend at the start, for the
@@ -128,12 +130,13 @@ void sdr_frontend_save ( sdr_frontend_t *sf, htsmsg_t *m );
 int sdr_usb_count ( void );
 int sdr_usb_info ( int index, char *serial, size_t serial_size, char *name, size_t name_size );
 
-/* gain: of the tuner in tenths of a dB; 0: the highest it has, to be
- * controlled by sdr_source_gain_set() (its own gain control where the gains
- * are not known). direct: 0 the tuner, 1 or 2 the input of the converter
- * that is sampled directly (no gain then, but the gain control of the
- * RTL2832, which lifts weak signals over the 8 bits of its output). err:
+/* gain: of the tuner in tenths of a dB; SDR_GAIN_AUTO: the highest it has,
+ * to be controlled by sdr_source_gain_set() (its own gain control where the
+ * gains are not known). direct: 0 the tuner, 1 or 2 the input of the
+ * converter that is sampled directly (no gain then, but the gain control of
+ * the RTL2832, which lifts weak signals over the 8 bits of its output). err:
  * why it failed */
+#define SDR_GAIN_AUTO INT_MAX
 sdr_source_t *sdr_source_open
   ( const sdr_device_t *sd, uint32_t freq, int gain, int ppm, int direct, char *err, size_t errsize );
 /* up to len bytes, waiting timeout_ms at most: the number read, 0 when none

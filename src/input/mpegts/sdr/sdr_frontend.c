@@ -76,7 +76,7 @@ sdr_frontend_read
   packer = decap_iq_packer_create(&iq, sdr_frontend_packet, &sb);
   /* (the open or the retune set the highest gain; a gain set by hand is
    * not controlled) */
-  sdr_agc_init(&agc, gain > 0 ? 0 : sdr_source_gain_count(src),
+  sdr_agc_init(&agc, gain == SDR_GAIN_AUTO ? sdr_source_gain_count(src) : 0,
                sdr_source_delay(src), sdr_frontend_gain_value, src);
 
   /* (out of memory: it delivers nothing, the monitor says so) */
@@ -467,7 +467,7 @@ sdr_frontend_start_mux
   sf->sf_scan_looks = 0;
   sf->sf_mmi      = mmi;
   sf->sf_centre   = freq;
-  sf->sf_o_gain   = sf->sf_gain;
+  sf->sf_o_gain   = sf->sf_auto_gain ? SDR_GAIN_AUTO : sf->sf_gain;
   sf->sf_o_ppm    = sf->sf_ppm;
   strlcpy(sf->sf_o_name, buf, sizeof(sf->sf_o_name));
   /* below what the tuner reaches the converter samples the antenna itself */
@@ -507,13 +507,23 @@ const idclass_t sdr_frontend_class =
   .ic_changed    = sdr_frontend_class_changed,
   .ic_properties = (const property_t[]) {
     {
+      .type     = PT_BOOL,
+      .id       = "auto_gain",
+      .name     = N_("Automatic gain"),
+      .desc     = N_("Adjust the gain of the tuner to the reception: as "
+                     "high as possible without overdriving the radio. "
+                     "Applied when a mux is tuned."),
+      .off      = offsetof(sdr_frontend_t, sf_auto_gain),
+      .def.i    = 1,
+    },
+    {
       .type     = PT_INT,
       .id       = "gain",
       .name     = N_("Tuner gain (0.1 dB)"),
-      .desc     = N_("The gain of the tuner in tenths of a dB (the nearest "
-                     "one the tuner has is used), 0 for an automatic one: "
-                     "the highest gain that does not overdrive the radio. "
-                     "Applied when a mux is tuned."),
+      .desc     = N_("The gain of the tuner in tenths of a dB if it is not "
+                     "automatic. The nearest one that the tuner supports is "
+                     "used; some tuners have gains below 0 dB. Applied when "
+                     "a mux is tuned."),
       .off      = offsetof(sdr_frontend_t, sf_gain),
     },
     {
@@ -592,10 +602,15 @@ sdr_frontend_create ( sdr_device_t *sd, htsmsg_t *conf )
 
   sf = calloc(1, sizeof(*sf));
   sf->sf_device = sd;
+  sf->sf_auto_gain = 1;
   sf->sf_hf_input = 2;
   /* (a failed create frees sf; it does not take the lock) */
   if (!mpegts_input_create0((mpegts_input_t *)sf, &sdr_frontend_class, uuid, conf))
     return NULL;
+  /* In a configuration from before the switch existed, a gain of 0 or less
+   * stood for the automatic one. */
+  if (conf && htsmsg_field_find(conf, "gain") && !htsmsg_field_find(conf, "auto_gain"))
+    sf->sf_auto_gain = sf->sf_gain <= 0;
   tvh_mutex_init(&sf->sf_stats_lock, NULL);
   tvh_mutex_init(&sf->sf_work_lock, NULL);
   tvh_cond_init(&sf->sf_work_cond, 1);

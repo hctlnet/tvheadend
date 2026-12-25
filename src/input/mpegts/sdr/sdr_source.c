@@ -143,10 +143,10 @@ sdr_usb_gain ( sdr_source_t *ss, int gain, int ppm )
   rtlsdr_set_freq_correction(ss->ss_dev, ppm);
   if (ss->ss_direct)
     return;
-  if (gain > 0 || ss->ss_ngains > 0) {
+  if (gain != SDR_GAIN_AUTO || ss->ss_ngains > 0) {
     rtlsdr_set_tuner_gain_mode(ss->ss_dev, 1);
-    rtlsdr_set_tuner_gain(ss->ss_dev, gain > 0 ? sdr_source_nearest_gain(ss, gain)
-                                               : ss->ss_gains[ss->ss_ngains - 1]);
+    rtlsdr_set_tuner_gain(ss->ss_dev, gain != SDR_GAIN_AUTO ? sdr_source_nearest_gain(ss, gain)
+                                                            : ss->ss_gains[ss->ss_ngains - 1]);
   } else {
     rtlsdr_set_tuner_gain_mode(ss->ss_dev, 0);
   }
@@ -408,9 +408,9 @@ sdr_tcp_tune ( sdr_source_t *ss, uint32_t freq, int gain, int ppm, int direct, i
       sdr_tcp_command(fd, 0x05, (uint32_t)ppm))
     return -1;
   if (!direct) {
-    if (sdr_tcp_command(fd, 0x03, gain > 0 || ss->ss_ngains > 0 ? 1 : 0))
+    if (sdr_tcp_command(fd, 0x03, gain != SDR_GAIN_AUTO || ss->ss_ngains > 0 ? 1 : 0))
       return -1;
-    if (gain > 0) {
+    if (gain != SDR_GAIN_AUTO) {
       if (sdr_tcp_command(fd, 0x04, (uint32_t)sdr_source_nearest_gain(ss, gain)))
         return -1;
     } else if (ss->ss_ngains > 0) {
