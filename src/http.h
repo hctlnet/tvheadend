@@ -58,6 +58,7 @@ typedef struct http_arg {
 #define HTTP_STATUS_NOT_MODIFIED    304
 #define HTTP_STATUS_USE_PROXY       305
 #define HTTP_STATUS_TMP_REDIR       307
+#define HTTP_STATUS_PERM_REDIR      308
 #define HTTP_STATUS_BAD_REQUEST     400
 #define HTTP_STATUS_UNAUTHORIZED    401
 #define HTTP_STATUS_PAYMENT         402
@@ -505,6 +506,7 @@ void http_client_add_args ( http_client_t *hc, http_arg_list_t *h,
 int http_client_simple_reconnect ( http_client_t *hc, const url_t *u, http_ver_t ver );
 int http_client_simple( http_client_t *hc, const url_t *url);
 int http_client_clear_state( http_client_t *hc );
+int http_client_is_redirected( http_client_t *hc );
 int http_client_run( http_client_t *hc );
 void http_client_ssl_peer_verify( http_client_t *hc, int verify );
 void http_client_unpause( http_client_t *hc );

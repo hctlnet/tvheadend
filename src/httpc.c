@@ -877,6 +877,20 @@ http_client_eof_completes( http_client_t *hc )
          (hc->hc_csize == 0 || hc->hc_csize == (size_t)-1);
 }
 
+/* Whether the response is a redirection that the client follows */
+int
+http_client_is_redirected( http_client_t *hc )
+{
+  return hc->hc_handle_location &&
+         (hc->hc_code == HTTP_STATUS_MOVED ||
+          hc->hc_code == HTTP_STATUS_FOUND ||
+          hc->hc_code == HTTP_STATUS_SEE_OTHER ||
+          hc->hc_code == HTTP_STATUS_NOT_MODIFIED ||
+          hc->hc_code == HTTP_STATUS_TMP_REDIR ||
+          hc->hc_code == HTTP_STATUS_PERM_REDIR) &&
+         http_arg_get(&hc->hc_args, "Location") != NULL;
+}
+
 static int
 http_client_finish( http_client_t *hc )
 {
@@ -900,19 +914,13 @@ http_client_finish( http_client_t *hc )
   wcmd = TAILQ_FIRST(&hc->hc_wqueue);
   if (wcmd)
     http_client_cmd_destroy(hc, wcmd);
-  if (hc->hc_handle_location &&
-      (hc->hc_code == HTTP_STATUS_MOVED ||
-       hc->hc_code == HTTP_STATUS_FOUND ||
-       hc->hc_code == HTTP_STATUS_SEE_OTHER ||
-       hc->hc_code == HTTP_STATUS_NOT_MODIFIED)) {
-    const char *p = http_arg_get(&hc->hc_args, "Location");
-    if (p) {
-      hc->hc_location = tvh_strdup(p);
-      res = http_client_redirected(hc);
-      if (res < 0)
-        return http_client_failed(hc, res);
-      return HTTP_CON_RECEIVING;
-    }
+  if (http_client_is_redirected(hc)) {
+    free(hc->hc_location);
+    hc->hc_location = tvh_strdup(http_arg_get(&hc->hc_args, "Location"));
+    res = http_client_redirected(hc);
+    if (res < 0)
+      return http_client_failed(hc, res);
+    return HTTP_CON_RECEIVING;
   }
   if (TAILQ_FIRST(&hc->hc_wqueue) && hc->hc_code == HTTP_STATUS_OK) {
     hc->hc_code = 0;
