@@ -2170,6 +2170,46 @@ describe('DvbMuxTreeView filter', () => {
     expect(shows(w, 'ISI 3')).toBe(false)
   })
 
+  it('searches the networks that load after the filter was set', async () => {
+    const s = server()
+    let answer = () => {}
+    s.gate = (ep) => (ep === 'mpegts/network/grid' ? new Promise<void>((r) => (answer = r)) : undefined)
+    const w = await mountTree(s)
+    await typeFilter(w, '11494')
+    s.gate = undefined
+    answer()
+    await flushPromises()
+    expect(shows(w, '11494H')).toBe(true)
+    expect(w.find('.mux-tree__nothing').exists()).toBe(false)
+  })
+
+  it('also searches a network that gets its first mux while the filter is set', async () => {
+    const s = server()
+    const first = s.muxes.shift() as Row
+    s.networks[0].num_mux = 0
+    const w = await mountTree(s)
+    await typeFilter(w, '11494')
+    expect(w.find('.mux-tree__nothing').exists()).toBe(true)
+    s.muxes.push(first)
+    s.networks[0].num_mux = 1
+    await notify('mpegts_network', { change: ['n1'] })
+    expect(shows(w, '11494H')).toBe(true)
+  })
+
+  it('does not try a network that failed to load again before Reload', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    s.gate = (ep) => (ep === 'mpegts/mux/grid' ? Promise.reject(new Error('timeout')) : undefined)
+    await typeFilter(w, '11494')
+    const before = calls('mpegts/mux/grid').length
+    await notify('mpegts_network', { change: ['n1'] })
+    expect(calls('mpegts/mux/grid')).toHaveLength(before)
+    s.gate = undefined
+    await button(w, 'Reload').trigger('click')
+    await flushPromises()
+    expect(shows(w, '11494H')).toBe(true)
+  })
+
   it('shows only the transponders with sub-muxes', async () => {
     const s = server()
     multistream(s)
@@ -2234,6 +2274,89 @@ describe('DvbMuxTreeView search in the service names', () => {
     expect(rowTexts(w).filter((r) => r.includes('ARD alpha'))).toHaveLength(1)
     expect(shows(w, 'ZDF HD')).toBe(false)
     expect(w.find('.mux-tree__hits').exists()).toBe(false)
+  })
+
+  it('sends the text as it was typed and compares it in lower case locally', async () => {
+    const s = server()
+    s.muxes[0].pnetwork_name = 'ÖRF-Netz'
+    s.services.push({ uuid: 's9', svcname: 'Österreich 1', sid: 9, network: 'Astra', multiplex_uuid: 'm1' })
+    s.muxes[0].num_svc = 2
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'Österr')
+    expect(calls('mpegts/service/grid').map((c) => (c.filter as Array<{ value: string }>)[0].value)).toEqual([
+      'Österr',
+      'Österr',
+    ])
+    expect(shows(w, 'Österreich 1')).toBe(true)
+    await typeFilter(w, 'öRF')
+    expect(shows(w, '11494H')).toBe(true)
+  })
+
+  /* the requests for services wait until release() */
+  function holdServices(s: FakeServer) {
+    const held: Array<() => void> = []
+    s.gate = (ep) => (ep === 'mpegts/service/grid' ? new Promise<void>((r) => held.push(r)) : undefined)
+    return async () => {
+      s.gate = undefined
+      while (held.length) held.shift()?.()
+      await flushPromises()
+    }
+  }
+
+  it('hides the services of the previous search while another one is running', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio 1')
+    expect(shows(w, 'Radio 1')).toBe(true)
+    expect(w.find('.mux-tree__searching').exists()).toBe(false)
+    const release = holdServices(s)
+    await typeFilter(w, 'radio 2')
+    expect(shows(w, 'Radio 1')).toBe(false)
+    /* it does not claim that nothing matches before this is known */
+    expect(w.find('.mux-tree__searching').text()).toBe('Searching…')
+    expect(w.find('.mux-tree__nothing').exists()).toBe(false)
+    await release()
+    expect(shows(w, 'Radio 2')).toBe(true)
+    expect(w.find('.mux-tree__searching').exists()).toBe(false)
+  })
+
+  it('hides the services of the previous search after a failed one', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio 1')
+    s.gate = (ep) => (ep === 'mpegts/service/grid' ? Promise.reject(new Error('timeout')) : undefined)
+    await typeFilter(w, 'radio 2')
+    expect(shows(w, 'Radio 1')).toBe(false)
+    expect(w.find('.mux-tree__searching').exists()).toBe(false)
+    expect(w.find('.mux-tree__error').text()).toContain('timeout')
+  })
+
+  it('keeps found services selected while they are searched for again', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio')
+    await rowOf(w, 'Radio 1').find('td.mux-tree__select-cell input').trigger('click')
+    const release = holdServices(s)
+    await typeFilter(w, 'radi')
+    await release()
+    expect(shows(w, 'Radio 1')).toBe(true)
+    expect(w.find('.mux-tree__count').text()).toContain('1 selected')
+  })
+
+  it('finds only services of muxes in the selected state', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    muxOf(s, 'x1').scan_result = 2
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio')
+    await w.find('select.mux-tree__select').setValue('failed')
+    await flushPromises()
+    expect(shows(w, 'Radio 1')).toBe(true)
+    expect(shows(w, 'Radio 0')).toBe(false)
+    expect(shows(w, 'Radio 2')).toBe(false)
   })
 
   it('escapes the search text for the server', async () => {

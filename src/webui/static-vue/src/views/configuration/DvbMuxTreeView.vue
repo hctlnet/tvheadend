@@ -841,7 +841,12 @@ function onHelp() {
 const noMuxes = computed(() => networksLoaded.value && networks.value.every((n) => muxCount(n) === 0))
 /* a filter is on and no row is left, with all loaded that it looks at */
 const nothingFound = computed(
-  () => filterOn.value && networksLoaded.value && visible.value.length === 0 && loadingNets.value.size === 0,
+  () =>
+    filterOn.value &&
+    networksLoaded.value &&
+    visible.value.length === 0 &&
+    loadingNets.value.size === 0 &&
+    !searching.value,
 )
 
 /* Play: a mux or a service in the external player, as the Play column of
@@ -894,13 +899,16 @@ function topNodes(tree: MuxTreeNode[]): MuxTreeNode[] {
   return tree.filter((n) => n.children.length > 0 || n.orphan || !!n.radio)
 }
 
-/* Filter: text (muxes, optionally service names), state */
+/* Filter: text (muxes, optionally service names), state. The text is sent to the
+ * server as it was typed, because it depends on the locale of the server whether
+ * the case of an umlaut is ignored. */
 const filterText = ref('')
 const filterQuery = ref('')
+const filterLower = computed(() => filterQuery.value.toLowerCase())
 let filterTimer: number | undefined
 watch(filterText, (v) => {
   window.clearTimeout(filterTimer)
-  filterTimer = window.setTimeout(() => (filterQuery.value = v.trim().toLowerCase()), 250)
+  filterTimer = window.setTimeout(() => (filterQuery.value = v.trim()), 250)
 })
 const stateFilter = ref<'all' | 'failed' | 'disabled'>('all')
 const searchServices = ref(false)
@@ -969,13 +977,17 @@ onBeforeUnmount(() => window.clearTimeout(filterTimer))
 /* another filter: what it opens is open again */
 watch([filterQuery, stateFilter, searchServices, onlyWithSubMuxes, ageFilter, ageSince], () => (filterClosed.value = new Set()))
 
-/* a row with no mux behind it matches by its text only */
-function muxMatches(n: MuxTreeNode): boolean {
-  if (ageOn.value) return false
-  if (filterQuery.value && !muxSearchText(n).includes(filterQuery.value)) return false
+/* Is the mux in the selected state? A row without a mux has none. */
+function stateMatches(n: MuxTreeNode): boolean {
   if (stateFilter.value === 'all') return true
   if (n.virtual) return false
   return stateFilter.value === 'failed' ? n.row.scan_result === SCAN_RESULT_FAIL : n.row.enabled !== 1
+}
+
+function muxMatches(n: MuxTreeNode): boolean {
+  if (ageOn.value) return false
+  if (filterLower.value && !muxSearchText(n).includes(filterLower.value)) return false
+  return stateMatches(n)
 }
 
 /* Services: a search on the server for the text (anywhere in the name or
@@ -990,16 +1002,30 @@ const hitsOn = computed(() => (searchServices.value && filterQuery.value !== '')
 const serviceHits = shallowRef(new Map<string, ServiceRow[]>())
 const serviceHitsShown = ref(0)
 const serviceHitsTotal = ref(0)
+/* The current search, and the one that the results belong to. The results of
+ * another search are not shown while a new one is running. */
+const searchWanted = computed(() =>
+  JSON.stringify([filterQuery.value, ageFilter.value, agePicksTime.value ? ageSince.value : '', searchHide.value]),
+)
+const searchDone = ref('')
+const searching = computed(() => hitsOn.value && searchDone.value !== searchWanted.value)
 
 const searchServiceNames = serialized<void>(fetchServiceHits, () => 'search')
 
+function setServiceHits(found: ServiceRow[], total: number) {
+  serviceHits.value = servicesByMux(found)
+  serviceHitsShown.value = found.length
+  serviceHitsTotal.value = total
+}
+
 async function fetchServiceHits() {
   if (!hitsOn.value) {
-    serviceHits.value = new Map()
-    serviceHitsShown.value = serviceHitsTotal.value = 0
+    setServiceHits([], 0)
+    searchDone.value = ''
     setLoadError('search')
     return
   }
+  const wanted = searchWanted.value
   /* The text is looked for in the name of a service and in its provider:
    * the server takes all the filters of a request together, so one request
    * for each of the two, and what both find once */
@@ -1022,13 +1048,14 @@ async function fetchServiceHits() {
       for (const r of rows) found.set(r.uuid, r)
       more += Math.max((grid.total ?? 0) - rows.length, 0)
     }
-    serviceHits.value = servicesByMux([...found.values()])
-    serviceHitsShown.value = found.size
-    serviceHitsTotal.value = found.size + more
+    setServiceHits([...found.values()], found.size + more)
     setLoadError('search')
   } catch (e) {
+    /* (previous results for the same text are kept) */
+    if (searchDone.value !== wanted) setServiceHits([], 0)
     setLoadError('search', e)
   }
+  searchDone.value = wanted
 }
 
 /* what the search asks the server for: the text in this field, the age */
@@ -1044,28 +1071,28 @@ function serviceSearchFilter(field?: 'svcname' | 'provider'): Record<string, unk
 const filterResults = computed<Record<string, TreeFilterResult>>(() => {
   const out: Record<string, TreeFilterResult> = {}
   if (!filterOn.value) return out
-  const hits = hitsOn.value ? serviceHits.value : null
   for (const net of networks.value) {
-    out[net.uuid] = filterTree(
-      topNodes(trees.value[net.uuid] ?? []),
-      muxMatches,
-      (n) => !!hits && !n.virtual && hitsOf(n).length > 0,
-    )
+    out[net.uuid] = filterTree(topNodes(trees.value[net.uuid] ?? []), muxMatches, (n) => hitsOf(n).length > 0)
   }
   return out
 })
 
-/* the services of a mux the name search found, not those that carry its
- * sub-muxes (they belong to the sub-muxes) */
+/* The services of a mux that the search found, not those that carry its
+ * sub-muxes (they belong to the sub-muxes). The selected state applies
+ * to their mux: "Scan failed" shows no services of a mux whose scan succeeded. */
 function hitsOf(node: MuxTreeNode): ServiceRow[] {
+  if (!hitsOn.value || searching.value || node.virtual || !stateMatches(node)) return []
   return (serviceHits.value.get(node.row.uuid) ?? []).filter((s) => !isCarrier(node, s.sid))
 }
 
-/* the filter needs all networks (the services found hang below their
- * muxes) */
-watch(filterOn, (on) => {
-  if (!on) return
-  for (const n of networks.value) if (muxCount(n) > 0 && !trees.value[n.uuid]) void loadMuxes(n, false)
+/* The filter needs the muxes of all networks, as the services found are shown
+ * below their muxes. This includes a network that is added or gets its first
+ * mux while the filter is set. One that failed to load is not tried again
+ * before "Reload". */
+watch([filterOn, networks], () => {
+  if (!filterOn.value) return
+  for (const n of networks.value)
+    if (muxCount(n) > 0 && !hasMuxes(n.uuid) && !loadErrors.value.has(`muxes:${n.uuid}`)) void loadMuxes(n, false)
 })
 watch([searchServices, filterQuery, ageFilter, ageSince], () => void searchServiceNames())
 /* another Hide mode: the trees are built again of the muxes it leaves, the
@@ -1422,14 +1449,15 @@ const selectable = computed(() => new Set(flatRows(true).map(selectableUuid)))
  * mode, because it was deleted or because its scan no longer fails, is
  * deselected, as in the lists. Otherwise it would be deleted unnoticed along
  * with whatever is selected next. A row that is only hidden inside a closed one
- * stays selected, see selectionClosed. */
+ * stays selected, see selectionClosed. While a search is running, a
+ * service that it may find again is not part of the selection, but it is kept. */
 const selection = computed(() =>
   [...selected.value]
     .filter((u) => index.value.has(u) && selectable.value.has(u))
     .map((u) => ({ uuid: u, ...(index.value.get(u) as RowEntry) })),
 )
-watch(selection, (now) => {
-  if (now.length < selected.value.size) setSelected(new Set(now.map((x) => x.uuid)))
+watch([selection, searching], ([now, busy]) => {
+  if (!busy && now.length < selected.value.size) setSelected(new Set(now.map((x) => x.uuid)))
 })
 
 /* how many of the selected rows are inside closed ones and thus not visible */
@@ -2686,7 +2714,8 @@ onMounted(() => {
         <input v-model="onlyWithSubMuxes" type="checkbox" />
         {{ t('Only transponders with sub-muxes') }}
       </label>
-      <span v-if="hitsOn && serviceHitsTotal > serviceHitsShown" class="mux-tree__hits" role="status">
+      <span v-if="searching" class="mux-tree__searching" role="status">{{ t('Searching…') }}</span>
+      <span v-else-if="hitsOn && serviceHitsTotal > serviceHitsShown" class="mux-tree__hits" role="status">
         {{
           tn(
             'The first {0} of {1} service found: refine the filter',
@@ -3230,6 +3259,11 @@ onMounted(() => {
 
 .mux-tree__hits {
   color: var(--tvh-warning);
+  font-size: var(--tvh-text-sm);
+}
+
+.mux-tree__searching {
+  color: var(--tvh-text-muted);
   font-size: var(--tvh-text-sm);
 }
 
