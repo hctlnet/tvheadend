@@ -1278,6 +1278,7 @@ enum {
   STREAM_ARG_PIDS,
   STREAM_ARG_PROGRAM,
   STREAM_ARG_PATH,
+  STREAM_ARG_VARIANT,
 };
 
 static const char * const http_stream_args[] = {
@@ -1285,6 +1286,7 @@ static const char * const http_stream_args[] = {
   [STREAM_ARG_PIDS]    = "pids",
   [STREAM_ARG_PROGRAM] = "program",
   [STREAM_ARG_PATH]    = "path",
+  [STREAM_ARG_VARIANT] = "variant",
 };
 
 /* the value of one of them (NULL: not given) */
@@ -1906,7 +1908,7 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
   profile_chain_init(&prch, pro, ch, 1);
-  profile_chain_set_variant(&prch, ch, http_arg_get(&hc->hc_req_args, "variant"));
+  profile_chain_set_variant(&prch, ch, http_stream_arg(hc, STREAM_ARG_VARIANT));
   if (!profile_chain_open(&prch, NULL, hints, 0, qsize)) {
 
     s = subscription_create_from_channel(&prch,
@@ -2006,7 +2008,7 @@ udp_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
  hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
   profile_chain_init(&ustream->us_prch, pro, ch, 1);
-  profile_chain_set_variant(&ustream->us_prch, ch, http_arg_get(&hc->hc_req_args, "variant"));
+  profile_chain_set_variant(&ustream->us_prch, ch, http_stream_arg(hc, STREAM_ARG_VARIANT));
   if (!profile_chain_open(&ustream->us_prch, NULL, hints, 0, qsize)) {
 
     s = subscription_create_from_channel(&ustream->us_prch, NULL, weight ?: 100, "UDP",
@@ -2183,9 +2185,10 @@ page_playlist_args(http_connection_t *hc, htsbuf_queue_t *hq)
 static int
 page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
 {
-  htsbuf_queue_t *hq = &hc->hc_reply;
+  htsbuf_queue_t *hq = &hc->hc_reply, url;
   char buf[80], hostpath[512];
   const char *title, *ticket, *image, *delim;
+  char *text;
 
   if ((title = http_arg_get(&hc->hc_req_args, "title")) == NULL)
     title = "TVHeadend Stream";
@@ -2197,9 +2200,12 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
      <track>\r\n\
        <title>");
   htsbuf_append_and_escape_xml(hq, title);
-  htsbuf_qprintf(hq, "</title>\r\n\
-       <location>%s/%s", hostpath, remain);
-  delim = page_playlist_args(hc, hq);
+  htsbuf_append_str(hq, "</title>\r\n\
+       <location>");
+  /* The separators of the arguments have to be escaped, too. */
+  htsbuf_queue_init(&url, 0);
+  htsbuf_qprintf(&url, "%s/%s", hostpath, remain);
+  delim = page_playlist_args(hc, &url);
   switch (urlauth) {
   case URLAUTH_TICKET:
     ticket = http_arg_get(&hc->hc_req_args, "ticket");
@@ -2209,8 +2215,8 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
       ticket = access_ticket_create(buf, hc->hc_access);
       tvh_mutex_unlock(&global_lock);
     }
-    htsbuf_qprintf(hq, "%sticket=", delim);
-    htsbuf_append_and_escape_url(hq, ticket);
+    htsbuf_qprintf(&url, "%sticket=", delim);
+    htsbuf_append_and_escape_url(&url, ticket);
     break;
   case URLAUTH_CODE:
     ticket = http_arg_get(&hc->hc_req_args, "auth");
@@ -2218,13 +2224,17 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
       if (hc->hc_access && !strempty(hc->hc_access->aa_auth))
         ticket = hc->hc_access->aa_auth;
     if (!strempty(ticket)) {
-      htsbuf_qprintf(hq, "%sauth=", delim);
-      htsbuf_append_and_escape_url(hq, ticket);
+      htsbuf_qprintf(&url, "%sauth=", delim);
+      htsbuf_append_and_escape_url(&url, ticket);
     }
     break;
   default:
     break;
   }
+  text = htsbuf_to_string(&url);
+  htsbuf_queue_flush(&url);
+  htsbuf_append_and_escape_xml(hq, text);
+  free(text);
   htsbuf_append_str(hq, "</location>\n");
   image = http_arg_get(&hc->hc_req_args, "image");
   if (image) {
