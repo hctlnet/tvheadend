@@ -864,14 +864,17 @@ const pickMux = computed<GraphMux | null>(() => {
     c && c.freqMhz === p.freqMhz && c.pol === p.pol && muxes.value.find((m) => m.uuid === c.uuid)
   return chosen || (pickMuxes.value[0] ?? null)
 })
-/* A mux selected in the panel where several overlap. The pick moves to the
- * frequency of that mux, as it does for a click on the mux in its lane. */
+/* A mux selected in the panel where several overlap. If a carrier was found
+ * at the pick, the pick stays there and the mux is tuned to that carrier, even
+ * if its own frequency is outdated. Without a carrier the pick moves to the
+ * mux, as it does for a click on the mux in its lane, because the symbol rate
+ * has to be that of the mux as well. */
 function chooseMux(uuid: string) {
   const p = pick.value
   const m = muxes.value.find((x) => x.uuid === uuid)
   if (!p || !m) return
-  p.freqMhz = Math.round(m.freq) / 1000
-  p.mux = { uuid, freqMhz: p.freqMhz, pol: p.pol }
+  if (pickFound.value) p.mux = { uuid, freqMhz: p.freqMhz, pol: p.pol }
+  else setPick(m.freq, m.pol, carrierAt(m.pol, m.freq), m)
 }
 
 /* why there is no tune with what the panel has, '' there is: a frequency
