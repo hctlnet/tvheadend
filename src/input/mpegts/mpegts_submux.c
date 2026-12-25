@@ -124,6 +124,7 @@ struct mpegts_submux {
   tvh_mutex_t            sm_signal_lock;
   decap_signal_t         sm_signal;
   int                    sm_signal_valid;
+  int64_t                sm_signal_at;     /* when the stage last gave its values */
   /* what its stages count (decap_stats_t): the units they lost and dropped
    * as broken, shown as the transport errors of the sub-mux; asked by the
    * thread with the signal, kept under sm_signal_lock */
@@ -1494,6 +1495,7 @@ submux_signal_ask ( mpegts_submux_t *sm )
   tvh_mutex_lock(&sm->sm_signal_lock);
   sm->sm_signal = st;
   sm->sm_signal_valid = valid;
+  sm->sm_signal_at = mclk();
   sm->sm_stats_bad = bad;
   sm->sm_stats_lost = lost;
   tvh_mutex_unlock(&sm->sm_signal_lock);
@@ -1512,6 +1514,11 @@ submux_signal_pair ( uint64_t total, uint64_t errors, int *tc, int *ec )
   *tc = (int)total;
   *ec = (int)errors;
 }
+
+/* The stage is only asked while data arrives. If there has been none for this
+ * long, it receives nothing: the parent has stopped, or its tuner has lost the
+ * signal */
+#define SUBMUX_SIGNAL_OLD 3 /* s */
 
 /* once a second: the status of the sub-mux gets what the stage said - the
  * signal to noise ratio, the bits corrected, the blocks lost - and the
@@ -1546,6 +1553,8 @@ submux_monitor_cb ( void *aux )
   tvh_mutex_lock(&sm->sm_signal_lock);
   st = sm->sm_signal;
   valid = sm->sm_signal_valid;
+  if (sm->sm_signal_at + sec2mono(SUBMUX_SIGNAL_OLD) < mclk())
+    st.lock = 0;
   bad = sm->sm_stats_bad;
   lost = sm->sm_stats_lost;
   tvh_mutex_unlock(&sm->sm_signal_lock);
@@ -2252,6 +2261,16 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
            parent->mm_nicename,
            svc ? ", through its service" : "", mm->mm_sub_chain);
 
+  /* the values of its last reception no longer apply: until a stage has
+   * reported something, there is no signal */
+  if (sm->sm_signal_link >= 0) {
+    tvh_mutex_lock(&mmi->tii_stats_mutex);
+    mmi->tii_stats.signal = 0;
+    mmi->tii_stats.signal_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
+    mmi->tii_stats.snr = 0;
+    mmi->tii_stats.snr_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
+    tvh_mutex_unlock(&mmi->tii_stats_mutex);
+  }
   if (sm->sm_signal_link >= 0 || sm->sm_stats_any)
     mtimer_arm_rel(&sm->sm_monitor, submux_monitor_cb, sm, sec2mono(1));
 
