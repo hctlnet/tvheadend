@@ -190,6 +190,7 @@ import {
   columnLabel,
   COLUMN_PRESETS,
   COLUMN_WIDTH,
+  ACTION_WIDTH,
   FIXED_WIDTH,
   NAME_MIN_WIDTH,
   CUSTOM_VIEW,
@@ -496,7 +497,7 @@ function fieldCellText(r: FlatRow, fc: FieldColumn): string {
 const tableMinWidth = computed(() => {
   const columns = TREE_COLUMNS.reduce((n, c) => n + (col.value[c] ? COLUMN_WIDTH[c] : 0), 0)
   const fields = fieldCols.value.reduce((n, c) => n + c.width, 0)
-  return `${NAME_MIN_WIDTH + FIXED_WIDTH.select + FIXED_WIDTH.on + FIXED_WIDTH.action + columns + fields}px`
+  return `calc(${NAME_MIN_WIDTH + FIXED_WIDTH.select + FIXED_WIDTH.on + columns + fields}px + ${ACTION_WIDTH})`
 })
 const px = (n: number) => ({ width: `${n}px` })
 
@@ -2824,7 +2825,7 @@ onMounted(() => {
           </template>
           <col v-for="fc in fieldCols" :key="fc.field" :style="px(fc.width)" />
           <col :style="px(FIXED_WIDTH.on)" />
-          <col :style="px(FIXED_WIDTH.action)" />
+          <col :style="{ width: `calc(${ACTION_WIDTH})` }" />
         </colgroup>
         <thead>
           <tr aria-rowindex="1">
@@ -3492,7 +3493,6 @@ onMounted(() => {
   text-align: center;
 }
 
-.mux-tree__scan,
 /* (the buttons of the action menu: as small as the others of the toolbar) */
 .mux-tree__service-actions :deep(.action-menu__btn) {
   height: 29px;
@@ -3500,6 +3500,7 @@ onMounted(() => {
   font-size: var(--tvh-text-sm);
 }
 
+.mux-tree__scan,
 .mux-tree__play,
 .mux-tree__info-btn,
 .mux-tree__key,
