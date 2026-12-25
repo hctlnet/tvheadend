@@ -30,13 +30,18 @@
 
 #define HLS_SI_TBL_ANALYZE (4*188)
 
+/* Failed requests in a row that are repeated without a longer pause */
+#define HLS_FAST_RETRIES 20
+/* The same before the source has worked for the first time */
+#define HLS_FIRST_RETRIES 3
+
 typedef struct http_priv {
   iptv_input_t  *mi;
   iptv_mux_t    *im;
   http_client_t *hc;
   gtimer_t       kick_timer;
   uint8_t        shutdown;
-  uint8_t        started;
+  uint8_t        started;       /* the source works */
   uint8_t        unpause;
   sbuf_t         m3u_sbuf;
   sbuf_t         key_sbuf;
@@ -46,6 +51,10 @@ typedef struct http_priv {
   int64_t        hls_seq;       /* number of the next segment */
   int64_t        hls_list_seq;  /* number of the first segment in the newest list */
   int            hls_list_back; /* the last list was older than the newest one */
+  int            hls_duration;  /* target duration in seconds */
+  int            hls_failed;    /* requests that have failed in a row */
+  uint8_t        hls_loading;   /* the current request is for a segment */
+  uint8_t        hls_waiting;   /* no request, iptv_http_reload() is scheduled */
   char          *hls_url;
   uint8_t        hls_url2;
   uint8_t        hls_encrypted;
@@ -63,7 +72,9 @@ typedef struct http_priv {
 
 /***/
 
+static int iptv_http_complete ( http_client_t *hc );
 static int iptv_http_complete_key ( http_client_t *hc );
+static void iptv_http_failed ( http_client_t *hc );
 
 /*
  *
@@ -94,6 +105,7 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
         hp->hls_url = strdup(hp->hc->hc_url);
     }
     if (seq >= 0) {
+      hp->hls_duration = MINMAX(htsmsg_get_s64_or_default(m, "targetduration", 2), 1, 20);
       num = 0;
       if (items)
         HTSMSG_FOREACH(f, items) num++;
@@ -332,6 +344,7 @@ iptv_http_data
     sbuf_append(sb, buf, len);
   }
   hp->off += len;
+  hp->started = 1;
 
   if (len > 0)
     if (iptv_input_recv_packets(im, len) == 1)
@@ -348,24 +361,26 @@ iptv_http_data
 /*
  * Complete data
  */
-static void
+static int
 iptv_http_reconnect ( http_client_t *hc, const char *url )
 {
   url_t u;
-  int r;
+  int r = -EINVAL;
 
   urlinit(&u);
   if (!urlparse(url, &u)) {
     tvh_mutex_lock(&hc->hc_mutex);
     hc->hc_keepalive = 0;
+    hc->hc_redirects = 0;       /* a new request */
     r = http_client_simple_reconnect(hc, &u, HTTP_VERSION_1_1);
     tvh_mutex_unlock(&hc->hc_mutex);
     if (r < 0)
-      tvherror(LS_IPTV, "cannot reopen http client: %d'", r);
+      tvherror(LS_IPTV, "cannot reopen http client: %d", r);
   } else {
     tvherror(LS_IPTV, "m3u url invalid '%s'", url);
   }
   urlreset(&u);
+  return r;
 }
 
 /*
@@ -379,9 +394,21 @@ iptv_http_reload ( http_client_t *hc )
 
   if (hp == NULL || hp->shutdown || hp->hls_url == NULL)
     return;
+  hp->hls_waiting = 0;
   if (hc->hc_efd == NULL)
     http_client_register(hc);
-  iptv_http_reconnect(hc, hp->hls_url);
+  if (iptv_http_reconnect(hc, hp->hls_url) < 0)
+    iptv_http_failed(hc);
+}
+
+static void
+iptv_http_reload_later ( http_client_t *hc, http_priv_t *hp, int ms )
+{
+  htsmsg_destroy(hp->hls_m3u);
+  hp->hls_m3u = NULL;
+  hp->hls_url2 = 0;
+  hp->hls_waiting = 1;
+  http_client_call_later(hc, ms, iptv_http_reload);
 }
 
 /*
@@ -392,20 +419,76 @@ iptv_http_reload ( http_client_t *hc )
 static int
 iptv_http_wait_for_segment ( http_client_t *hc, http_priv_t *hp )
 {
-  htsmsg_t *m = hp->hls_m3u;
-  int64_t duration;
-
-  if (m == NULL || hp->hls_url == NULL || htsmsg_get_bool_or_default(m, "x-endlist", 0))
+  if (hp->hls_m3u == NULL || hp->hls_url == NULL)
     return 0;
-  duration = htsmsg_get_s64_or_default(m, "targetduration", 2);
-  duration = MINMAX(duration, 1, 20);
-  hp->hls_m3u = NULL;
-  hp->hls_url2 = 0;
-  htsmsg_destroy(m);
-  tvhdebug(LS_IPTV, "HLS - no new segment after %"PRId64", trying again in %"PRId64" ms",
-           hp->hls_seq - 1, duration * 500);
-  http_client_call_later(hc, duration * 500, iptv_http_reload);
+  if (htsmsg_get_bool_or_default(hp->hls_m3u, "x-endlist", 0)) {
+    tvhdebug(LS_IPTV, "HLS - end of the list after segment %"PRId64, hp->hls_seq - 1);
+    return 1;
+  }
+  hp->started = 1;
+  tvhdebug(LS_IPTV, "HLS - no new segment after %"PRId64", trying again in %d ms",
+           hp->hls_seq - 1, hp->hls_duration * 500);
+  iptv_http_reload_later(hc, hp, hp->hls_duration * 500);
   return 1;
+}
+
+/*
+ * A request has failed. A live playlist is loaded again after a while: the
+ * segment may have been late, or another server behind the same name may answer
+ * the next time. If nothing has worked so far, the services look for another
+ * source. If a stream without a playlist breaks off, nothing is done here: the
+ * services notice on their own that there is no more data.
+ */
+static void
+iptv_http_failed ( http_client_t *hc )
+{
+  http_priv_t *hp = hc->hc_aux;
+  int ms;
+
+  if (hp->hls_url && (hp->started || hp->hls_failed < HLS_FIRST_RETRIES)) {
+    if (hc->hc_data_complete == iptv_http_complete_key) {
+      hc->hc_data_complete = iptv_http_complete;
+      free(hp->hls_key_url);
+      hp->hls_key_url = NULL;
+      free(hp->hls_url_after_key);
+      hp->hls_url_after_key = NULL;
+    }
+    /* repeat this segment unless a part of it has been played */
+    if (hp->hls_loading && hp->off == 0)
+      hp->hls_seq--;
+    hp->hls_loading = 0;
+    hp->m3u_header = 0;
+    ms = hp->hls_failed < HLS_FAST_RETRIES ? hp->hls_duration * 500 : 20000;
+    if (hp->hls_failed++ == 0)
+      tvhwarn(LS_IPTV, "HLS - a request to %s has failed, loading the list again", hc->hc_host);
+    else
+      tvhdebug(LS_IPTV, "HLS - %d requests to %s have failed, trying again in %d ms",
+               hp->hls_failed, hc->hc_host, ms);
+    iptv_http_reload_later(hc, hp, ms);
+    return;
+  }
+  if (hp->started || http_client_callback_lock(hc, &global_lock))
+    return;
+  if (!hp->shutdown)
+    iptv_input_tune_failed(hp->im);
+  tvh_mutex_unlock(&global_lock);
+}
+
+/*
+ * Check the status of a complete response. A redirection is not the end of the
+ * request, and the client follows it.
+ */
+static int
+iptv_http_response_ok ( http_client_t *hc )
+{
+  if (hc->hc_code == HTTP_STATUS_OK)
+    return 1;
+  if (!http_client_is_redirected(hc)) {
+    tvhlog(((http_priv_t *)hc->hc_aux)->started ? LOG_DEBUG : LOG_ERR, LS_IPTV,
+           "%s:%d answers with the status %d", hc->hc_host, hc->hc_port, hc->hc_code);
+    iptv_http_failed(hc);
+  }
+  return 0;
 }
 
 static int
@@ -417,10 +500,18 @@ iptv_http_complete
   char *url;
   htsmsg_t *m, *m2;
   int64_t seq;
-  int r, i;
+  int r = -EINVAL, i;
 
-  if (hp == NULL || hp->shutdown || hp->im == NULL)
+  if (hp == NULL || hp->shutdown || hp->im == NULL || !iptv_http_response_ok(hc))
     return 0;
+
+  if (hp->hls_loading) {
+    hp->hls_loading = 0;
+    if (hp->hls_failed > 0)
+      tvhdebug(LS_IPTV, "HLS - segment %"PRId64" arrived after %d failed requests",
+               hp->hls_seq - 1, hp->hls_failed);
+    hp->hls_failed = 0;
+  }
 
   if (hp->m3u_header) {
     hp->m3u_header = 0;
@@ -441,9 +532,15 @@ url:
       /* the key belongs to the previous segment */
       htsmsg_destroy(hp->hls_key);
       hp->hls_key = NULL;
-      if (!iptv_http_wait_for_segment(hc, hp))
+      if (!iptv_http_wait_for_segment(hc, hp)) {
         tvherror(LS_IPTV, "m3u contents parsing failed");
+        iptv_http_failed(hc);
+      }
       goto fin;
+    }
+    if (hp->hls_url2) {
+      hp->hls_loading = 1;
+      hp->off = 0;
     }
     /* An encrypted segment may be followed by a clear one (an advertisement) */
     hp->hls_encrypted = 0;
@@ -487,8 +584,10 @@ url:
     }
     tvhtrace(LS_IPTV, "m3u url: '%s'", url);
 new_m3u:
-    iptv_http_reconnect(hc, url);
+    r = iptv_http_reconnect(hc, url);
 end:
+    if (r < 0)
+      iptv_http_failed(hc);
     free(url);
 fin:
     htsmsg_destroy(m);
@@ -519,21 +618,35 @@ iptv_http_complete_key
 {
   http_priv_t *hp = hc->hc_aux;
 
-  if (hp == NULL || hp->shutdown)
+  if (hp == NULL || hp->shutdown || !iptv_http_response_ok(hc))
     return 0;
   tvhtrace(LS_IPTV, "received key len %d", hp->key_sbuf.sb_ptr);
   if (hp->key_sbuf.sb_ptr != AES_BLOCK_SIZE) {
-    tvherror(LS_IPTV, "AES-128 key wrong length (%d)\n", hp->key_sbuf.sb_ptr);
+    tvherror(LS_IPTV, "AES-128 key wrong length (%d)", hp->key_sbuf.sb_ptr);
+    iptv_http_failed(hc);
     return 0;
   }
   AES_set_decrypt_key(hp->key_sbuf.sb_data, 128, &hp->hls_aes128.key);
   hc->hc_data_complete = iptv_http_complete;
-  iptv_http_reconnect(hc, hp->hls_url_after_key);
+  if (iptv_http_reconnect(hc, hp->hls_url_after_key) < 0)
+    iptv_http_failed(hc);
   free(hp->hls_url_after_key);
   hp->hls_url_after_key = NULL;
   htsmsg_destroy(hp->hls_key);
   hp->hls_key = NULL;
   return 0;
+}
+
+/*
+ * The connection is closed, or it could not be made
+ */
+static void
+iptv_http_closed ( http_client_t *hc, int err )
+{
+  http_priv_t *hp = hc->hc_aux;
+
+  if (err != 0 && !hp->shutdown && !hp->hls_waiting)
+    iptv_http_failed(hc);
 }
 
 /*
@@ -557,6 +670,7 @@ iptv_http_create_header
 static void
 iptv_http_free( http_priv_t *hp )
 {
+  hp->shutdown = 1;
   if (hp->hc)
     http_client_close(hp->hc);
   sbuf_free(&hp->m3u_sbuf);
@@ -586,8 +700,9 @@ iptv_http_start
   hp = tvh_calloc(1, sizeof(*hp));
   hp->mi = mi;
   hp->im = im;
-  if (!(hc = http_client_connect(hp, HTTP_VERSION_1_1, u->scheme,
-                                 u->host, u->port, NULL))) {
+  hp->hls_duration = 2;
+  if (!(hc = http_client_create(hp, HTTP_VERSION_1_1, u->scheme,
+                                u->host, u->port, NULL))) {
     iptv_http_free(hp);
     return SM_CODE_TUNING_FAILED;
   }
@@ -595,6 +710,7 @@ iptv_http_start
   hc->hc_hdr_received    = iptv_http_header;
   hc->hc_data_received   = iptv_http_data;
   hc->hc_data_complete   = iptv_http_complete;
+  hc->hc_conn_closed     = iptv_http_closed;
   hc->hc_handle_location = 1;        /* allow redirects */
   hc->hc_io_size         = 128*1024; /* increase buffering */
   hp->hc = hc;
