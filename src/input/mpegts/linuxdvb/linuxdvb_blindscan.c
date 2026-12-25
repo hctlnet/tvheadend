@@ -79,6 +79,7 @@
 #define BS_BAND_OVERLAP 50000     /* kHz each band is taken into the other */
 #define BS_POINTS     65536       /* of a slice at most (1638 MHz) */
 #define BS_CANDIDATES 512
+#define BS_MAX_BW     100000      /* kHz of the widest carrier without Unicable, as for a blind tune */
 #define BS_WEIGHT     SUBSCRIPTION_PRIO_SCAN_USER /* what weighs less makes room */
 
 #define LB_LIVE_IDLE_MS   15000   /* the page asks every few seconds: not for this long, the live view ends */
@@ -439,6 +440,7 @@ lb_window_spectrum ( linuxdvb_blindscan_t *lb, const lb_win_t *w,
                      uint32_t *fbuf, int32_t *lbuf )
 {
   long n, i;
+  int64_t last, step;
   uint32_t t;
   int32_t v;
 
@@ -446,6 +448,15 @@ lb_window_spectrum ( linuxdvb_blindscan_t *lb, const lb_win_t *w,
   if (n <= 0) {
     if (n == 0)
       lb_fail(lb, "empty spectrum from %u to %u kHz", w->ifl, w->ifh);
+    return -1;
+  }
+  /* A driver may give up halfway and still hand over what it has as if it
+   * were complete. Nobody would notice that the carriers behind it are
+   * missing. (The last point may be a step or two short of the end.) */
+  last = fbuf[n - 1];
+  step = (last - fbuf[0]) / MAX(1, n - 1);
+  if (last + MAX(1000, 2 * step) < w->ifh) {
+    lb_fail(lb, "the spectrum from %u to %u kHz ends at %u kHz", w->ifl, w->ifh, fbuf[n - 1]);
     return -1;
   }
   if (w->dir < 0)
@@ -659,6 +670,10 @@ lb_thread ( void *aux )
   char pol;
 
   dvb_blindscan_params_default(&prm);
+  /* By default, carriers wider than a user band of Unicable are left out.
+   * Without Unicable the tuner receives them as well. */
+  if (!lb->lb_unicable)
+    prm.max_bw_khz = BS_MAX_BW;
   if (fbuf == NULL || lbuf == NULL || lb_rotor(lb))
     goto end;
 
@@ -1891,9 +1906,9 @@ linuxdvb_blindscan_tune
   pol = pols[0] == 'V' ? DVB_POLARISATION_VERTICAL : DVB_POLARISATION_HORIZONTAL;
   if (range == 0)
     range = MIN(20000, MAX(4000, sr / 1000 * 2));
-  /* kHz around the frequency (the driver gets it in Hz, 32 bit) */
-  if (range > 100000)
-    range = 100000;
+  /* kHz around the frequency; the stid135 driver refuses anything below
+   * 100 kHz or above 70 MHz */
+  range = MINMAX(range, 100, 70000);
   /* (not named: the one at the frequency, of several the nearest) */
   if (lm == NULL)
     lm = lb_mux_at(mn, freq, sr, pol);
