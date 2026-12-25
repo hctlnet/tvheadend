@@ -523,7 +523,7 @@ rtsp_manage_descramble(session_t *rs)
   mpegts_service_t *s, *master;
   slave_subscription_t *sub;
   mpegts_apids_t pmt_pids;
-  size_t si;
+  size_t si, count;
   int i, used = 0;
 
   if (rtsp_descramble <= 0)
@@ -549,24 +549,22 @@ rtsp_manage_descramble(session_t *rs)
     }
   }
 
-  /* Remove already used or no-longer required services */
-  for (si = 0; si < master->s_slaves.is_count; si++) {
+  /* Keep the services that are still required and remove the others. When one
+   * is removed, the next one takes its place. */
+  for (si = 0; si < master->s_slaves.is_count; ) {
     s = (mpegts_service_t *)master->s_slaves.is_array[si];
-    if (idnode_set_remove(found, &s->s_id)) {
+    count = master->s_slaves.is_count;
+    if (idnode_set_remove(found, &s->s_id))
       used++;
-    } else if (!idnode_set_exists(found, &s->s_id)) {
+    else
       rtsp_slave_remove(rs, master, s);
-      if(si)
-          si--;
-    }
+    if (master->s_slaves.is_count == count)
+      si++;
   }
 
   /* Add new ones */
-  for (si = 0; used < rtsp_descramble && si < found->is_count; si++, used++) {
-    s = (mpegts_service_t *)found->is_array[si];
-    rtsp_slave_add(rs, master, s);
-    idnode_set_remove(found, &s->s_id);
-  }
+  for (si = 0; used < rtsp_descramble && si < found->is_count; si++, used++)
+    rtsp_slave_add(rs, master, (mpegts_service_t *)found->is_array[si]);
   if (si < found->is_count)
     tvhwarn(LS_SATIPS, "%i/%s/%i: limit for descrambled services reached (wanted %zd allowed %d)",
             rs->frontend, rs->session, rs->stream,
