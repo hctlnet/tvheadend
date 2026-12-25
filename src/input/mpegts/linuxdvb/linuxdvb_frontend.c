@@ -3637,6 +3637,11 @@ static linuxdvb_tbl_t fec_tbl[] = {
   { .t = DVB_FEC_28_45,               .l = FEC_28_45 },
   { .t = DVB_FEC_32_45,               .l = FEC_32_45 },
   { .t = DVB_FEC_77_90,               .l = FEC_77_90 },
+#if ENABLE_LINUXDVB_NEUMO
+  /* not in the mainline headers */
+  { .t = DVB_FEC_29_45,               .l = FEC_29_45 },
+  { .t = DVB_FEC_31_45,               .l = FEC_31_45 },
+#endif
 #endif
   { .t = TABLE_EOD }
 };
@@ -3674,6 +3679,8 @@ static linuxdvb_tbl_t mod_tbl[] = {
   /* not in the mainline headers */
   { .t = DVB_MOD_APSK_128,            .l = APSK_128 },
   { .t = DVB_MOD_APSK_256,            .l = APSK_256 },
+  { .t = DVB_MOD_APSK_128_L,          .l = APSK_128_L },
+  { .t = DVB_MOD_APSK_256_L,          .l = APSK_256_L },
 #endif
 #endif
   { .t = TABLE_EOD }
