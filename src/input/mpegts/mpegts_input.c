@@ -1082,11 +1082,13 @@ mpegts_input_close_service ( mpegts_input_t *mi, mpegts_service_t *s )
 
     mpegts_service_update_slave_pids(s, NULL, 1);
 
-  } else {
-    mpegts_input_close_pids(mi, mm, s, 1);
   }
 
 no_pids:
+  /* The PMT may have changed since the service was opened. In this case, the
+   * PIDs of streams that are gone or the previous PCR and PMT PIDs are still
+   * open. */
+  mpegts_input_close_pids(mi, mm, s, 1);
   tvh_mutex_unlock(&s->s_stream_mutex);
   tvh_mutex_unlock(&mi->mi_output_lock);
 

@@ -937,14 +937,16 @@ service_destroy(service_t *t, int delconf)
 
   idnode_save_check(&t->s_id, delconf);
 
-  if(t->s_delete != NULL)
-    t->s_delete(t, delconf);
-
   service_mapper_remove(t);
 
   while((s = LIST_FIRST(&t->s_subscriptions)) != NULL)
     subscription_unlink_service(s, SM_CODE_SOURCE_DELETED);
   subscription_service_destroyed(t);
+
+  /* The service is no longer running, so no other thread uses what is freed
+   * here. */
+  if(t->s_delete != NULL)
+    t->s_delete(t, delconf);
 
   bouquet_destroy_by_service(t, delconf);
 
