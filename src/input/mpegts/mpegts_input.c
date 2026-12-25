@@ -1312,6 +1312,8 @@ mpegts_input_queue_packets
   tvh_mutex_lock(&mi->mi_input_lock);
   if (mmi->mmi_mux->mm_active == mmi) {
     if (mi->mi_input_queue_size < 50*1024*1024) {
+      mp->mp_gap = mmi->mmi_gap;
+      mmi->mmi_gap = 0;
       mi->mi_input_queue_size += len;
       memoryinfo_alloc(&mpegts_input_queue_memoryinfo, sizeof(mpegts_packet_t) + len);
       mpegts_mux_grab(mp->mp_mux);
@@ -1323,11 +1325,22 @@ mpegts_input_queue_packets
       if (tvhlog_limit(&mi->mi_input_queue_loglimit, 10))
         tvhwarn(LS_MPEGTS, "too much queued input data (over 50MB) for %s, discarding new", mi->mi_name);
       tprofile_queue_drop(&mi->mi_qprofile, id, len);
+      mmi->mmi_gap = 1;
       free(mp);
     }
   } else {
     free(mp);
   }
+  tvh_mutex_unlock(&mi->mi_input_lock);
+}
+
+void
+mpegts_input_data_lost ( mpegts_mux_instance_t *mmi )
+{
+  mpegts_input_t *mi = mmi->mmi_input;
+
+  tvh_mutex_lock(&mi->mi_input_lock);
+  mmi->mmi_gap = 1;
   tvh_mutex_unlock(&mi->mi_input_lock);
 }
 
@@ -1682,6 +1695,39 @@ mpegts_input_recv_service(service_t *s, const mpegts_pid_sub_t *mps,
   ts_recv_packet1((mpegts_service_t*)s, tspos, pid, tsb, llen, f);
 }
 
+/*
+ * Check the continuity counters of packets of a PID that carry payload.
+ * Returns the number of jumps. A packet that is sent twice is not one of them,
+ * nor is a jump that the packet itself announces (ISO/IEC 13818-1, 2.4.3.3).
+ */
+static int
+mpegts_input_cc_check
+  ( mpegts_mux_t *mm, mpegts_pid_t *mp, const uint8_t *tsb, int len )
+{
+  const uint8_t *end = tsb + len;
+  uint8_t cc, next = mp->mp_cc, twice = mp->mp_cc_twice;
+  int errors = 0;
+
+  for (; tsb < end; tsb += 188) {
+    cc = tsb[3] & 0x0f;
+    if (next != 0xff && next != cc) {
+      if (!twice && ((cc + 1) & 0x0f) == next) {
+        twice = 1;
+        continue;
+      }
+      if (!(tsb[3] & 0x20) || tsb[4] == 0 || !(tsb[5] & 0x80)) {
+        tvhtrace(LS_MPEGTS, "%s: pid %04X cc err %2d != %2d", mm->mm_nicename, mp->mp_pid, cc, next);
+        errors++;
+      }
+    }
+    twice = 0;
+    next = (cc + 1) & 0x0f;
+  }
+  mp->mp_cc = next;
+  mp->mp_cc_twice = twice;
+  return errors;
+}
+
 /* the ring content of slow tables is queued up to this, half the queue */
 #define MPEGTS_BACKLOG_TABLE_QUEUE (1024 * 1024)
 
@@ -1697,8 +1743,7 @@ mpegts_input_process
     const uint8_t *data, int len, int cc_restart, uint8_t *backlog )
 {
   uint16_t pid, pid2;
-  uint8_t cc, cc2;
-  const uint8_t *tsb = data, *tsb2, *tsb2_end;
+  const uint8_t *tsb = data;
   int llen;
   int type = 0, ft;
   mpegts_pid_t *mp;
@@ -1709,7 +1754,7 @@ mpegts_input_process
   mpegts_mux_instance_t *mmi;
   mpegts_table_feed_t *mtf;
   uint64_t tspos;
-  int es_packets = 0;
+  int cc_errors, es_packets = 0, es_errors = 0;
 
   /* data of a mux that runs on another input now (queued here before it
    * moved, from the tune before): its PIDs, services and tables belong to
@@ -1793,19 +1838,14 @@ mpegts_input_process
 
       /* Low level CC check */
       if ((tsb[3] & 0x10) && !backlog) {
-        for (tsb2 = tsb, tsb2_end = tsb + llen, cc2 = mp->mp_cc;
-             tsb2 < tsb2_end; tsb2 += 188) {
-          cc = tsb2[3] & 0x0f;
-          if (cc2 != 0xff && cc2 != cc) {
-            tvhtrace(LS_MPEGTS, "%s: pid %04X cc err %2d != %2d", mm->mm_nicename, pid, cc, cc2);
-            atomic_add(&mmi->tii_stats.cc, 1);
-          }
-          cc2 = (cc + 1) & 0xF;
-        }
-        mp->mp_cc = cc2;
+        cc_errors = mpegts_input_cc_check(mm, mp, tsb, llen);
+        if (cc_errors)
+          atomic_add(&mmi->tii_stats.cc, cc_errors);
         if ((mp->mp_type & (MPS_SERVICE | MPS_RAW)) &&
-            !(mp->mp_type & (MPS_TABLE | MPS_FTABLE)))
+            !(mp->mp_type & (MPS_TABLE | MPS_FTABLE))) {
           es_packets += llen / 188;
+          es_errors += cc_errors + (tsb[1] >> 7); /* (0x80: transport error) */
+        }
       }
 
       type = mp->mp_type;
@@ -1932,6 +1972,8 @@ done:
   atomic_add(&mmi->tii_stats.bps, llen);
   if (es_packets)
     atomic_add(&mmi->mmi_es_packets, es_packets);
+  if (es_errors)
+    atomic_add(&mmi->mmi_rx_errors, es_errors);
   mm->mm_input_pos += llen;
   return llen;
 }
@@ -2145,7 +2187,12 @@ mpegts_input_process_packet
   dvbbuffer_span_t sp;
   const uint8_t *data;
   int len, bytes = 0, cc_restart = mpkt->mp_cc_restart;
+#endif
 
+  if (mpkt->mp_gap && mm && mm->mm_active)
+    atomic_set(&mm->mm_active->mmi_rx_dropped, 1);
+
+#if ENABLE_DVBBUFFER
   /* the ring and the marks belong to the input the mux runs on (they are
    * used under its mi_output_lock): a chunk queued here before the mux
    * moved to another input goes (mpegts_input_process()) */

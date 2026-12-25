@@ -67,6 +67,11 @@ int dvb_path_meter_bad ( int bits, int n );
 int dvb_path_meter_feed
   ( dvb_path_meter_t *m, int64_t now, int locked, uint32_t errors, uint32_t packets );
 
+/* Data have been lost on the way from the driver to here, so the current window
+ * says nothing about the reception. It does not count, and the next one begins
+ * after a while, as after the first lock */
+void dvb_path_meter_drop ( dvb_path_meter_t *m, int64_t now );
+
 /* the mean of the packets of the windows that count */
 uint32_t dvb_path_meter_data ( const dvb_path_meter_t *m );
 

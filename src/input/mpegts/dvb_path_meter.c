@@ -112,6 +112,17 @@ dvb_path_meter_feed
   return r;
 }
 
+void
+dvb_path_meter_drop ( dvb_path_meter_t *m, int64_t now )
+{
+  /* (without a lock, there is no window) */
+  if (m->from == 0)
+    return;
+  m->from = now + DVB_MUX_Q_SETTLE;
+  m->next = 0;
+  m->prev = 0;
+}
+
 uint32_t
 dvb_path_meter_data ( const dvb_path_meter_t *m )
 {

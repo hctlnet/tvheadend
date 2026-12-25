@@ -2739,29 +2739,32 @@ linuxdvb_frontend_search_again ( linuxdvb_frontend_t *lfe, fe_status_t fe_status
 
 /*
  * The data of a tune through its way (DVB-S, a position a fixed dish and
- * a rotor both reach, or one of them): its errors - the continuity and
- * transport errors of the transponder and of its running sub-muxes (they
- * count what their stages lose as transport errors, submux_monitor_cb) -
- * and the packets of its streams go to the meter (dvb_path_meter.h), and
- * its windows to the transponder (dvb_mux_quality_seen)
+ * a rotor both reach, or one of them): the errors of the reception, on the
+ * transponder and on its running sub-muxes (mmi_rx_errors), and the packets
+ * of its streams go to the meter (dvb_path_meter.h), and its windows to the
+ * transponder (dvb_mux_quality_seen)
  */
 
 /* by how much the errors of mm and of its running sub-muxes grew since the
  * last look, and the packets of mm. Each by itself: the counters live as
  * long as the instance, a sub-mux that starts brings those of earlier (the
- * first look at a start only takes them; fewer than before: cleared) */
+ * first look at a start only takes them). dropped is set if this computer
+ * has lost data of one of them since */
 static void
-linuxdvb_frontend_q_count ( mpegts_mux_t *mm, int depth, uint32_t *errors, uint32_t *packets )
+linuxdvb_frontend_q_count
+  ( mpegts_mux_t *mm, int depth, uint32_t *errors, uint32_t *packets, int *dropped )
 {
   mpegts_mux_instance_t *mmi = mm->mm_active;
   mpegts_mux_t *sub;
   uint32_t e, p;
 
   if (mmi) {
-    e = (uint32_t)atomic_get(&mmi->tii_stats.cc) + (uint32_t)atomic_get(&mmi->tii_stats.te);
+    if (atomic_exchange(&mmi->mmi_rx_dropped, 0))
+      *dropped = 1;
+    e = (uint32_t)atomic_get(&mmi->mmi_rx_errors);
     p = (uint32_t)atomic_get(&mmi->mmi_es_packets);
     if (mmi->mmi_q_seen) {
-      *errors += e > mmi->mmi_q_errors ? e - mmi->mmi_q_errors : 0;
+      *errors += e - mmi->mmi_q_errors;
       if (depth == 0)
         *packets += p - mmi->mmi_q_packets;
     }
@@ -2772,7 +2775,7 @@ linuxdvb_frontend_q_count ( mpegts_mux_t *mm, int depth, uint32_t *errors, uint3
   if (depth < 3)
     MPEGTS_SUBMUX_FOREACH(sub, mm)
       if (sub->mm_active)
-        linuxdvb_frontend_q_count(sub, depth + 1, errors, packets);
+        linuxdvb_frontend_q_count(sub, depth + 1, errors, packets, dropped);
 }
 
 /* the way whose data are bad just now, MM_PATH_NONE else */
@@ -2780,12 +2783,17 @@ static int
 linuxdvb_frontend_q_sample ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int locked )
 {
   uint32_t errors = 0, packets = 0;
-  int path;
+  int path, dropped = 0;
 
   if (mm == NULL || (path = mm->mm_path_tune) <= MM_PATH_NONE || path >= MM_PATHS ||
       !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
     return MM_PATH_NONE;
-  linuxdvb_frontend_q_count(mm, 0, &errors, &packets);
+  linuxdvb_frontend_q_count(mm, 0, &errors, &packets, &dropped);
+  /* (what this computer has lost says nothing about the way) */
+  if (dropped) {
+    dvb_path_meter_drop(&lfe->lfe_q, mono2sec(mclk()));
+    return MM_PATH_NONE;
+  }
   if (dvb_path_meter_feed(&lfe->lfe_q, mono2sec(mclk()), locked, errors, packets) &&
       dvb_mux_quality_seen(mm, path, &lfe->lfe_q))
     return path;
@@ -3575,6 +3583,7 @@ linuxdvb_frontend_input_thread ( void *aux )
         continue;
       if (errno == EOVERFLOW) {
         tvhwarn(LS_LINUXDVB, "%s - read() EOVERFLOW", name);
+        mpegts_input_data_lost(mmi);
         continue;
       }
       tvherror(LS_LINUXDVB, "%s - read() error %d (%s)",

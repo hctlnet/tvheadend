@@ -130,6 +130,12 @@ struct mpegts_submux {
   int                    sm_stats_any;     /* a stage counts */
   uint64_t               sm_stats_bad;
   uint64_t               sm_stats_told;    /* ... of it in the transport errors (the monitor) */
+  /* The part of it that was missing before a stage. This is a fault of the
+   * reception, unless the queue of the sub-mux has dropped something. A broken
+   * unit, on the other hand, may have been broadcast like that */
+  uint64_t               sm_stats_lost;
+  uint64_t               sm_stats_lost_told;
+  size_t                 sm_dropped_told;  /* the drops of the queue known to the monitor */
   mtimer_t               sm_monitor;
   uint64_t               sm_in_packets;
   uint64_t               sm_out_packets;
@@ -1469,7 +1475,7 @@ submux_signal_ask ( mpegts_submux_t *sm )
   const submux_link_t *l;
   decap_signal_t st;
   decap_stats_t ss;
-  uint64_t bad = 0;
+  uint64_t bad = 0, lost = 0;
   int valid = 0, i;
 
   memset(&st, 0, sizeof(st));
@@ -1480,13 +1486,16 @@ submux_signal_ask ( mpegts_submux_t *sm )
   for (i = 0; sm->sm_stats_any && i < sm->sm_nlinks; i++) {
     l = &sm->sm_links[i];
     memset(&ss, 0, sizeof(ss));
-    if (l->sl_inst && DECAP_STAGE_HAS(l->sl_stage, stats) && l->sl_stage->stats(l->sl_inst, &ss) == 0)
+    if (l->sl_inst && DECAP_STAGE_HAS(l->sl_stage, stats) && l->sl_stage->stats(l->sl_inst, &ss) == 0) {
       bad += ss.lost + ss.errors;
+      lost += ss.lost;
+    }
   }
   tvh_mutex_lock(&sm->sm_signal_lock);
   sm->sm_signal = st;
   sm->sm_signal_valid = valid;
   sm->sm_stats_bad = bad;
+  sm->sm_stats_lost = lost;
   tvh_mutex_unlock(&sm->sm_signal_lock);
   sm->sm_signal_next = mclk() + ms2mono(500);
 }
@@ -1522,15 +1531,23 @@ submux_monitor_cb ( void *aux )
   signal_status_scale_t level_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
   int level = 0;
   int valid;
-  uint64_t bad;
+  size_t dropped;
+  uint64_t bad, lost;
 
   lock_assert(&global_lock);
 
   mtimer_arm_rel(&sm->sm_monitor, submux_monitor_cb, sm, sec2mono(1));
+  tvh_mutex_lock(&sm->sm_sq.sq_mutex);
+  dropped = sm->sm_sq.sq_dropped;
+  tvh_mutex_unlock(&sm->sm_sq.sq_mutex);
+  if (dropped != sm->sm_dropped_told)
+    atomic_set(&mmi->mmi_rx_dropped, 1);
+  sm->sm_dropped_told = dropped;
   tvh_mutex_lock(&sm->sm_signal_lock);
   st = sm->sm_signal;
   valid = sm->sm_signal_valid;
   bad = sm->sm_stats_bad;
+  lost = sm->sm_stats_lost;
   tvh_mutex_unlock(&sm->sm_signal_lock);
   /* what the stages lost or dropped: transport errors of the sub-mux
    * (Status - Stream), added to those its own packets tell - the field is
@@ -1541,6 +1558,10 @@ submux_monitor_cb ( void *aux )
     if (bad > sm->sm_stats_told)
       atomic_add(&mmi->tii_stats.te, (int)MIN(bad - sm->sm_stats_told, (uint64_t)INT32_MAX));
     sm->sm_stats_told = bad;
+    if (lost > sm->sm_stats_lost_told)
+      atomic_add(&mmi->mmi_rx_errors,
+                 (int)MIN(lost - sm->sm_stats_lost_told, (uint64_t)INT32_MAX));
+    sm->sm_stats_lost_told = lost;
   }
   if (!valid)
     return;

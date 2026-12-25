@@ -130,6 +130,9 @@ struct mpegts_packet
   size_t                      mp_len;
   mpegts_mux_t               *mp_mux;
   uint8_t                     mp_cc_restart;
+  uint8_t                     mp_gap;     /* data before these packets have been
+                                           * lost, because this computer was too
+                                           * slow */
   uint8_t                     mp_data[0];
 };
 
@@ -205,7 +208,8 @@ typedef struct mpegts_pid
 {
   int                      mp_pid;
   int                      mp_type; // mask for all subscribers
-  int8_t                   mp_cc;
+  int8_t                   mp_cc;       // the counter that comes next (-1: any)
+  uint8_t                  mp_cc_twice; // the last packet was a repetition
   RB_HEAD(,mpegts_pid_sub) mp_subs; // subscribers to pid
   LIST_HEAD(,mpegts_pid_sub) mp_raw_subs;
   LIST_HEAD(,mpegts_pid_sub) mp_svc_subs;
@@ -920,6 +924,17 @@ struct mpegts_mux_instance
 
   volatile int    mmi_es_packets; /* packets of streams (no tables) that were
                                    * checked for continuity; it wraps */
+  volatile int    mmi_rx_errors;  /* what the reception has damaged: transport
+                                   * errors and jumps of the continuity
+                                   * counter in the same streams, and what
+                                   * the stages of a sub-mux miss. It wraps,
+                                   * too */
+  volatile int    mmi_rx_dropped; /* set when data have been lost on this
+                                   * computer; the jumps of the counters that
+                                   * follow are no fault of the reception */
+  int             mmi_gap;        /* data have been lost, so the next packets to
+                                   * be queued are marked (mp_gap;
+                                   * mi_input_lock) */
   /* its counters as the quality of the data was measured last (global_lock,
    * 0: not at this start) */
   int             mmi_q_seen;
@@ -1341,6 +1356,11 @@ void mpegts_mux_update_pids ( mpegts_mux_t *mm );
 void mpegts_input_create_mux_instance ( mpegts_input_t *mi, mpegts_mux_t *mm );
 
 int mpegts_mux_compare ( mpegts_mux_t *a, mpegts_mux_t *b );
+
+/* The caller has lost data of the mux, because it was too slow to take them
+ * from the driver, for example. They are missing before the next ones that it
+ * passes on. */
+void mpegts_input_data_lost ( mpegts_mux_instance_t *mmi );
 
 void mpegts_input_recv_packets
   (mpegts_mux_instance_t *mmi, sbuf_t *sb,
