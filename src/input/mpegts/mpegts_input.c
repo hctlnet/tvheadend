@@ -1323,7 +1323,8 @@ mpegts_input_queue_packets
       tvh_cond_signal(&mi->mi_input_cond, 0);
     } else {
       if (tvhlog_limit(&mi->mi_input_queue_loglimit, 10))
-        tvhwarn(LS_MPEGTS, "too much queued input data (over 50MB) for %s, discarding new", mi->mi_name);
+        tvhwarn(LS_MPEGTS, "too much queued input data (over 50MB) for %s, discarding new",
+                mmi->mmi_mux->mm_nicename);
       tprofile_queue_drop(&mi->mi_qprofile, id, len);
       mmi->mmi_gap = 1;
       free(mp);
@@ -1900,7 +1901,8 @@ mpegts_input_process
                          MPEGTS_BACKLOG_TABLE_QUEUE / 1024, pid);
             } else if (mi->mi_table_queue_size >= 2*1024*1024) {
               if (tvhlog_limit(&mi->mi_input_queue_loglimit, 10)) {
-                tvhwarn(LS_MPEGTS, "too much queued table input data (over 2MB) for %s, discarding new", mi->mi_name);
+                tvhwarn(LS_MPEGTS, "too much queued table input data (over 2MB) for %s, discarding new",
+                        mm->mm_nicename);
                 if (tvhtrace_enabled())
                   mpegts_input_analyze_table_queue(mi);
               }

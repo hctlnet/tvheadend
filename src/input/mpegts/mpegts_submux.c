@@ -50,6 +50,9 @@
  * either */
 #define SUBMUX_QUEUE_SIZE     (4 * 1024 * 1024)
 #define SUBMUX_QUEUE_SIZE_RAW (32 * 1024 * 1024)
+/* bytes of its own transport stream that are collected before they are handed
+ * on although the stages are not done with what they were given */
+#define SUBMUX_OUT_SIZE       (1024 * 1024)
 
 /* what the subscription on the parent takes from the clients of the
  * sub-mux besides their weight: the inputs keep tuners from the EPG and
@@ -1275,14 +1278,27 @@ mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int delay 
   return n > 0;
 }
 
-/* the output of a stage goes to the next one, that of the last one is the
- * transport stream of the sub-mux */
+/* Passes the output of the stages on to the input path of the sub-mux, which
+ * drops what it cannot keep up with */
+static void
+submux_out_dispatch ( mpegts_submux_t *sm )
+{
+  sm->sm_last_dispatch = mclk();
+  mpegts_input_recv_packets(sm->sm_mmi, &sm->sm_out, MPEGTS_DATA_NO_HOLD, NULL);
+}
+
+/* The output of a stage goes to the next one, that of the last one is the
+ * transport stream of the sub-mux. This is collected until the stages are done
+ * with what the parent sent, or until there is a lot of it: a stage that puts
+ * files together may make many megabytes out of the packet that completes one.
+ * Nothing is collected any more once the sub-mux is being stopped */
 static void
 submux_link_out ( void *opaque, const decap_unit_t *u )
 {
   const submux_link_t *l = opaque;
   mpegts_submux_t *sm = l->sl_sm;
   const submux_link_t *next;
+  size_t off, n;
 
   if (l->sl_index + 1 < sm->sm_nlinks) {
     next = &sm->sm_links[l->sl_index + 1];
@@ -1290,11 +1306,16 @@ submux_link_out ( void *opaque, const decap_unit_t *u )
      * comes from feed() only, by the contract, but a stage may not keep it) */
     if (next->sl_inst)
       next->sl_stage->feed(next->sl_inst, u);
-  } else {
+  } else if (atomic_get(&sm->sm_run)) {
     if (sm->sm_out_packets == 0 && u->len >= 188)
       atomic_set_s64(&sm->sm_out_since, mclk());
     sm->sm_out_packets += u->len / 188;
-    sbuf_append(&sm->sm_out, u->data, u->len);
+    for (off = 0; off < u->len; off += n) {
+      n = MIN(u->len - off, SUBMUX_OUT_SIZE);
+      sbuf_append(&sm->sm_out, u->data + off, n);
+      if (sm->sm_out.sb_ptr >= SUBMUX_OUT_SIZE)
+        submux_out_dispatch(sm);
+    }
   }
 }
 
@@ -1833,10 +1854,8 @@ submux_packets ( mpegts_submux_t *sm, const uint8_t *data, size_t len )
    * it for a tuner - by the clock of this sub-mux: the sub-muxes share the
    * input, the one of a busy stream would hold the others back) */
   if (sm->sm_out.sb_ptr &&
-      (sm->sm_out.sb_ptr >= 100 * 188 || !monocmpfastsec(mclk(), sm->sm_last_dispatch))) {
-    sm->sm_last_dispatch = mclk();
-    mpegts_input_recv_packets(sm->sm_mmi, &sm->sm_out, MPEGTS_DATA_NO_HOLD, NULL);
-  }
+      (sm->sm_out.sb_ptr >= 100 * 188 || !monocmpfastsec(mclk(), sm->sm_last_dispatch)))
+    submux_out_dispatch(sm);
 }
 
 static void
