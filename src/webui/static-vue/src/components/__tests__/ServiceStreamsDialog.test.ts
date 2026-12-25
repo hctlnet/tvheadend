@@ -49,11 +49,18 @@ function makeDataTableStub() {
   }
 }
 
-/* `api/service/streams` HbbTV payload as `dvb_psi_hbbtv_cb`
- * builds it (`src/input/mpegts/dvb_psi_hbbtv.c`): section number
- * -> applications -> titles per language. */
+/* `api/service/streams` HbbTV payload as `dvb_hbbtv_store`
+ * builds it (`src/input/mpegts/dvb_psi_hbbtv.c`): PID and section
+ * -> applications -> titles per language, in the order received. */
 const HBBTV_FIXTURE = {
-  '0': [
+  '1171:1': [
+    {
+      title: [{ name: 'Teletext', lang: 'ces' }],
+      url: 'javascript:alert(1)',
+      visibility: 'all',
+    },
+  ],
+  '1171:0': [
     {
       title: [
         { name: 'CT HbbTV', lang: 'ces' },
@@ -63,10 +70,10 @@ const HBBTV_FIXTURE = {
       visibility: 'all',
     },
   ],
-  '1': [
+  '171:0': [
     {
-      title: [{ name: 'Teletext', lang: 'ces' }],
-      url: 'javascript:alert(1)',
+      title: [{ name: 'Portal', lang: 'eng' }],
+      url: 'http://portal.example.cz/',
       visibility: 'all',
     },
   ],
@@ -349,14 +356,27 @@ describe('ServiceStreamsDialog rendered tables', () => {
       .map((tr) => tr.findAll('td').map((td) => td.text()))
   }
 
-  it('lists one row per section, application and title', async () => {
+  it('shows the section alone for a key of an older server', async () => {
+    apiMock.mockResolvedValueOnce({
+      name: 'X',
+      streams: [],
+      fstreams: [],
+      hbbtv: { '3': HBBTV_FIXTURE['171:0'] },
+    })
+    const wrapper = mountReal()
+    await flushPromises()
+    expect(hbbtvCells(wrapper)).toEqual([['', '3', 'eng', 'Portal', 'http://portal.example.cz/']])
+  })
+
+  it('lists one row per PID, section, application and title', async () => {
     apiMock.mockResolvedValueOnce({ name: 'X', streams: [], fstreams: [], hbbtv: HBBTV_FIXTURE })
     const wrapper = mountReal()
     await flushPromises()
     expect(hbbtvCells(wrapper)).toEqual([
-      ['0', 'ces', 'CT HbbTV', 'https://hbbtv.example.cz/index.html'],
-      ['0', 'eng', 'CT HbbTV EN', 'https://hbbtv.example.cz/index.html'],
-      ['1', 'ces', 'Teletext', 'javascript:alert(1)'],
+      ['171', '0', 'eng', 'Portal', 'http://portal.example.cz/'],
+      ['1171', '0', 'ces', 'CT HbbTV', 'https://hbbtv.example.cz/index.html'],
+      ['1171', '0', 'eng', 'CT HbbTV EN', 'https://hbbtv.example.cz/index.html'],
+      ['1171', '1', 'ces', 'Teletext', 'javascript:alert(1)'],
     ])
   })
 
@@ -365,9 +385,12 @@ describe('ServiceStreamsDialog rendered tables', () => {
     const wrapper = mountReal()
     await flushPromises()
     const links = wrapper.findAll('.service-streams-dialog__hbbtv-table a')
-    expect(links).toHaveLength(2)
+    expect(links.map((a) => a.attributes('href'))).toEqual([
+      'http://portal.example.cz/',
+      'https://hbbtv.example.cz/index.html',
+      'https://hbbtv.example.cz/index.html',
+    ])
     for (const a of links) {
-      expect(a.attributes('href')).toBe('https://hbbtv.example.cz/index.html')
       expect(a.attributes('target')).toBe('_blank')
       expect(a.attributes('rel')).toBe('noopener noreferrer')
     }

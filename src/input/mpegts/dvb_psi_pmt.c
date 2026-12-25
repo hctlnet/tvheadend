@@ -1133,7 +1133,10 @@ dvb_pmt_callback
     s->s_verified = 1;
   }
   tvh_mutex_unlock(&s->s_stream_mutex);
-  dvb_hbbtv_tables_close(s, 0);
+  /* An AIT is read only once. The tables are opened again below, because the
+   * AIT may have changed along with the PMT, which contains its version. */
+  dvb_hbbtv_tables_close(s);
+  dvb_hbbtv_forget(s);
   if (restart)
     service_restart((service_t*)s);
   if (update & (PMT_UPDATE_NEW_CA_STREAM|PMT_UPDATE_NEW_CAID|

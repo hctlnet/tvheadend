@@ -22,11 +22,13 @@
 #include "dvb_psi_hbbtv.h"
 
 /**
- * Extract Hbbtv
+ * Read the HbbTV applications of one AIT section. The list is empty if the
+ * section does not signal any; NULL means that there is nothing new, because
+ * the section has been seen already or cannot be used.
  */
 htsmsg_t *
 dvb_psi_parse_hbbtv
-  (mpegts_psi_table_t *mt, const uint8_t *buf, int len, int *_sect)
+  (mpegts_psi_table_t *mt, const uint8_t *buf, int len, int *_sect, int *_last)
 {
   static const char *visibility_table[4] = {
     "none",
@@ -163,12 +165,113 @@ dvb_psi_parse_hbbtv
   dvb_table_end(mt, tst, sect);
   if (_sect)
     *_sect = sect;
+  if (_last)
+    *_last = last;
+  if (apps == NULL && (app_type & 0x7fff) == DVB_APP_TYPE_HBBTV)
+    apps = htsmsg_create_list();
   return apps;
 
 dvberr:
   htsmsg_destroy(apps);
   htsmsg_destroy(titles);
   return NULL;
+}
+
+/*
+ * Remember the applications of an AIT section with the service. The key is
+ * "<PID>:<section>", because a service may have several AITs, each of which
+ * numbers its sections from zero. Whatever the AIT no longer contains is
+ * removed: the sections beyond the last one, a section that has become empty,
+ * and the entries of older versions, whose keys do not name a PID.
+ */
+static void
+dvb_hbbtv_store(service_t *t, int pid, int sect, int last, htsmsg_t *apps)
+{
+  htsmsg_field_t *f, *next;
+  char key[24];
+  int fpid, fsect, empty = htsmsg_is_empty(apps), changed = 0;
+
+  lock_assert(&global_lock);
+
+  tvh_mutex_lock(&t->s_stream_mutex);
+  if (t->s_hbbtv) {
+    for (f = HTSMSG_FIRST(t->s_hbbtv); f != NULL; f = next) {
+      next = HTSMSG_NEXT(f);
+      if (sscanf(htsmsg_field_name(f), "%d:%d", &fpid, &fsect) == 2 &&
+          (fpid != pid || (fsect <= last && (fsect != sect || !empty))))
+        continue;
+      htsmsg_field_destroy(t->s_hbbtv, f);
+      changed = 1;
+    }
+  }
+  if (!empty) {
+    if (t->s_hbbtv == NULL)
+      t->s_hbbtv = htsmsg_create_map();
+    snprintf(key, sizeof(key), "%d:%d", pid, sect);
+    if (htsmsg_cmp(htsmsg_get_list(t->s_hbbtv, key), apps)) {
+      htsmsg_set_msg(t->s_hbbtv, key, htsmsg_copy(apps));
+      changed = 1;
+    }
+  } else if (t->s_hbbtv && htsmsg_is_empty(t->s_hbbtv)) {
+    htsmsg_destroy(t->s_hbbtv);
+    t->s_hbbtv = NULL;
+  }
+  tvh_mutex_unlock(&t->s_stream_mutex);
+
+  if (changed)
+    service_request_save(t);
+}
+
+/*
+ * Tell whether the service has an AIT on this PID (-1: on any PID). This must
+ * be called with s_stream_mutex held.
+ */
+static int
+dvb_hbbtv_has_ait(const mpegts_service_t *s, int pid)
+{
+  const elementary_stream_t *es;
+
+  TAILQ_FOREACH(es, &s->s_components.set_all, es_link)
+    if (es->es_type == SCT_HBBTV && (pid < 0 || es->es_pid == pid))
+      return 1;
+  if (pid < 0)
+    return s->s_ait_pids && s->s_ait_pids[0];
+  return mpegts_service_ait_pid(s, pid);
+}
+
+/*
+ * Forget the applications found on PIDs that no longer carry an AIT of the
+ * service.
+ */
+void
+dvb_hbbtv_forget(mpegts_service_t *s)
+{
+  service_t *t = (service_t *)s;
+  htsmsg_field_t *f, *next;
+  int pid, sect, changed = 0;
+
+  lock_assert(&global_lock);
+
+  tvh_mutex_lock(&t->s_stream_mutex);
+  if (t->s_hbbtv) {
+    for (f = HTSMSG_FIRST(t->s_hbbtv); f != NULL; f = next) {
+      next = HTSMSG_NEXT(f);
+      if (sscanf(htsmsg_field_name(f), "%d:%d", &pid, &sect) != 2)
+        pid = -1; /* an entry of an older version */
+      if (dvb_hbbtv_has_ait(s, pid))
+        continue;
+      htsmsg_field_destroy(t->s_hbbtv, f);
+      changed = 1;
+    }
+    if (htsmsg_is_empty(t->s_hbbtv)) {
+      htsmsg_destroy(t->s_hbbtv);
+      t->s_hbbtv = NULL;
+    }
+  }
+  tvh_mutex_unlock(&t->s_stream_mutex);
+
+  if (changed)
+    service_request_save(t);
 }
 
 /*
@@ -179,49 +282,34 @@ dvberr:
 int
 dvb_hbbtv_callback(mpegts_table_t *mt, const uint8_t *buf, int len, int tableid)
 {
-  service_t *t = mt->mt_opaque;
-  char key[20];
-  int sect;
-  htsmsg_t *apps = dvb_psi_parse_hbbtv((mpegts_psi_table_t *)mt, buf, len, &sect);
+  int sect, last;
+  htsmsg_t *apps = dvb_psi_parse_hbbtv((mpegts_psi_table_t *)mt, buf, len, &sect, &last);
 
-  if (apps == NULL)
-    return 0;
-  if (t->s_hbbtv == NULL)
-    t->s_hbbtv = htsmsg_create_map();
-  snprintf(key, sizeof(key), "%d", sect);
-  htsmsg_set_msg(t->s_hbbtv, key, apps);
-  service_request_save(t);
+  if (apps) {
+    dvb_hbbtv_store(mt->mt_opaque, mt->mt_pid, sect, last, apps);
+    htsmsg_destroy(apps);
+  }
   return 0;
 }
 
 /*
- * Close the AIT tables of a service whose PID no longer carries an HbbTV
- * stream, or all of them if the service is being deleted. This must not be
- * called with s_stream_mutex held: closing a table takes the output lock of the
- * input, and the input thread takes these two locks in the opposite order.
+ * Close the AIT tables of a service. This must not be called with
+ * s_stream_mutex held: closing a table takes the output lock of the input, and
+ * the input thread takes these two locks in the opposite order.
  */
 void
-dvb_hbbtv_tables_close(mpegts_service_t *s, int all)
+dvb_hbbtv_tables_close(mpegts_service_t *s)
 {
   mpegts_mux_t *mm = s->s_dvb_mux;
   mpegts_table_t *mt;
-  elementary_stream_t *es;
 
   lock_assert(&global_lock);
 
   do {
     tvh_mutex_lock(&mm->mm_tables_lock);
-    LIST_FOREACH(mt, &mm->mm_tables, mt_link) {
-      if (mt->mt_opaque != s || mt->mt_callback != dvb_hbbtv_callback)
-        continue;
-      es = NULL;
-      if (!all)
-        TAILQ_FOREACH(es, &s->s_components.set_all, es_link)
-          if (es->es_pid == mt->mt_pid && es->es_type == SCT_HBBTV)
-            break;
-      if (es == NULL)
+    LIST_FOREACH(mt, &mm->mm_tables, mt_link)
+      if (mt->mt_opaque == s && mt->mt_callback == dvb_hbbtv_callback)
         break;
-    }
     tvh_mutex_unlock(&mm->mm_tables_lock);
     if (mt)
       mpegts_table_destroy(mt);
@@ -242,32 +330,27 @@ dvb_ait_probe_callback(mpegts_table_t *mt, const uint8_t *buf, int len, int tabl
   mpegts_mux_t *mm = mt->mt_mux;
   mpegts_service_t *s;
   htsmsg_t *apps;
-  char key[20];
-  int sect, added;
+  int sect, last, added;
 
   if (tableid != DVB_HBBTV_BASE || len < 5 ||
       (((buf[3] & 0x7f) << 8) | buf[4]) != DVB_APP_TYPE_HBBTV)
     return -1;
-  apps = dvb_psi_parse_hbbtv((mpegts_psi_table_t *)mt, buf, len, &sect);
+  apps = dvb_psi_parse_hbbtv((mpegts_psi_table_t *)mt, buf, len, &sect, &last);
   if (apps == NULL)
     return 0;
-  snprintf(key, sizeof(key), "%d", sect);
   LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
     tvh_mutex_lock(&s->s_stream_mutex);
     if (!mpegts_service_lists_pid(s, mt->mt_pid, 0x05)) {
       tvh_mutex_unlock(&s->s_stream_mutex);
       continue;
     }
-    added = mpegts_service_ait_pid_add(s, mt->mt_pid);
+    added = !htsmsg_is_empty(apps) && mpegts_service_ait_pid_add(s, mt->mt_pid);
     tvh_mutex_unlock(&s->s_stream_mutex);
     if (added)
       tvhinfo(mt->mt_subsys, "%s: %s: an AIT of HbbTV applications on PID %d, "
               "which the PMT does not say so of", mt->mt_name,
               service_nicename((service_t *)s), mt->mt_pid);
-    if (((service_t *)s)->s_hbbtv == NULL)
-      ((service_t *)s)->s_hbbtv = htsmsg_create_map();
-    htsmsg_set_msg(((service_t *)s)->s_hbbtv, key, htsmsg_copy(apps));
-    service_request_save((service_t *)s);
+    dvb_hbbtv_store((service_t *)s, mt->mt_pid, sect, last, apps);
   }
   htsmsg_destroy(apps);
   return 0;

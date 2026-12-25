@@ -207,29 +207,43 @@ function fmtCaid(c: ServiceCaid): string {
 
 /* ---- HbbTV section ---- */
 
-/* One row per section, application and title (language), like
- * Classic (`mpegts.js:226-250`). Applications without a title are
- * skipped there too. */
+/* One row per AIT section, application and title (language), like
+ * Classic (`tvheadend.show_service_streams` in `mpegts.js`).
+ * Applications without a title are skipped there too. */
 interface HbbTvRow {
   key: string
+  pid: string
   section: string
   language: string
   name: string
   url: string
 }
 
+/* The key is "<PID>:<section>", or just the section if an older
+ * version of the server stored it. */
+function splitHbbtvKey(key: string): [pid: string, section: string] {
+  const pos = key.indexOf(':')
+  return pos < 0 ? ['', key] : [key.slice(0, pos), key.slice(pos + 1)]
+}
+
 const hbbtvRows = computed<HbbTvRow[]>(() => {
   const hb = data.value?.hbbtv
   if (!hb || typeof hb !== 'object') return []
   const out: HbbTvRow[] = []
-  for (const [section, apps] of Object.entries(hb)) {
+  /* The server keeps the sections in the order they were received. */
+  const entries = Object.entries(hb)
+    .map(([key, apps]) => ({ key, apps, at: splitHbbtvKey(key) }))
+    .sort((a, b) => Number(a.at[0]) - Number(b.at[0]) || Number(a.at[1]) - Number(b.at[1]))
+  for (const { key, apps, at } of entries) {
+    const [pid, section] = at
     if (!Array.isArray(apps)) continue
     apps.forEach((app, appIdx) => {
       if (!Array.isArray(app?.title)) return
       const url = typeof app.url === 'string' ? app.url : ''
       app.title.forEach((title, titleIdx) => {
         out.push({
-          key: `${section}:${appIdx}:${titleIdx}`,
+          key: `${key}:${appIdx}:${titleIdx}`,
+          pid,
           section,
           language: typeof title?.lang === 'string' ? title.lang : '',
           name: typeof title?.name === 'string' ? title.name : '',
@@ -317,7 +331,8 @@ function isWebUrl(url: string): boolean {
         size="small"
         class="service-streams-dialog__hbbtv-table"
       >
-        <Column field="section" :header="t('Section')" style="width: 100px" />
+        <Column field="pid" :header="t('PID')" style="width: 70px" />
+        <Column field="section" :header="t('Section')" style="width: 80px" />
         <Column field="language" :header="t('Language')" style="width: 80px" />
         <Column field="name" :header="t('Name')" style="width: 200px" />
         <Column :header="t('Link')">

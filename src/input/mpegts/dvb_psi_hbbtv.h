@@ -30,12 +30,14 @@ struct mpegts_service;
  */
 
 htsmsg_t *dvb_psi_parse_hbbtv
-  (struct mpegts_psi_table *mt, const uint8_t *buf, int len, int *_sect);
+  (struct mpegts_psi_table *mt, const uint8_t *buf, int len, int *_sect, int *_last);
 
 int dvb_hbbtv_callback
   (struct mpegts_table *mt, const uint8_t *buf, int len, int tableid);
 
-void dvb_hbbtv_tables_close(struct mpegts_service *s, int all);
+void dvb_hbbtv_tables_close(struct mpegts_service *s);
+
+void dvb_hbbtv_forget(struct mpegts_service *s);
 
 int dvb_ait_probe_callback
   (struct mpegts_table *mt, const uint8_t *buf, int len, int tableid);

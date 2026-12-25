@@ -1681,7 +1681,7 @@ mpegts_service_delete ( service_t *t, int delconf )
 
   /* Close its tables, they would still write to the service */
   if (mm)
-    dvb_hbbtv_tables_close(ms, 1);
+    dvb_hbbtv_tables_close(ms);
 
   /* Free memory */
   if (t->s_type == STYPE_STD)
