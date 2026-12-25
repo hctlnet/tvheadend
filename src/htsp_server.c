@@ -2345,8 +2345,9 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   uint32_t u32;
   dvr_entry_t *de;
   time_t start, stop, start_extra, stop_extra, priority;
-  const char *dvr_config_name, *title, *subtitle, *summary, *desc, *lang, *comment;
+  const char *s, *title, *subtitle, *summary, *desc, *lang, *comment;
   const char *variant;
+  dvr_config_t *dvr_conf = NULL;
   channel_t *channel = NULL;
   int enabled, retention, removal, playcount = -1, playposition = -1;
   int age_rating;
@@ -2366,7 +2367,8 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
     return htsp_error(htsp, N_("User does not have access to channel"));
 
   enabled     = htsmsg_get_s64_or_default(in, "enabled",    -1);
-  dvr_config_name = htsp_dvr_config_name(htsp, htsmsg_get_str(in, "configName"));
+  if ((s = htsmsg_get_str(in, "configName")) != NULL)
+    dvr_conf  = dvr_config_find_by_list(htsp->htsp_granted_access->aa_dvrcfgs, s);
   start       = htsmsg_get_s64_or_default(in, "start",      0);
   stop        = htsmsg_get_s64_or_default(in, "stop",       0);
   start_extra = htsmsg_get_s64_or_default(in, "startExtra", 0);
@@ -2374,8 +2376,9 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   retention   = htsmsg_get_u32_or_default(in, "retention",  DVR_RET_REM_DVRCONFIG);
   removal     = htsmsg_get_u32_or_default(in, "removal",    DVR_RET_REM_DVRCONFIG);
   priority    = htsmsg_get_u32_or_default(in, "priority",   DVR_PRIO_NOTSET);
-  age_rating  = htsmsg_get_u32_or_default(in, "ageRating",  0);
+  age_rating  = htsmsg_get_s32_or_default(in, "ageRating",  -1);
   rating_label = NULL;  //Rating labels not supported for manually created DVR entries
+  variant     = htsmsg_get_str(in, "variant");
   title       = htsmsg_get_str(in, "title");
   subtitle    = htsmsg_get_str(in, "subtitle");
   summary     = htsmsg_get_str(in, "summary");
@@ -2407,10 +2410,7 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   if(!htsmsg_get_u32(in, "playposition", &u32))
     playposition = u32 > INT_MAX ? INT_MAX : u32;
 
-  if ((variant = htsmsg_get_str(in, "variant")) != NULL)
-    dvr_entry_set_variant(de, variant);
-
-  de = dvr_entry_update(de, enabled, dvr_config_name, channel, title, subtitle,
+  de = dvr_entry_update(de, enabled, dvr_conf, channel, variant, title, subtitle,
                         summary, desc, lang, start, stop, start_extra, stop_extra,
                         priority, retention, removal, playcount, playposition,
                         age_rating, rating_label, comment);

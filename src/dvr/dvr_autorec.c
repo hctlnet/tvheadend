@@ -140,8 +140,12 @@ dvr_autorec_purge_spawns(dvr_autorec_entry_t *dae, int del, int disabled)
         }
       }
       dvr_entry_cancel(de, 0);
-    } else
+    } else {
+      /* If it was moved to another channel, it kept its event only for the rule */
+      if (de->de_bcast && de->de_bcast->channel != de->de_channel)
+        dvr_entry_assign_broadcast(de, NULL);
       idnode_changed(&de->de_id);
+    }
   }
   if (bcast)
     bcast[i] = NULL;
