@@ -3580,7 +3580,8 @@ dvr_entry_variant_changed(dvr_entry_t *de)
 void
 dvr_entry_set_variant(dvr_entry_t *de, const char *variant)
 {
-  if (!strcmp(variant ?: "", de->de_variant ?: ""))
+  if (!dvr_entry_is_editable(de) ||
+      !strcmp(variant ?: "", de->de_variant ?: ""))
     return;
   free(de->de_variant);
   de->de_variant = strempty(variant) ? NULL : tvh_strdup(variant);
@@ -4561,7 +4562,7 @@ dvr_entry_class_variant_set(void *o, const void *v)
   dvr_entry_t *de = (dvr_entry_t *)o;
   const char *s = v;
 
-  if (!strcmp(s ?: "", de->de_variant ?: ""))
+  if (!dvr_entry_is_editable(de) || !strcmp(s ?: "", de->de_variant ?: ""))
     return 0;
   free(de->de_variant);
   de->de_variant = tvh_strdup(s ?: "");
@@ -5593,7 +5594,7 @@ const idclass_t dvr_entry_class = {
       .off      = offsetof(dvr_entry_t, de_variant),
       .set      = dvr_entry_class_variant_set,
       .list     = dvr_entry_class_variant_list,
-      .opts     = PO_ADVANCED,
+      .get_opts = dvr_entry_class_config_name_opts,
     },
     {
       .type     = PT_STR,
