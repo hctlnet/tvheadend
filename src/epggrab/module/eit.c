@@ -1231,8 +1231,11 @@ _eit_section
   if (tableid == 0x4f || tableid >= 0x60) {
     mm = mpegts_network_find_mux(mm->mm_network, onid, tsid, 1);
   } else {
-    if ((mm->mm_tsid != tsid || mm->mm_onid != onid) &&
-        !mm->mm_eit_tsid_nocheck) {
+    /* A remultiplexed stream may still carry the SDT and the EIT of its source.
+     * If the SDT was accepted with the TSID of that source, the EIT with the
+     * same TSID belongs to it (see dvb_sdt_other_tsid). */
+    if (((mm->mm_tsid != tsid && mm->mm_sdt_alias_tsid != tsid) ||
+         mm->mm_onid != onid) && !mm->mm_eit_tsid_nocheck) {
       if (mm->mm_onid != MPEGTS_ONID_NONE &&
           mm->mm_tsid != MPEGTS_TSID_NONE)
         tvhtrace(LS_TBL_EIT,
