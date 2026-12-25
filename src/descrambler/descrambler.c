@@ -1012,6 +1012,18 @@ key_valid ( th_descrambler_key_t *tk, uint8_t ki )
   return tk && (tk->key_valid & mask);
 }
 
+#if ENABLE_DVBBUFFER
+/* is a part of the ring's backlog still queued here, without a first key? */
+int
+descrambler_ring_waits( service_t *t )
+{
+  const th_descrambler_runtime_t *dr = t->s_descramble;
+
+  lock_assert(&t->s_stream_mutex);
+  return dr != NULL && dr->dr_ring && dr->dr_queue_total > 0;
+}
+#endif
+
 /* the service gets the packets of its ring backlog pass (dvbbuffer) */
 static inline int
 descrambler_ring_backlog( service_t *t )
