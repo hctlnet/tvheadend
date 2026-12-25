@@ -120,6 +120,20 @@ mpegts_network_scan_blind_moved ( mpegts_mux_t *mm )
 }
 #endif
 
+/* whether mm is a sub-mux, on any level, of a disabled or ignored mux */
+static int
+mpegts_network_scan_parent_off ( mpegts_mux_t *mm )
+{
+#if ENABLE_DECAP
+  while (mm && mpegts_mux_is_submux(mm)) {
+    mm = mpegts_submux_parent(mm);
+    if (mm && mm->mm_enabled != MM_ENABLE)
+      return 1;
+  }
+#endif
+  return 0;
+}
+
 static void
 mpegts_network_scan_queue_del0 ( mpegts_mux_t *mm )
 {
@@ -1395,6 +1409,11 @@ mpegts_network_scan_queue_add
   if (!mm->mm_is_enabled(mm)) return;
 
   if (weight <= 0) return;
+
+  /* (what is in a mux that the user has disabled or ignored is only scanned if
+   * the user asks for it) */
+  if (!(flags & SUBSCRIPTION_USERSCAN) && mpegts_network_scan_parent_off(mm))
+    return;
 
 #if ENABLE_DECAP
   /* a transponder no tuner hears as BBFrames: its input streams instead */

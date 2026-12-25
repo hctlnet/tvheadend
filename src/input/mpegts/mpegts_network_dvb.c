@@ -1278,16 +1278,18 @@ dvb_network_create_isi_mux
     return NULL;
   snprintf(chain, sizeof(chain), "bbf-ts stream=%d", dmc->dmc_fe_stream_id);
   sub = mpegts_submux_find(tp, chain);
-  if (sub == NULL) {
-    /* one made before at the top, with its stream id */
-    lm = dvb_network_isi_find(ln, dmc, dmc->dmc_fe_stream_id, onid, tsid, (dvb_mux_t *)tp);
-    if (lm) {
-      dvb_network_pol_named(lm, dmc->u.dmc_fe_qpsk.polarisation, 0);
-      dvb_network_isi_adopt((mpegts_mux_t *)lm, tp);
-      sub = (mpegts_mux_t *)lm;
-    }
+  /* (nothing new is added to a transponder that the user has disabled or
+   * ignored) */
+  if (sub || tp->mm_enabled != MM_ENABLE)
+    return sub;
+  /* one made before at the top, with its stream id */
+  lm = dvb_network_isi_find(ln, dmc, dmc->dmc_fe_stream_id, onid, tsid, (dvb_mux_t *)tp);
+  if (lm) {
+    dvb_network_pol_named(lm, dmc->u.dmc_fe_qpsk.polarisation, 0);
+    dvb_network_isi_adopt((mpegts_mux_t *)lm, tp);
+    return (mpegts_mux_t *)lm;
   }
-  if (sub == NULL && create) {
+  if (create) {
     /* named as the probe names what it finds */
     snprintf(label, sizeof(label), "ISI %d", dmc->dmc_fe_stream_id);
     sub = mpegts_submux_create(tp, chain, label);
@@ -1649,7 +1651,12 @@ dvb_network_create_mux
       save |= COMPAREN(u.dmc_fe_ofdm.guard_interval, CBIT_GUARD);
       break;
     case DVB_TYPE_S:
-      save |= COMPARE(u.dmc_fe_qpsk.polarisation, CBIT_POLARISATION);
+      /* (H is the same side of the LNB as L, and V as R: a confirmed tuning
+       * is not renamed by an entry that differs in that alone, only from
+       * linear to circular, dvb_network_pol_named) */
+      if (!trusted || !dvb_polarisation_same_side(dmc->u.dmc_fe_qpsk.polarisation,
+                                                  tuning_new.u.dmc_fe_qpsk.polarisation))
+        save |= COMPARE(u.dmc_fe_qpsk.polarisation, CBIT_POLARISATION);
       /* with "update mux from blindscan" the symbol rate measured by the
        * blind tune wins over the nominal one of the NIT (no flapping) -
        * where blind tunes measure it (Neumo driver, blind scan on) */
