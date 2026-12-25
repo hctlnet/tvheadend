@@ -764,9 +764,14 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
 #define LINUXDVB_PATH_JUST    10    /* if both ways have failed, the one that failed last is avoided
                                      * for this many seconds: a client whose tune failed starts the
                                      * next one within that time */
-/* seconds without a lock after which a tune that had one counts as failed
- * when it ends. A client leaves some 5 to 10 seconds after the data stopped */
+/* seconds without a lock after which a tune that had one counts as failed.
+ * A client leaves some 5 to 10 seconds after the data stopped */
 #define LINUXDVB_LOST_LOCK    3
+/* A tune that never had a lock counts as failed this many seconds before its
+ * grace time is over. A client is given that time from the start of the mux,
+ * but the search for the carrier begins only after the DiSEqC commands, which
+ * may have to wait for the RF input. */
+#define LINUXDVB_TUNE_LATE    3
 /* the rotor is free for standing in: what uses its RF input or its tuner
  * at another mux weighs less (background work: keep, idle and scheduled
  * scans, EPG grabs, muxes kept warm) */

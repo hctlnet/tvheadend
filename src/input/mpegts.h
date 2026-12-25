@@ -921,6 +921,8 @@ struct mpegts_mux_instance
   int             mmi_start_weight;
   int             mmi_start_flags;   /* the flags of the subscription it was started for */
   int             mmi_tune_failed;
+  int             mmi_dead;          /* this tune has failed after its start and is not
+                                      * tried any further (mpegts_mux_tune_failed) */
 
   void           *mmi_submux;   /* running on the sub-mux input */
 
@@ -955,6 +957,13 @@ enum mpegts_input_is_enabled {
   MI_IS_ENABLED_RETRY = -1,
   MI_IS_ENABLED_NEVER = 0,
   MI_IS_ENABLED_OK = 1,
+};
+
+/* how far a tune has got */
+enum mpegts_input_tune_state {
+  MI_TUNE_RUNS = 0,   /* it has a signal, or still has time to find one */
+  MI_TUNE_WAITS,      /* it has not begun yet: the input is being set up, its dish may be moving */
+  MI_TUNE_DEAD,       /* it has no signal, although it has had enough time to find one */
 };
 
 /* Input source */
@@ -1057,6 +1066,8 @@ struct mpegts_input
    * it - the way of that tune failed for it; < 0: it must not join - it
    * asks for another way than that of the tune (mpegts_mux_instance_start) */
   int  (*mi_join_ok)        (mpegts_input_t*, mpegts_mux_t *mm, int flags, int weight);
+  /* optional: how far the input has got with the tune of the mux (MI_TUNE_*) */
+  int  (*mi_tune_state)     (mpegts_input_t*, mpegts_mux_t *mm);
   int  (*mi_get_grace)      (mpegts_input_t*, mpegts_mux_t *mm);
   /* optional: the seconds a scan still needs for its tables once the
    * input has a lock (no time to search for the carrier any more) */
@@ -1281,14 +1292,24 @@ int mpegts_mux_instance_start
   ( mpegts_mux_instance_t **mmiptr, service_t *t, int weight, int flags );
 
 int mpegts_mux_instance_weight ( mpegts_mux_instance_t *mmi );
-/* whether the tune of mm (a sub-mux: of the transponder it runs on) ends
- * for a subscription of this weight that takes another way: background
- * work alone holds it, and it weighs less */
-int mpegts_mux_tune_lighter ( mpegts_mux_t *mm, int weight );
+/* whether the tune of mm (for a sub-mux, that of its transponder) has failed,
+ * or has no signal although it has had enough time to find one. Nobody gets any
+ * data from it then, whoever holds it */
+int mpegts_mux_tune_dead ( mpegts_mux_t *mm );
+/* whether the tune of mm (for a sub-mux, that of its transponder) has not begun
+ * yet, because the input is still being set up. Its dish may be moving */
+int mpegts_mux_tune_waits ( mpegts_mux_t *mm );
+/* whether the tune of mm (for a sub-mux, that of its transponder) ends for a
+ * subscription of this weight that is better off with another one. It does if
+ * only background work of a lower weight holds it, or if the subscription is
+ * that of a client and the tune has no signal */
+int mpegts_mux_tune_ends ( mpegts_mux_t *mm, int weight );
 
-/* the tune of the mux ends, and that of the sub-muxes in it: its clients
- * look for a tuner anew without a stop told to them, background work stops
- * (global_lock) */
+/* The tune of the mux ends, and so do the sub-muxes that run on it. Their
+ * clients look for a tuner anew without being told that anything stopped,
+ * background work stops. A sub-mux whose own subscription is looking for a
+ * tuner at the moment does not run on this tune. It stays as it is and gets
+ * the next one (global_lock) */
 void mpegts_mux_restart ( mpegts_mux_t *mm );
 
 int mpegts_mux_set_network_name ( mpegts_mux_t *mm, const char *name );
@@ -1638,6 +1659,10 @@ int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
  * deleted or stops for good) */
 void mpegts_submux_stop_children ( mpegts_mux_t *parent );
 void mpegts_submux_delete_children ( mpegts_mux_t *parent );
+/* whether the sub-mux mm runs on the present tune of its parent: not if it
+ * is not running, if a tuner takes it directly, or if its subscription on
+ * the parent is looking for a tuner */
+int  mpegts_submux_on_parent ( const mpegts_mux_t *mm );
 mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 /* mm or a sub-mux below it has services */
 int  mpegts_submux_tree_has_services ( mpegts_mux_t *mm );
@@ -1650,6 +1675,7 @@ static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_service_t *mpegts_submux_carrier ( const mpegts_mux_t *mm ) { return NULL; }
 static inline void mpegts_submux_stop_children ( mpegts_mux_t *parent ) { }
 static inline void mpegts_submux_delete_children ( mpegts_mux_t *parent ) { }
+static inline int mpegts_submux_on_parent ( const mpegts_mux_t *mm ) { return 0; }
 static inline mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm ) { return mm; }
 static inline int mpegts_submux_tree_has_services ( mpegts_mux_t *mm )
   { return !LIST_EMPTY(&mm->mm_services); }

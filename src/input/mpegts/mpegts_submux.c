@@ -645,6 +645,15 @@ mpegts_submux_stop_children ( mpegts_mux_t *parent )
       sub->mm_stop(sub, 1, SM_CODE_SOURCE_DELETED);
 }
 
+int
+mpegts_submux_on_parent ( const mpegts_mux_t *mm )
+{
+  const mpegts_submux_t *sm = mm->mm_active ? mm->mm_active->mmi_submux : NULL;
+
+  lock_assert(&global_lock);
+  return sm != NULL && sm->sm_sub != NULL && sm->sm_sub->ths_current_instance != NULL;
+}
+
 /* the sub-muxes of a mux that is deleted go with it, theirs too: they
  * would stay with a parent that is not there, never to start again. The
  * list changes with each delete: the walk starts over each time */
@@ -2052,7 +2061,7 @@ submux_input_is_enabled ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int w
   /* (the way asked for is not the one its transponder is tuned through:
    * not now - but where that tune ends for the subscription) */
   if (weight >= 0 && submux_input_join_ok(mi, mm, flags, weight) < 0 &&
-      !mpegts_mux_tune_lighter(mm, weight))
+      !mpegts_mux_tune_ends(mm, weight))
     return MI_IS_ENABLED_RETRY;
   /* an input stream comes out of the BBFrames of its transponder, not out of
    * one tuned for its TS (only a tuner takes the stream then, directly) */
