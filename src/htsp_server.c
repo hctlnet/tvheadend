@@ -5029,7 +5029,7 @@ htsp_stream_deliver(htsp_subscription_t *hs, th_pkt_t *pkt)
 #if ENABLE_DVBBUFFER
   /* instant zapping: room for the start burst from the ring buffer */
   if (hs->hs_start_burst && mclk() < hs->hs_start_burst)
-    depth *= 8;
+    depth = MAX(depth * 8, (int64_t)dvbbuffer_queue_bytes());
 #endif
 
   if(video &&

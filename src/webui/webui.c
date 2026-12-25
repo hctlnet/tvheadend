@@ -1332,23 +1332,16 @@ http_stream_arg_qsize(http_connection_t *hc, size_t dflt)
 }
 
 /*
- * Instant zapping: a stream may start with a burst from the ring buffer
- * (the backlog of a warm mux) - the queue takes it instead of dropping data
- * silently. How big a start is, the buffer says: with the live start of
- * the profile the newest part of the backlog at most, without it all of it
+ * Instant zapping: a stream may start with a burst from the ring buffer, and
+ * the queue would drop what does not fit in. This is only a limit, no memory is
+ * allocated in advance.
  */
 static inline size_t
-http_stream_qsize(const profile_t *pro, size_t qsize)
+http_stream_qsize(size_t qsize)
 {
 #if ENABLE_DVBBUFFER
-  size_t need = DVBBUFFER_START_QUEUE;
-
-  if (dvbbuffer_mux_count() > 0) {
-    if (pro && !pro->pro_dvbbuffer_live)
-      need = MAX(need, dvbbuffer_backlog_bytes() + (DVBBUFFER_START_QUEUE - DVBBUFFER_START_BURST));
-    if (qsize < need)
-      qsize = need;
-  }
+  if (dvbbuffer_mux_count() > 0)
+    qsize = MAX(qsize, dvbbuffer_queue_bytes());
 #endif
   return qsize;
 }
@@ -1392,7 +1385,7 @@ http_stream_service(http_connection_t *hc, service_t *service, int weight)
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -1501,7 +1494,7 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
     return HTTP_STATUS_NOT_ALLOWED;    
   }
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -1903,7 +1896,7 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -2003,7 +1996,7 @@ udp_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
     return HTTP_STATUS_NOT_ALLOWED;    
   }
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
  hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 

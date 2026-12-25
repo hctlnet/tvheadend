@@ -105,6 +105,13 @@ dvbbuffer_backlog_bytes(void)
   return dvbbuffer_running ? (size_t)dvbbuffer_conf.buffer_sec * (25000000u / 8) : 0;
 }
 
+/* the minimum size of a client's queue, so that no part of a start is lost */
+size_t
+dvbbuffer_queue_bytes(void)
+{
+  return MAX(dvbbuffer_backlog_bytes(), DVBBUFFER_START_BURST) + (2u << 20);
+}
+
 /* the packets the descrambler queues for a service started from the ring
  * until its first key, at most: the backlog a scrambled service gets (not
  * buffer_sec: DVBBUFFER_SCRAMBLED_MAX at most, dvbbuffer_mux_backlog) and
