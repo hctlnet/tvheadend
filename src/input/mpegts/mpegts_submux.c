@@ -2104,10 +2104,49 @@ submux_input_get_priority ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags )
   return SUBMUX_PRIO_DIRECT;
 }
 
+/* A sub-mux costs what it costs to receive its parent: nothing while that runs,
+ * otherwise the weight of what the cheapest tuner for it is doing now. If no
+ * tuner can take the parent at the moment, that is as much as the subscription
+ * itself weighs, and it waits for one. (The start of a sub-mux without a tuner
+ * for its parent fails, and a subscription does not try an instance again that
+ * has failed, even if the tuner is free a moment later.) */
 static int
 submux_input_get_weight ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
-  return 0;   /* never busy */
+  mpegts_mux_t *parent;
+  mpegts_mux_instance_t *mmi;
+  int w, best = -1, busy = 0;
+
+  if (mm == NULL || !mpegts_mux_is_submux(mm) ||
+      (parent = mpegts_submux_parent(mm)) == NULL || parent->mm_active)
+    return 0;
+  /* (the flags with which submux_subscribe asks for the parent) */
+  flags &= SUBMUX_CLIENT_FLAGS | SUBSCRIPTION_NOMOVE;
+  parent->mm_create_instances(parent);
+  LIST_FOREACH(mmi, &parent->mm_instances, mmi_mux_link) {
+    if (mmi->mmi_tune_failed)
+      continue;
+    mi = mmi->mmi_input;
+    switch (mi->mi_is_enabled(mi, parent, flags, weight)) {
+    case MI_IS_ENABLED_OK:
+      w = mi->mi_get_weight(mi, parent, flags, weight);
+      if (w > 0 && mi->mi_free_weight &&
+          weight >= mi->mi_free_weight && w < mi->mi_free_weight)
+        w = 0;
+      if (best < 0 || w < best)
+        best = w;
+      break;
+    case MI_IS_ENABLED_RETRY:
+      busy = 1;
+      break;
+    default:
+      break;
+    }
+  }
+  if (best >= 0)
+    return best;
+  /* (if there is no tuner at all, the start gives the reason) */
+  return busy ? weight : 0;
 }
 
 static int
