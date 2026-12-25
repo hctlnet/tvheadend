@@ -993,17 +993,22 @@ static void satip_server_init_common(const char *prefix, int announce)
     return;
 
   if (http_server_ip == NULL) {
-    if (tcp_server_onall(http_server) && satip_server_bindaddr == NULL) {
-      tvherror(LS_SATIPS, "use --satip_bindaddr parameter to select the local IP for SAT>IP");
-      tvherror(LS_SATIPS, "using Google lookup (might block the task until timeout)");
+    if (satip_server_bindaddr != NULL) {
+      http_server_ip = tvh_strdup(satip_server_bindaddr);
+      http_server_port = tcp_server_port(http_server);
+    } else {
+      if (tcp_server_bound(http_server, &http, PF_INET) < 0) {
+        tvherror(LS_SATIPS, "Unable to determine the HTTP/RTSP address, "
+                            "use --satip_bindaddr parameter to select the local IP for SAT>IP");
+        return;
+      }
+      tcp_get_str_from_ip(&http, http_ip, sizeof(http_ip));
+      if (tcp_server_onall(http_server))
+        tvhinfo(LS_SATIPS, "using the local IP %s for SAT>IP, "
+                           "use --satip_bindaddr parameter to select another one", http_ip);
+      http_server_ip = tvh_strdup(http_ip);
+      http_server_port = ntohs(IP_PORT(http));
     }
-    if (tcp_server_bound(http_server, &http, PF_INET) < 0) {
-      tvherror(LS_SATIPS, "Unable to determine the HTTP/RTSP address");
-      return;
-    }
-    tcp_get_str_from_ip(&http, http_ip, sizeof(http_ip));
-    http_server_ip = tvh_strdup(satip_server_bindaddr ?: http_ip);
-    http_server_port = ntohs(IP_PORT(http));
   }
 
   descramble = satip_server_conf.satip_descramble;
