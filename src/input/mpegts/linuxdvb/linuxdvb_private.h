@@ -162,6 +162,8 @@ struct linuxdvb_frontend
   int                       lfe_freq;
   int64_t                   lfe_monitor;
   int64_t                   lfe_tune_start;     /* mclk() of the tune (after DiSEqC) */
+  int64_t                   lfe_lost;           /* mclk() since when a tune that had its lock is
+                                                 * without one (0: it has one, or never had) */
   mtimer_t                  lfe_monitor_timer;
   tvhlog_limit_t            lfe_status_log;
 
@@ -758,7 +760,13 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
 /*
  * The way to a transponder (linuxdvb_path.c)
  */
-#define LINUXDVB_PATH_NOLOCK  600   /* seconds a way that did not lock counts as failed */
+#define LINUXDVB_PATH_NOLOCK  600   /* seconds a way counts as failed after a failed tune */
+#define LINUXDVB_PATH_JUST    10    /* if both ways have failed, the one that failed last is avoided
+                                     * for this many seconds: a client whose tune failed starts the
+                                     * next one within that time */
+/* seconds without a lock after which a tune that had one counts as failed
+ * when it ends. A client leaves some 5 to 10 seconds after the data stopped */
+#define LINUXDVB_LOST_LOCK    3
 #define LINUXDVB_FIXED_FIRST  100   /* priority the fixed way has before the rotor */
 /* the rotor is free for standing in: what uses its RF input or its tuner
  * at another mux weighs less (background work: keep, idle and scheduled
@@ -769,13 +777,15 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
 enum {
   LINUXDVB_PATH_GOOD,       /* nothing against it (it may be untried) */
   LINUXDVB_PATH_BAD_DATA,   /* its data had errors (dvb_mux_path_bad_data) */
-  LINUXDVB_PATH_NO_SIGNAL,  /* the last scan through it failed, or a tune did not
-                             * lock in the last minutes */
+  LINUXDVB_PATH_NO_SIGNAL,  /* the last scan through it failed, or a tune did in
+                             * the last minutes */
 };
 int linuxdvb_path_rank ( const mpegts_mux_t *mm, int path );
-/* the way chosen for a mux both reach: the better one (of two with bad data
- * the one with the C/N, dvb_mux_path_cn_better), the fixed dish where they
- * are alike */
+/* the way chosen for a mux both reach: the better one, and the fixed dish
+ * where they are alike. If both have bad data, the C/N decides
+ * (dvb_mux_path_cn_better). If neither has a signal, the one that failed a
+ * moment ago goes last, and otherwise the one that is known to receive the
+ * mux goes first */
 int linuxdvb_path_default ( const mpegts_mux_t *mm );
 int linuxdvb_path_of_ele ( const linuxdvb_satconf_ele_t *lse );
 /* the way a subscription takes through a tuner: the one it asks for (-1:
@@ -805,6 +815,11 @@ int linuxdvb_path_check
 int linuxdvb_path_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight );
 /* the priority a tuner has for a mux by its way */
 int linuxdvb_path_fixed_first ( mpegts_input_t *mi, mpegts_mux_t *mm );
+/* a tune through the way ended before the demodulator could look for the
+ * carrier: the rotor did not turn, a DiSEqC command failed or the RF input
+ * stayed busy. The way counts as failed for a while, as after a tune without
+ * a lock */
+void linuxdvb_path_tune_failed ( mpegts_mux_instance_t *mmi, int path );
 /* the data through the way of the tune of mm on lfe are bad just now: its
  * clients take the other way, where that one is better and free. The tune
  * ends in it (global_lock alone) */

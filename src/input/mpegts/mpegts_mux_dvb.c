@@ -820,6 +820,7 @@ dvb_mux_ways_check ( mpegts_mux_t *mm )
            mm->mm_nicename);
   memset(mm->mm_path, 0, sizeof(mm->mm_path));
   memset(mm->mm_path_nolock, 0, sizeof(mm->mm_path_nolock));
+  memset(mm->mm_path_locked, 0, sizeof(mm->mm_path_locked));
   memset(lm->lm_cn, 0, sizeof(lm->lm_cn));
   memset(lm->lm_q, 0, sizeof(lm->lm_q));
   lm->lm_nmodcods = 0;

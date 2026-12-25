@@ -126,14 +126,46 @@ path_both ( mpegts_mux_t *mm )
  * The better way
  * *************************************************************************/
 
+static inline int
+path_found ( const mpegts_mux_t *mm, int path )
+{
+  return mm->mm_path[path].result == MM_SCAN_OK || mm->mm_path[path].result == MM_SCAN_PARTIAL;
+}
+
+/* whether the last scan through the way says that it does not receive mm.
+ * A scan that had a lock (it has an SNR then) but found no tables only says
+ * so if the other way does find them: a mux without tables has none through
+ * either way */
+static int
+path_scan_failed ( const mpegts_mux_t *mm, int path )
+{
+  return mm->mm_path[path].result == MM_SCAN_FAIL &&
+         (mm->mm_path[path].snr_scale == SIGNAL_STATUS_SCALE_UNKNOWN ||
+          path_found(mm, path_other(path)));
+}
+
+/* whether a tune through the way has failed within the given time (seconds) */
+static int
+path_tune_failed ( const mpegts_mux_t *mm, int path, int seconds )
+{
+  return mm->mm_path_nolock[path] && mclk() - mm->mm_path_nolock[path] < sec2mono(seconds);
+}
+
 int
 linuxdvb_path_rank ( const mpegts_mux_t *mm, int path )
 {
-  if (mm->mm_path[path].result == MM_SCAN_FAIL ||
-      (mm->mm_path_nolock[path] &&
-       mclk() - mm->mm_path_nolock[path] < sec2mono(LINUXDVB_PATH_NOLOCK)))
+  if (path_scan_failed(mm, path) || path_tune_failed(mm, path, LINUXDVB_PATH_NOLOCK))
     return LINUXDVB_PATH_NO_SIGNAL;
   return dvb_mux_path_bad_data(mm, path) ? LINUXDVB_PATH_BAD_DATA : LINUXDVB_PATH_GOOD;
+}
+
+/* whether the way is known to receive mm: a scan through it found the mux,
+ * or the last tune through it locked. (Never tried counts as not known: a
+ * scan asks for its way, a client finds out and falls back) */
+static int
+path_known ( const mpegts_mux_t *mm, int path )
+{
+  return path_found(mm, path) || mm->mm_path_locked[path] || dvb_mux_path_locked(mm, path);
 }
 
 /* whether the way is better than the other one: by the rank, and between
@@ -149,9 +181,24 @@ path_better ( const mpegts_mux_t *mm, int path )
   return rank == LINUXDVB_PATH_BAD_DATA && dvb_mux_path_cn_better(mm, path, other);
 }
 
+/* If neither way has a signal, neither is better, but one has to go first.
+ * If a tune has failed a moment ago, that is the way whose last failure is
+ * the older one, so that a client whose tune failed gets the other way next,
+ * on the next tuner too. After that moment, it is the way that is known to
+ * receive the mux: if only the rotor does, the fixed dish is not tried first
+ * for minutes because the positioner did not answer once */
 int
 linuxdvb_path_default ( const mpegts_mux_t *mm )
 {
+  if (linuxdvb_path_rank(mm, MM_PATH_FIXED) == LINUXDVB_PATH_NO_SIGNAL &&
+      linuxdvb_path_rank(mm, MM_PATH_ROTOR) == LINUXDVB_PATH_NO_SIGNAL) {
+    if (path_tune_failed(mm, MM_PATH_FIXED, LINUXDVB_PATH_JUST) ||
+        path_tune_failed(mm, MM_PATH_ROTOR, LINUXDVB_PATH_JUST))
+      return mm->mm_path_nolock[MM_PATH_FIXED] > mm->mm_path_nolock[MM_PATH_ROTOR] ?
+             MM_PATH_ROTOR : MM_PATH_FIXED;
+    return !path_known(mm, MM_PATH_FIXED) && path_known(mm, MM_PATH_ROTOR) ?
+           MM_PATH_ROTOR : MM_PATH_FIXED;
+  }
   return path_better(mm, MM_PATH_ROTOR) ? MM_PATH_ROTOR : MM_PATH_FIXED;
 }
 
@@ -178,17 +225,6 @@ path_free ( mpegts_mux_t *mm, int path, int limit, const linuxdvb_frontend_t *bu
       return 1;
   }
   return 0;
-}
-
-/* whether the way is known to receive mm: a scan through it found the mux,
- * or the last tune through it locked. (Never tried counts as not known: a
- * scan asks for its way, a client finds out and falls back) */
-static int
-path_known ( const mpegts_mux_t *mm, int path )
-{
-  return mm->mm_path[path].result == MM_SCAN_OK ||
-         mm->mm_path[path].result == MM_SCAN_PARTIAL ||
-         dvb_mux_path_locked(mm, path);
 }
 
 /* whether a client (a viewer, a recording) of the weight takes the other
@@ -330,7 +366,7 @@ linuxdvb_path_check
   if (path_of_frontend((linuxdvb_frontend_t *)mi, mm) != PATHS_BOTH &&
       path_prefers_other(mm, path, weight))
     return MI_IS_ENABLED_NEVER;
-  *fallback = path == MM_PATH_ROTOR && !path_better(mm, MM_PATH_ROTOR);
+  *fallback = path == MM_PATH_ROTOR && linuxdvb_path_default(mm) != MM_PATH_ROTOR;
   return MI_IS_ENABLED_OK;
 }
 
@@ -339,6 +375,18 @@ linuxdvb_path_fixed_first ( mpegts_input_t *mi, mpegts_mux_t *mm )
 {
   return linuxdvb_frontend_get_path(mi, mm) == MM_PATH_FIXED && path_both(mm) ?
          LINUXDVB_FIXED_FIRST : 0;
+}
+
+void
+linuxdvb_path_tune_failed ( mpegts_mux_instance_t *mmi, int path )
+{
+  /* This says nothing about the way if the tuner itself refused the
+   * parameters of the mux (mmi_tune_failed), or if the dish stands elsewhere
+   * and may not be moved for background work */
+  if (path <= MM_PATH_NONE || path >= MM_PATHS || mmi->mmi_tune_failed ||
+      (mmi->mmi_start_flags & SUBSCRIPTION_NOMOVE))
+    return;
+  mmi->mmi_mux->mm_path_nolock[path] = getmonoclock();
 }
 
 void

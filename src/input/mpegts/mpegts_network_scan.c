@@ -571,12 +571,19 @@ mpegts_mux_scan_path_result ( mpegts_mux_t *mm, int result )
   }
   dvb_mux_ways_check(mm);
 #endif
+  /* (this way is done, for a user scan of both ways) */
+  mm->mm_scan_paths &= ~(1 << p);
+  /* A scan that failed before the tuner could look for the carrier says
+   * nothing about the reception: the rotor did not turn, or the RF input
+   * stayed busy. What is known of the way remains */
+  if (result == MM_SCAN_FAIL && !mm->mm_scan_rx.told) {
+    mm->mm_scan_result = mpegts_network_scan_ways_result(mm, result);
+    return;
+  }
   mm->mm_path[p].result = result;
   mm->mm_path[p].snr = mm->mm_scan_snr;
   mm->mm_path[p].snr_scale = mm->mm_scan_snr_scale;
   mm->mm_path[p].tried = mm->mm_scan_tried;
-  /* (a user scan of ways: this one is done) */
-  mm->mm_scan_paths &= ~(1 << p);
   mm->mm_scan_result = mpegts_network_scan_ways_result(mm, result);
 }
 

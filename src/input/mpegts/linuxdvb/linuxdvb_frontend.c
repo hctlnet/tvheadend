@@ -1645,15 +1645,23 @@ linuxdvb_frontend_stop_mux
    * NIT may change them after a day of such, dvb_mux_tuning_trusted());
    * one stopped sooner tells nothing (a zap away), nor does a blind tune at
    * another frequency than the mux had */
-  if (lfe->lfe_ready && !lfe->lfe_locked && lfe->lfe_tune_start > 0 &&
-      mclk() - lfe->lfe_tune_start >= sec2mono(mi->mi_get_grace(mi, mmi->mmi_mux)) &&
-      dvb_mux_own_tune(mmi->mmi_mux) && !lfe->lfe_blind_moved &&
+  if (lfe->lfe_ready && dvb_mux_own_tune(mmi->mmi_mux) && !lfe->lfe_blind_moved &&
       idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class)) {
     int path = linuxdvb_frontend_get_path(mi, mmi->mmi_mux);
-    dvb_mux_tuning_failed((dvb_mux_t *)mmi->mmi_mux);
-    /* ... through its way: the other one is taken while this failed */
-    if (path != MM_PATH_NONE)
-      mmi->mmi_mux->mm_path_nolock[path] = mclk();
+    if (!lfe->lfe_locked && lfe->lfe_tune_start > 0 &&
+        mclk() - lfe->lfe_tune_start >= sec2mono(mi->mi_get_grace(mi, mmi->mmi_mux))) {
+      dvb_mux_tuning_failed((dvb_mux_t *)mmi->mmi_mux);
+      /* ... through its way: the other one is taken while this failed */
+      if (path != MM_PATH_NONE) {
+        mmi->mmi_mux->mm_path_nolock[path] = getmonoclock();
+        mmi->mmi_mux->mm_path_locked[path] = 0;
+      }
+    /* the reception was lost in the course of the tune (rain, say): this is
+     * no fault of the parameters, but the other way is taken here, too */
+    } else if (lfe->lfe_locked && lfe->lfe_lost && path != MM_PATH_NONE &&
+               mclk() - lfe->lfe_lost >= sec2mono(LINUXDVB_LOST_LOCK)) {
+      mmi->mmi_mux->mm_path_nolock[path] = getmonoclock();
+    }
   }
 #endif
   /* (no tune of it runs: no way of one either) */
@@ -1663,6 +1671,7 @@ linuxdvb_frontend_stop_mux
   /* Not locked */
   lfe->lfe_ready   = 0;
   lfe->lfe_locked  = 0;
+  lfe->lfe_lost    = 0;
   lfe->lfe_status  = 0;
   lfe->lfe_status2 = 0;
 
@@ -1902,6 +1911,7 @@ linuxdvb_frontend_start_mux
   lfe->lfe_cn_next = idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class)
                      ? mclk() + sec2mono(LINUXDVB_MODCOD_EVERY) : 0;
 #endif
+  lfe->lfe_lost = 0;
   /* the data of this start of the mux: windows from the lock on */
   memset(&lfe->lfe_q, 0, sizeof(lfe->lfe_q));
   lfe->lfe_blind_moved = idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class) &&
@@ -1954,6 +1964,7 @@ linuxdvb_frontend_start_mux
 
 end:
   if (res) {
+    linuxdvb_path_tune_failed(mmi, mmi->mmi_mux->mm_path_tune);
     mmi->mmi_mux->mm_path_tune = MM_PATH_NONE;
     lfe->lfe_in_setup = 0;
     lfe->lfe_refcount--;
@@ -2973,6 +2984,14 @@ linuxdvb_frontend_monitor ( void *aux )
     other = linuxdvb_frontend_other_carrier(lfe, mm, &other_freq);
 #endif
 
+  /* since when a tune that had its lock is without one (BBFrames flow
+   * without the packet delineator: for them the demodulator counts) */
+  if (!lfe->lfe_locked ||
+      (!other && (lfe->lfe_bbframes ? (fe_status & FE_HAS_LOCK) != 0 : status == SIGNAL_GOOD)))
+    lfe->lfe_lost = 0;
+  else if (lfe->lfe_lost == 0)
+    lfe->lfe_lost = mclk();
+
   /* a scan of the mux runs: whether the tuner has a lock now (on its carrier)
    * is one thing the scan keeps (its level and its SNR follow below, once
    * they are read) */
@@ -3003,11 +3022,19 @@ linuxdvb_frontend_monitor ( void *aux )
 #endif
       tvhdebug(LS_LINUXDVB, "%s - locked", buf);
       lfe->lfe_locked = 1;
-      /* its way works again */
+      /* its way works again: neither a tune that failed counts any longer,
+       * nor a scan that found no carrier (it has no SNR) */
       {
         int path = linuxdvb_frontend_get_path((mpegts_input_t *)lfe, mm);
-        if (path != MM_PATH_NONE)
+        if (path != MM_PATH_NONE) {
           mm->mm_path_nolock[path] = 0;
+          mm->mm_path_locked[path] = 1;
+          if (mm->mm_path[path].result == MM_SCAN_FAIL &&
+              mm->mm_path[path].snr_scale == SIGNAL_STATUS_SCALE_UNKNOWN) {
+            mm->mm_path[path].result = MM_SCAN_NONE;
+            idnode_changed(&mm->mm_id);
+          }
+        }
       }
       int params_read = 0, blind = 0;
 #if ENABLE_LINUXDVB_NEUMO

@@ -1844,6 +1844,10 @@ linuxdvb_satconf_tune_failed ( linuxdvb_satconf_t *ls, int oneshot )
   if (mmi == NULL || mmi->mmi_input == NULL)
     return;
   mm = mmi->mmi_mux;
+  /* (the clients take the other way next, if there is one. This does not
+   * apply when the element of the mux is being removed) */
+  if (oneshot)
+    linuxdvb_path_tune_failed(mmi, mm->mm_path_tune);
   mmi->mmi_input->mi_error(mmi->mmi_input, mm, TSS_TUNING);
   if (oneshot)
     mpegts_mux_tune_failed(mm);

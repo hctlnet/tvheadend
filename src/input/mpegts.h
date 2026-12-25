@@ -566,9 +566,13 @@ struct mpegts_mux
     int                      snr_scale;
     time_t                   tried;
   } mm_path[MM_PATHS];
-  /* mono: when a tune through each way last did not lock in its grace time
-   * (0 never; not saved) */
+  /* mono: when a tune through each way last failed: it did not lock within
+   * its grace time, it had lost its lock when it was stopped, or it never got
+   * as far as the demodulator (the rotor did not turn, the RF input stayed
+   * busy). 0 if none has failed since the last lock; not saved */
   int64_t                  mm_path_nolock[MM_PATHS];
+  /* whether the last tune through each way had a lock (not saved) */
+  uint8_t                  mm_path_locked[MM_PATHS];
   /* the way the running tune takes (MM_PATH_*, NONE while none runs): one
    * satconf with an element of each way for the network (a DiSEqC switch
    * with the fixed dish on one port and the rotor on another) tunes
