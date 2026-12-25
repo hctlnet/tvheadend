@@ -2236,7 +2236,7 @@ atsc_stt_callback
   extraid = extract_2byte(ptr);
 
   /* Begin */
-  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 7,
+  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 12,
                       &st, &sect, &last, &ver, 0);
   if (r != 1) return r;
 
