@@ -45,6 +45,9 @@ int linuxdvb_path_scan ( struct mpegts_mux *mm );
  * for, or else the one chosen for the mux. MM_PATH_NONE for a network with only
  * one way */
 int linuxdvb_path_of_start ( struct mpegts_mux *mm, int flags, int weight );
+/* whether the mux can be received in both ways, and neither has a signal at
+ * present: the last scan or a recent tune through each of them has failed */
+int linuxdvb_path_none_receives ( const struct mpegts_mux *mm );
 /* before such a scan: where the dish stands now is asked of the external
  * rotor command ("where"; nothing to ask without one). The global lock is
  * let go meanwhile: the network by its uuid, the caller finds it again */

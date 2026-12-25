@@ -386,6 +386,14 @@ linuxdvb_path_of_start ( mpegts_mux_t *mm, int flags, int weight )
 }
 
 int
+linuxdvb_path_none_receives ( const mpegts_mux_t *mm )
+{
+  return linuxdvb_path_of_network(mm->mm_network) == PATHS_BOTH &&
+         linuxdvb_path_rank(mm, MM_PATH_FIXED) == LINUXDVB_PATH_NO_SIGNAL &&
+         linuxdvb_path_rank(mm, MM_PATH_ROTOR) == LINUXDVB_PATH_NO_SIGNAL;
+}
+
+int
 linuxdvb_path_check
   ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int path, int *fallback )
 {

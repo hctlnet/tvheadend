@@ -107,6 +107,8 @@ struct mpegts_submux {
    * did not start (for a scan of the sub-mux that sees no data) */
   int                    sm_parent_delivers;
   int                    sm_parent_code;
+  int64_t                sm_parent_start;  /* when the service of the parent that it is taken
+                                            * from was started (global lock) */
   int                    sm_scan_looks;    /* (global lock) */
   /* ... and for how long a scan waits for the first packet of its own: what
    * its stages say they may take (start_ms), from when the parent delivers;
@@ -1738,17 +1740,44 @@ submux_pids_apply ( mpegts_submux_t *sm )
  * The stream of a sub-mux
  * *************************************************************************/
 
-/* the parent does not come: the clients of the sub-mux are told. The thread
- * must not wait for the global lock while it is to stop */
+/* the parent cannot be received: the clients of the sub-mux are told */
 static void
-submux_tuning_error ( mpegts_submux_t *sm )
+submux_tuning_error ( mpegts_mux_instance_t *mmi, mpegts_submux_t *sm )
+{
+  mmi->mmi_input->mi_error(mmi->mmi_input, mmi->mmi_mux, TSS_TUNING);
+}
+
+/* The subscription on the parent has a tuner. If this is not the one the
+ * sub-mux began with, that one had no signal, or somebody else took it. The
+ * services of the sub-mux would give up five seconds after the time limit of
+ * that tuner (submux_input_get_grace) and stop the new tune when it has hardly
+ * begun, so they wait as long as they would for a first start */
+static void
+submux_parent_started ( mpegts_mux_instance_t *mmi, mpegts_submux_t *sm )
+{
+  const service_t *t = sm->sm_sub ? sm->sm_sub->ths_service : NULL;
+
+  if (t == NULL || t->s_start_time == sm->sm_parent_start)
+    return;
+  sm->sm_parent_start = t->s_start_time;
+  tvhdebug(LS_DECAP, "%s - its parent is started again: its services wait for it anew",
+           sm->sm_name);
+  mpegts_mux_grace_renew(mmi->mmi_mux);
+}
+
+/* Calls cb with the global lock, from the thread of the sub-mux. The sub-mux
+ * is stopped with this lock held, and the stop waits for the thread, so the
+ * thread must not wait for the lock */
+static void
+submux_call_locked
+  ( mpegts_submux_t *sm, void (*cb) ( mpegts_mux_instance_t *mmi, mpegts_submux_t *sm ) )
 {
   mpegts_mux_instance_t *mmi = sm->sm_mmi;
 
   while (atomic_get(&sm->sm_run)) {
     if (tvh_mutex_trylock(&global_lock) == 0) {
-      if (mmi->mmi_mux->mm_active == mmi)
-        mmi->mmi_input->mi_error(mmi->mmi_input, mmi->mmi_mux, TSS_TUNING);
+      if (mmi->mmi_mux->mm_active == mmi && mmi->mmi_submux == sm)
+        cb(mmi, sm);
       tvh_mutex_unlock(&global_lock);
       return;
     }
@@ -1817,6 +1846,9 @@ submux_process ( mpegts_submux_t *sm, streaming_message_t *msg )
   case SMT_MPEGTS:
     submux_packets(sm, pktbuf_ptr(msg->sm_data), pktbuf_len(msg->sm_data));
     break;
+  case SMT_GRACE:
+    submux_call_locked(sm, submux_parent_started);
+    break;
   case SMT_START:
     tvhdebug(LS_DECAP, "%s - its parent delivers", sm->sm_name);
     atomic_set(&sm->sm_parent_code, 0);
@@ -1841,7 +1873,7 @@ submux_process ( mpegts_submux_t *sm, streaming_message_t *msg )
     else
       tvhwarn(LS_DECAP, "%s - its parent cannot start (%s)", sm->sm_name,
               streaming_code2txt(msg->sm_code));
-    submux_tuning_error(sm);
+    submux_call_locked(sm, submux_tuning_error);
     break;
   default:
     break;
@@ -2034,8 +2066,12 @@ submux_input_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weig
   return ti->mi_join_ok(ti, top, flags, weight);
 }
 
-/* the way in which the transponder will be received: a sub-mux that failed
- * in one way is tried again in the other one, just as the transponder is */
+/* The way in which the transponder will be received: a sub-mux that failed in
+ * one way is tried again in the other one, just as the transponder is. If
+ * neither way has a signal, its subscription on the parent has tried both of
+ * them on every tuner before the sub-mux failed, or will do so after this
+ * start. No way is given then, so a sub-mux that has failed is not started a
+ * second time to go through all of that again */
 static int
 submux_input_tune_path
   ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int *later )
@@ -2044,7 +2080,8 @@ submux_input_tune_path
 #if ENABLE_LINUXDVB
   mpegts_mux_t *top = submux_transponder(mm);
   if (top != mm)
-    return linuxdvb_path_of_start(top, flags, weight);
+    return linuxdvb_path_none_receives(top) ? MM_PATH_NONE :
+           linuxdvb_path_of_start(top, flags, weight);
 #endif
   return MM_PATH_NONE;
 }
@@ -2304,6 +2341,8 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
     submux_free(sm);
     return error ?: SM_CODE_TUNING_FAILED;
   }
+  if (sm->sm_sub->ths_service)
+    sm->sm_parent_start = sm->sm_sub->ths_service->s_start_time;
   tvhdebug(LS_DECAP, "%s - from the %s of %s%s by \"%s\"", mm->mm_nicename,
            kind == DECAP_GS ? "BBFrames" : kind == DECAP_IQ ? "samples" : "transport stream",
            parent->mm_nicename,

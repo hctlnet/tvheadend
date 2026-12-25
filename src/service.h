@@ -519,6 +519,10 @@ void service_restart(service_t *t);
  * it once asked): the wait for its first packets is longer by that */
 void service_grace_extend(service_t *t, int secs);
 
+/* its input starts anew on another tuner: the wait for its first packets
+ * begins again */
+void service_grace_renew(service_t *t);
+
 void service_restart_streams(service_t *t);
 
 void service_request_save(service_t *t);

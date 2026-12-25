@@ -1264,6 +1264,10 @@ void mpegts_mux_tuning_error( const char *mux_uuid, mpegts_mux_instance_t *mmi_m
  * services, whole-mux subscriptions and the scan on it wait that longer,
  * those of the sub-muxes that run out of it as well */
 void mpegts_mux_grace_extend( mpegts_mux_t *mm, int secs );
+/* the tuner of the mux changes before it has delivered anything: the
+ * services and the whole-mux subscriptions on the mux wait as long for their
+ * first packets as if they had started now */
+void mpegts_mux_grace_renew( mpegts_mux_t *mm );
 
 /* the tune of the mux failed after its start had returned (a DiSEqC device
  * that answers later, an RF input that stayed busy), as a failed start: a

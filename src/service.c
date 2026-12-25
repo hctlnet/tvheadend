@@ -508,6 +508,24 @@ service_grace_extend(service_t *t, int secs)
   tvh_mutex_unlock(&t->s_stream_mutex);
 }
 
+/*
+ * The wait for the first packets of a service begins again, with the full
+ * grace time of its input. Nothing changes if the packets have come, or if
+ * the wait is over (global_lock).
+ */
+void
+service_grace_renew(service_t *t)
+{
+  int64_t left;
+
+  lock_assert(&global_lock);
+  if (t->s_grace_period == NULL || t->s_status != SERVICE_RUNNING ||
+      !mtimer_armed(&t->s_receive_timer))
+    return;
+  left = MAX(t->s_receive_timer.mti_expire - mclk(), 0);
+  service_grace_extend(t, t->s_grace_period(t) - (int)mono2sec(left + sec2mono(1) - 1));
+}
+
 /**
  * Video type of a service in the order of the preferred service video
  * type of the profiles: PROFILE_SVF_SD < _HD < _FHD < _UHD, _NONE unknown

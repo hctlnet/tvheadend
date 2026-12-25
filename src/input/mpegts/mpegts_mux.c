@@ -2818,6 +2818,20 @@ mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
     mpegts_mux_grace_extend0(mm, secs, 0);
 }
 
+void
+mpegts_mux_grace_renew ( mpegts_mux_t *mm )
+{
+  mpegts_service_t *s;
+  th_subscription_t *ths;
+
+  lock_assert(&global_lock);
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    service_grace_renew((service_t *)s);
+  LIST_FOREACH(ths, &mm->mm_raw_subs, ths_mux_link)
+    if (ths->ths_raw_service)
+      service_grace_renew(ths->ths_raw_service);
+}
+
 /* a subscription on the mux that is not of one try (SUBSCRIPTION_ONESHOT) */
 static int
 mpegts_mux_has_lasting_subscription ( mpegts_mux_t *mm )
