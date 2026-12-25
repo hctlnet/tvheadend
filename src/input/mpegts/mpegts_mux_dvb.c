@@ -927,12 +927,27 @@ dvb_mux_cn_saved_set ( dvb_mux_t *lm, int path, const char *s )
   return 1;
 }
 
-/* a bad verdict holds: none so old that the reception may be another by now
- * (no client took the way since, nothing measured it) */
 static int
-dvb_mux_q_is_bad ( const struct dvb_mux_q *q )
+dvb_mux_q_bad_within ( const struct dvb_mux_q *q, int64_t seconds )
 {
-  return q->verdict == DVB_MUX_Q_BAD && gclk() - q->t < DVB_MUX_Q_BAD_AGE;
+  return q->verdict == DVB_MUX_Q_BAD && gclk() - q->t < seconds;
+}
+
+/* Whether a verdict "bad" on the way holds. It does not if it is so old that
+ * the reception may be different by now (no client has taken the way since, so
+ * nothing has measured it), unless the data through the other way are bad at
+ * present: the transponder itself may send them with errors then, and its
+ * clients would be sent from one way to the other every day for nothing. In
+ * that case, the C/N decides (dvb_mux_path_cn_better) */
+static int
+dvb_mux_q_is_bad ( const dvb_mux_t *lm, int path )
+{
+  const struct dvb_mux_q *q = &lm->lm_q[path];
+  int other = path == MM_PATH_FIXED ? MM_PATH_ROTOR : MM_PATH_FIXED;
+
+  return dvb_mux_q_bad_within(q, DVB_MUX_Q_BAD_AGE) ||
+         (dvb_mux_q_bad_within(q, DVB_MUX_Q_BOTH_AGE) &&
+          dvb_mux_q_bad_within(&lm->lm_q[other], DVB_MUX_Q_BAD_AGE));
 }
 
 static const void *
@@ -981,7 +996,7 @@ dvb_mux_dvbs_class_cn_scan_get ( void *o )
       tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%c:%d", c->last_fec == DVB_MUX_CN_FEC ? 'l' : 'n', c->last);
     /* (":b": the data through the way are bad - after a field of the
      * value, empty without one) */
-    if (dvb_mux_q_is_bad(&lm->lm_q[p]))
+    if (dvb_mux_q_is_bad(lm, p))
       tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s:b",
                    c->last_t && c->last_fec != DVB_MUX_CN_NOCARRIER &&
                    c->last_fec != DVB_MUX_CN_NOLOCK ? "" : ":");
@@ -1049,7 +1064,7 @@ dvb_mux_quality_seen ( mpegts_mux_t *mm, int path, const dvb_path_meter_t *m )
   lm = (dvb_mux_t *)mm;
   dvb_mux_ways_check(mm);
   q = &lm->lm_q[path];
-  was_bad = dvb_mux_q_is_bad(q);
+  was_bad = dvb_mux_q_is_bad(lm, path);
   verdict = dvb_path_meter_verdict(m, config.path_bad_windows,
                                    q->verdict == DVB_MUX_Q_BAD && !was_bad ? DVB_MUX_Q_UNKNOWN :
                                                                              q->verdict, q->data);
@@ -1088,7 +1103,7 @@ dvb_mux_path_bad_data ( const mpegts_mux_t *mm, int path )
     mm = mpegts_submux_parent(mm);
   if (mm == NULL || !idnode_is_instance((idnode_t *)&mm->mm_id, &dvb_mux_dvbs_class))
     return 0;
-  return dvb_mux_q_is_bad(&((const dvb_mux_t *)mm)->lm_q[path]);
+  return dvb_mux_q_is_bad((const dvb_mux_t *)mm, path);
 }
 
 int
@@ -1204,7 +1219,7 @@ dvb_mux_dvbs_class_q_ways_get ( void *o )
     if (q->verdict_t && localtime_r(&q->verdict_t, &tm))
       strftime(t2, sizeof(t2), "%d.%m. %H:%M", &tm);
     tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%s %s", l ? "; " : "", dvb_mux_q_way_names[p],
-                 q->verdict == DVB_MUX_Q_BAD && !dvb_mux_q_is_bad(q) ? "bad, too long ago to count," :
+                 q->verdict == DVB_MUX_Q_BAD && !dvb_mux_q_is_bad(lm, p) ? "bad, too long ago to count," :
                  verdicts[q->verdict <= DVB_MUX_Q_BAD ? q->verdict : 0]);
     if (q->verdict != DVB_MUX_Q_UNKNOWN && t2[0])
       tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, " since %s", t2);

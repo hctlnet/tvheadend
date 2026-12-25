@@ -66,15 +66,21 @@ dvb_path_meter_feed
      * soon as the lock is back, and the errors the gap leaves count in it.
      * Without such a window (the tune still settles, or no stream is in
      * use) the windows begin anew after the next lock, as after the first
-     * one */
+     * one. Further losses within the time of one window after a loss that
+     * was counted belong to it: a lock that flickers for some seconds is
+     * one fault, as errors in these seconds would be */
     if (m->next != 0) {
-      if (m->prev && ((m->bits & 1) || m->packets == 0)) {
+      if (m->loss && now - m->loss < DVB_MUX_Q_WINDOW) {
+        m->lost = 1;
+      } else if (m->prev && ((m->bits & 1) || m->packets == 0)) {
         r = !(m->bits & 1);
         m->bits |= 1;
         m->lost = 1;
+        m->loss = now;
       } else if (m->packets > 0) {
         meter_count(m, 1);
         m->lost = 1;
+        m->loss = now;
         r = 1;
       }
     }

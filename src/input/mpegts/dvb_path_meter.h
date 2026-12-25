@@ -56,6 +56,8 @@ typedef struct dvb_path_meter {
   uint8_t  prev;      /* the window that ended where this one began was counted */
   uint8_t  lost;      /* the last window ended with a loss of the lock: the
                        * next one begins with the lock, without settling */
+  int64_t  loss;      /* when the lock was last lost in a way that made a
+                       * window bad (0: never) */
   uint32_t data[DVB_MUX_Q_WINDOWS];   /* their packets, the newest first */
 } dvb_path_meter_t;
 

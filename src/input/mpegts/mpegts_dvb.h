@@ -201,7 +201,8 @@ typedef struct dvb_mux
    * that many), with the time; the verdict on the way (DVB_MUX_Q_*) and
    * since when - bad data keep clients off it until a tune through it is
    * good again (with about as much data as had the errors), or for
-   * DVB_MUX_Q_BAD_AGE after the last one. A sub-mux's go to its transponder
+   * DVB_MUX_Q_BAD_AGE after the last one (longer while both ways are bad). A
+   * sub-mux's go to its transponder
    */
   struct dvb_mux_q {
     uint8_t  bits;
@@ -292,8 +293,10 @@ void       dvb_mux_ways_check ( mpegts_mux_t *mm );
  * on (the driver tells no C/N then - its search failed, also when the FEC
  * alone did not lock) */
 void       dvb_mux_cn_seen ( mpegts_mux_t *mm, int path, int cn, int fec, int n );
-/* a verdict "bad" counts for so many seconds after the last window */
+/* a verdict "bad" counts for this many seconds after the last window ... */
 #define DVB_MUX_Q_BAD_AGE   (24 * 3600)
+/* ... and for this many while the data through the other way are bad as well */
+#define DVB_MUX_Q_BOTH_AGE  (30 * 24 * 3600)
 /* the windows of a tune of mm (a sub-mux: of its transponder) through a
  * way so far; 1: they made the verdict on the way bad just now */
 int        dvb_mux_quality_seen ( mpegts_mux_t *mm, int path, const dvb_path_meter_t *m );

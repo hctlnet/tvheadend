@@ -3343,7 +3343,8 @@ const idclass_t config_class = {
                    "short gap. "
                    "The mark ends when a tune through the way has good "
                    "data again under the same load, or 24 hours after its "
-                   "last rated window. 0: data errors mark no way bad."),
+                   "last rated window, unless the other way is marked bad at "
+                   "that time. 0: data errors mark no way bad."),
       .off    = offsetof(config_t, path_bad_windows),
       .intextra = INTEXTRA_RANGE(0, 6, 1),
       .opts   = PO_EXPERT,
