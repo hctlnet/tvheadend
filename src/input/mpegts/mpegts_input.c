@@ -824,9 +824,12 @@ mpegts_input_cat_pass_entry
 
   tvhdebug(LS_TBL_BASE, "cat:  pass: caid %04X (%d) pid %04X (%d)",
            (uint16_t)caid, (uint16_t)caid, pid, pid);
-  es = mpegts_input_open_service_pid(aux->mi, aux->mm, aux->service,
-                                     SCT_CAT, pid, MPS_WEIGHT_CAT, 1);
-  if (es) {
+  /* (the previous version of the CAT may have had the same PID) */
+  es = elementary_stream_find(&aux->service->s_components, pid);
+  if (es == NULL)
+    es = mpegts_input_open_service_pid(aux->mi, aux->mm, aux->service,
+                                       SCT_CAT, pid, MPS_WEIGHT_CAT, 1);
+  if (es && es->es_type == SCT_CAT) {
     LIST_FOREACH(c, &es->es_caids, link) {
       if (c->pid == pid) {
         c->caid = caid;
