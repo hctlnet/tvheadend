@@ -112,9 +112,10 @@ udp_stream_thread ( void *aux )
   int run = 1, started = 0;
   streaming_queue_t *sq = &prch->prch_sq;
   muxer_t *mux = prch->prch_muxer;
-  int ptimeout, grace = 20, r;
+  int start = 0, data = 5, secs, r;
   streaming_start_t *ss_copy;
-  int64_t lastpkt, mono;
+  streaming_wait_t wait;
+  int64_t mono;
   int fd = us->us_uc->fd;
 
   if(muxer_open_stream(mux, fd))
@@ -124,10 +125,19 @@ udp_stream_thread ( void *aux )
   if (config.dscp >= 0)
     socket_set_dscp(fd, config.dscp, NULL, 0);
 
-  lastpkt = mclk();
-  ptimeout = prch->prch_pro ? prch->prch_pro->pro_timeout : 5;
+  if (prch->prch_pro) {
+    start = prch->prch_pro->pro_timeout_start;
+    data = prch->prch_pro->pro_timeout;
+  }
+  streaming_wait_init(&wait, start, data);
 
   while(atomic_get(&us->us_running) && run && tvheadend_is_running()) {
+    if ((secs = streaming_wait_expired(&wait)) > 0) {
+      tvhwarn(LS_UDP,  "Stop streaming %s, timeout (%d secs) waiting for %s", us->us_udp_url,
+              secs, started ? "packets" : "the stream to start");
+      break;
+    }
+
     tvh_mutex_lock(&sq->sq_mutex);
     sm = TAILQ_FIRST(&sq->sq_queue);
     if(sm == NULL) {
@@ -145,30 +155,24 @@ udp_stream_thread ( void *aux )
     streaming_queue_remove(sq, sm);
     tvh_mutex_unlock(&sq->sq_mutex);
 
+    streaming_wait_update(&wait, sm);
+
     switch(sm->sm_type) {
     case SMT_MPEGTS:
     case SMT_PACKET:
       if(started) {
         pktbuf_t *pb;
-        int len;
         if (sm->sm_type == SMT_PACKET)
           pb = ((th_pkt_t*)sm->sm_data)->pkt_payload;
         else
           pb = sm->sm_data;
-        subscription_add_bytes_out(us->us_subscript, len = pktbuf_len(pb));
-        if (len > 0)
-          lastpkt = mclk();
+        subscription_add_bytes_out(us->us_subscript, pktbuf_len(pb));
         muxer_write_pkt(mux, sm->sm_type, sm->sm_data);
         sm->sm_data = NULL;
       }
       break;
 
-    case SMT_GRACE:
-      grace = sm->sm_code < 5 ? 5 : grace;
-      break;
-
     case SMT_START:
-      grace = 10;
       if(!started) {
         tvhdebug(LS_UDP, "Start streaming %s", us->us_udp_url);
         ss_copy = streaming_start_copy((streaming_start_t *)sm->sm_data);
@@ -192,16 +196,10 @@ udp_stream_thread ( void *aux )
       }
       break;
 
+    case SMT_GRACE:
     case SMT_SERVICE_STATUS:
     case SMT_SIGNAL_STATUS:
     case SMT_DESCRAMBLE_INFO:
-      if((!started && mclk() - lastpkt > sec2mono(grace)) ||
-                 (started && ptimeout > 0 && mclk() - lastpkt > sec2mono(ptimeout))) {
-        tvhwarn(LS_UDP,  "Stop streaming %s, timeout waiting for packets", us->us_udp_url);
-        run = 0;
-      }
-      break;
-
     case SMT_NOSTART_WARN:
     case SMT_SKIP:
     case SMT_SPEED:

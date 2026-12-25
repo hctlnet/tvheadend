@@ -399,10 +399,11 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
   int run = 1, started = 0, nostart = 0;
   streaming_queue_t *sq = &prch->prch_sq;
   muxer_t *mux = prch->prch_muxer;
-  int ptimeout = 5, ptimeout_start = 0, grace = 20, r;
+  int timeout = 5, timeout_start = 0, secs, r;
   struct timeval tp;
   streaming_start_t *ss_copy;
-  int64_t lastpkt, mono;
+  streaming_wait_t wait;
+  int64_t mono;
 
   if(muxer_open_stream(mux, hc->hc_fd))
     run = 0;
@@ -414,24 +415,14 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
   if (config.dscp >= 0)
     socket_set_dscp(hc->hc_fd, config.dscp, NULL, 0);
 
-  lastpkt = mclk();
-
   if (prch->prch_pro) {
-    struct profile *pro = prch->prch_pro;
-
-    ptimeout = pro->pro_timeout;
-    ptimeout_start = pro->pro_timeout_start;
-    tvhdebug(LS_WEBUI, "Using timeouts from profile: %s", pro->pro_name);
-    tvhdebug(LS_WEBUI, "Packet timeout (from profile): %d secs", ptimeout);
-  } else {
-    tvhdebug(LS_WEBUI, "Packet timeout (default): %d secs", ptimeout);
+    timeout = prch->prch_pro->pro_timeout;
+    timeout_start = prch->prch_pro->pro_timeout_start;
+    tvhdebug(LS_WEBUI, "Using timeouts from profile: %s", prch->prch_pro->pro_name);
   }
-  if (ptimeout_start > 0) {
-    grace = ptimeout_start;
-    tvhdebug(LS_WEBUI, "Grace period (from profile): %d secs", grace);
-  } else {
-    tvhdebug(LS_WEBUI, "Grace period (default): %d secs", grace);
-  }
+  streaming_wait_init(&wait, timeout_start, timeout);
+  tvhdebug(LS_WEBUI, "Timeouts: %d secs for the start, %d secs without packets",
+           wait.sw_start, wait.sw_data);
 
   if (hc->hc_no_output) {
     tvh_mutex_lock(&sq->sq_mutex);
@@ -440,6 +431,11 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
   }
 
   while(!hc->hc_shutdown && run && tvheadend_is_running()) {
+    if ((secs = streaming_wait_expired(&wait)) > 0) {
+      tvhwarn(LS_WEBUI, "Stop streaming %s, timeout (%d secs) waiting for %s",
+              hc->hc_url_orig, secs, started ? "packets" : "the stream to start");
+      break;
+    }
     tvh_mutex_lock(&sq->sq_mutex);
     sm = TAILQ_FIRST(&sq->sq_queue);
     if(sm == NULL) {
@@ -450,12 +446,6 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
           /* Check socket status */
           if (tcp_socket_dead(hc->hc_fd)) {
             tvhdebug(LS_WEBUI,  "Stop streaming %s, client hung up", hc->hc_url_orig);
-            run = 0;
-          } else if (!started && mclk() - lastpkt > sec2mono(grace)) {
-            tvhwarn(LS_WEBUI, "Stop streaming %s, timeout (%d secs) waiting for data packets to start", hc->hc_url_orig, grace);
-            run = 0;
-          } else if (started && ptimeout > 0 && mclk() - lastpkt > sec2mono(ptimeout)) {
-            tvhwarn(LS_WEBUI, "Stop streaming %s, timeout (%d secs) waiting for data packets", hc->hc_url_orig, ptimeout);
             run = 0;
           }
           break;
@@ -468,36 +458,28 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
     streaming_queue_remove(sq, sm);
     tvh_mutex_unlock(&sq->sq_mutex);
 
+    streaming_wait_update(&wait, sm);
+
     switch(sm->sm_type) {
     case SMT_MPEGTS:
     case SMT_PACKET:
       if(started) {
         pktbuf_t *pb;
-        int len;
         if (sm->sm_type == SMT_PACKET)
           pb = ((th_pkt_t*)sm->sm_data)->pkt_payload;
         else
           pb = sm->sm_data;
-        subscription_add_bytes_out(s, len = pktbuf_len(pb));
-        if (len > 0)
-          lastpkt = mclk();
+        subscription_add_bytes_out(s, pktbuf_len(pb));
         muxer_write_pkt(mux, sm->sm_type, sm->sm_data);
         sm->sm_data = NULL;
       }
       break;
 
     case SMT_GRACE:
-      if (sm->sm_code > grace) {
-        grace = sm->sm_code > 5 ? sm->sm_code : 5;
-        tvhdebug(LS_WEBUI, "Increased grace period to %d secs", grace);
-      } else {
-        tvhdebug(LS_WEBUI, "Ignored grace period change to %d secs", sm->sm_code);
-      }
+      tvhdebug(LS_WEBUI, "%s: a tuner needs up to %d secs", hc->hc_url_orig, sm->sm_code);
       break;
 
     case SMT_START:
-      grace = 10;
-      tvhdebug(LS_WEBUI, "New grace period: %d secs", grace);
       if(!started) {
         tvhdebug(LS_WEBUI, "%s streaming %s",
                  hc->hc_no_output ? "Probe" : "Start", hc->hc_url_orig);
@@ -523,9 +505,6 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
       } else if(muxer_reconfigure(mux, sm->sm_data) < 0) {
         tvhwarn(LS_WEBUI,  "Unable to reconfigure stream %s", hc->hc_url_orig);
       }
-      /* the packet timeout runs from the start of the stream: the tuning
-       * before it may take longer (another tuner after one with no input) */
-      lastpkt = mclk();
       break;
 
     case SMT_STOP:
@@ -544,10 +523,6 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
       if(tcp_socket_dead(hc->hc_fd)) {
         tvhdebug(LS_WEBUI,  "Stop streaming %s, client hung up",
                  hc->hc_url_orig);
-        run = 0;
-      } else if((!started && mclk() - lastpkt > sec2mono(grace)) ||
-                 (started && ptimeout > 0 && mclk() - lastpkt > sec2mono(ptimeout))) {
-        tvhwarn(LS_WEBUI,  "Stop streaming %s, timeout waiting for packets", hc->hc_url_orig);
         run = 0;
       }
       break;
@@ -1543,13 +1518,15 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
   streaming_message_t *sm;
   struct timeval tp;
   sbuf_t out;
-  int run = 1, started = 0, grace = 20, nostart = 0;
-  int64_t since = mclk(), looked = since, now;
+  int run = 1, started = 0, nostart = 0, wsecs;
+  int64_t since = 0, looked = mclk(), now;
+  streaming_wait_t wait;
 
   tp.tv_sec  = 5;
   tp.tv_usec = 0;
   setsockopt(hc->hc_fd, SOL_SOCKET, SO_SNDTIMEO, &tp, sizeof(tp));
   sbuf_init(&out);
+  streaming_wait_init(&wait, 0, 0);
 
   while (!hc->hc_shutdown && run && tvheadend_is_running()) {
     now = mclk();
@@ -1563,11 +1540,9 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
         tvhdebug(LS_WEBUI, "Stop the capture %s, client hung up", hc->hc_url_orig);
         break;
       }
-      /* (some seconds more than a tuner is given: where the mux comes
-       * another way too, that one is tried then, with a time of its own) */
-      if (!started && now - since > sec2mono(grace + 5)) {
+      if ((wsecs = streaming_wait_expired(&wait)) > 0) {
         tvhwarn(LS_WEBUI, "Stop the capture %s, timeout (%d secs) waiting for the stream to start",
-                hc->hc_url_orig, grace);
+                hc->hc_url_orig, wsecs);
         break;
       }
     }
@@ -1581,19 +1556,13 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
     streaming_queue_remove(sq, sm);
     tvh_mutex_unlock(&sq->sq_mutex);
 
+    streaming_wait_update(&wait, sm);
+
     switch (sm->sm_type) {
     case SMT_MPEGTS:
       if (started)
         mpegts_pcap_packets(pc, pktbuf_ptr((pktbuf_t *)sm->sm_data),
                             pktbuf_len((pktbuf_t *)sm->sm_data), &out);
-      break;
-
-    case SMT_GRACE:
-      /* a tuner begins: the time it is given counts from now */
-      if (!started) {
-        grace = MAX(sm->sm_code, 5);
-        since = mclk();
-      }
       break;
 
     case SMT_START:
