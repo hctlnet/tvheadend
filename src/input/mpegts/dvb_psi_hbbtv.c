@@ -43,7 +43,7 @@ dvb_psi_parse_hbbtv
   char title[256], name[256], location[256], *str;
   htsmsg_t *map, *apps = NULL, *titles = NULL;
 
-  if (tableid != 0x74 || len < 16)
+  if (tableid != 0x74 || len < 12) /* an AIT without applications has 12 bytes */
     return NULL;
   app_type = (buf[3] << 8) | buf[4];
   if (app_type & 1) /* testing */
@@ -60,21 +60,23 @@ dvb_psi_parse_hbbtv
     tvhtrace(mt->mt_subsys, "%s: common dtag %02X dlen %d", mt->mt_name, dtag, dlen);
   }}
 
+  if (l < 2) goto dvberr;
   l2 = ((p[0] << 8) | p[1]) & 0xfff;
   p += 2;
-  l += 2;
+  l -= 2;
+  if (l2 > l) goto dvberr;
   while (l2 >= 9) {
-    org_id = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
+    org_id = ((uint32_t)p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
     app_id = (p[4] << 8) | p[5];
     tvhtrace(mt->mt_subsys, "%s: app org %08X id %04X control %02X", mt->mt_name, org_id, app_id, p[6]);
     /* (1 autostart: the application is what the service shows) */
     control = p[6];
-    l2 -= 9;
+    l2 -= 9 + (((p[7] & 0x0f) << 8) | p[8]);
+    if (l2 < 0) goto dvberr;
     title[0] = name[0] = location[0] = '\0';
     titles = NULL;
     flags = 0;
     DVB_DESC_FOREACH(mt, p, l, 7, dlptr, dllen, dtag, dlen, dptr) {
-      l2 -= dlen + 2;
       tvhtrace(mt->mt_subsys, "%s:   dtag %02X dlen %d", mt->mt_name, dtag, dlen);
       switch (dtag) {
       case DVB_DESC_APP:
@@ -99,7 +101,7 @@ dvb_psi_parse_hbbtv
       case DVB_DESC_APP_NAME:
         if(titles != NULL) htsmsg_destroy(titles);
         titles = htsmsg_create_list();
-        while (dlen > 4) {
+        while (dlen >= 4) {
           r = dvb_get_string_with_len(title, sizeof(title), dptr + 3, dlen - 3, "UTF-8", NULL);
           if (r < 0) goto dvberr;
           tvhtrace(mt->mt_subsys, "%s:      lang '%c%c%c' name '%s'", mt->mt_name, dptr[0], dptr[1], dptr[2], title);
@@ -109,8 +111,8 @@ dvb_psi_parse_hbbtv
           title[3] = '\0';
           htsmsg_add_str(map, "lang", title);
           htsmsg_add_msg(titles, NULL, map);
-          dptr += r;
-          dlen -= r;
+          dptr += 3 + r; /* the language code precedes the name */
+          dlen -= 3 + r;
         }
         break;
       case DVB_DESC_APP_TRANSPORT:
