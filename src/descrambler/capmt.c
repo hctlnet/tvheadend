@@ -242,7 +242,7 @@ typedef struct capmt_adapter {
   ca_info_t       ca_info[MAX_INDEX];
   int             ca_number;
   int             ca_sock;
-  mpegts_input_t *ca_tuner;
+  mpegts_mux_t   *ca_mux;     /* the mux that uses this adapter */
   capmt_opaque_t  ca_pids[MAX_PIDS];
   sbuf_t          ca_rbuf;
 } capmt_adapter_t;
@@ -403,7 +403,7 @@ capmt_poll_rem(capmt_t *capmt, int fd)
  * to the mux is held for that long.
  */
 static void
-capmt_pid_open(capmt_t *capmt, capmt_opaque_t *o, mpegts_mux_t *mux, mpegts_service_t *s)
+capmt_pid_open(capmt_t *capmt, capmt_opaque_t *o, mpegts_mux_t *mux)
 {
   const int pid = o->ecm > 0 ? DESCRAMBLER_ECM_PID(o->pid) : o->pid;
 
@@ -444,12 +444,31 @@ capmt_pid_close(capmt_t *capmt, capmt_opaque_t *o)
   o->pid = PID_UNUSED;
 }
 
+/*
+ * A service whose ECM pid is already open for another one needs the current ECM
+ * as well. Without this, it would have to wait for the next change.
+ */
 static void
-capmt_pid_add(capmt_t *capmt, int adapter, int pid, mpegts_mux_t *mux, mpegts_service_t *s)
+capmt_pid_resend(capmt_t *capmt, capmt_opaque_t *o)
+{
+  const int pid = o->pid;
+  mpegts_mux_t *mux = o->mux;
+
+  if (mux == NULL)
+    return;
+  mpegts_mux_grab(mux);
+  tvh_mutex_unlock(&capmt->capmt_mutex);
+  descrambler_resend_ecm(mux, o, pid);
+  tvh_mutex_lock(&capmt->capmt_mutex);
+  mpegts_mux_release(mux);
+}
+
+static void
+capmt_pid_add(capmt_t *capmt, int adapter, int pid, int ecm)
 {
   capmt_adapter_t *ca = &capmt->capmt_adapters[adapter];
   capmt_opaque_t *o = NULL, *t;
-  int i = 0, ecm = s != NULL;
+  int i;
 
   lock_assert(&capmt->capmt_mutex);
 
@@ -459,6 +478,8 @@ capmt_pid_add(capmt_t *capmt, int adapter, int pid, mpegts_mux_t *mux, mpegts_se
       t->pid_refs++;
       tvhtrace(LS_CAPMT, "%s: adding pid %d adapter %d - reusing (%d)",
                capmt_name(capmt), pid, adapter, t->pid_refs);
+      if (ecm)
+        capmt_pid_resend(capmt, t);
       return;
     }
     if (t->pid == PID_UNUSED)
@@ -470,9 +491,8 @@ capmt_pid_add(capmt_t *capmt, int adapter, int pid, mpegts_mux_t *mux, mpegts_se
     o->pid      = pid;
     o->pid_refs = 1;
     o->ecm      = ecm;
-    tvhtrace(LS_CAPMT, "%s: adding pid %d adapter %d, tuner %p, mux %p", capmt_name(capmt), pid, adapter, ca->ca_tuner, mux);
-    if (mux)
-      capmt_pid_open(capmt, o, mux, s);
+    tvhtrace(LS_CAPMT, "%s: adding pid %d adapter %d, mux %p", capmt_name(capmt), pid, adapter, ca->ca_mux);
+    capmt_pid_open(capmt, o, ca->ca_mux);
   }
 }
 
@@ -989,8 +1009,8 @@ capmt_service_destroy(th_descrambler_t *td)
   if (oscam_new)
     capmt_enumerate_services(capmt, 1);
 
-  /* Close the pids along with the last service on their mux. An input may have
-   * more than one active mux (IPTV, sub-muxes). */
+  /* Close the pids along with the last service on their mux. Only the modes that
+   * need the real number of the adapter share an adapter between muxes. */
   LIST_FOREACH(ct2, &capmt->capmt_services, ct_link)
     if (ct2->ct_adapter == ct->ct_adapter) {
       last = 0;
@@ -1001,7 +1021,7 @@ capmt_service_destroy(th_descrambler_t *td)
     capmt_pid_flush_adapter(capmt, ct->ct_adapter, last ? NULL : s->s_dvb_mux);
   if (last) {
     capmt_filter_flush_adapter(capmt, ct->ct_adapter);
-    capmt->capmt_adapters[ct->ct_adapter].ca_tuner = NULL;
+    capmt->capmt_adapters[ct->ct_adapter].ca_mux = NULL;
   }
 
   if (LIST_EMPTY(&capmt->capmt_services))
@@ -1058,7 +1078,6 @@ capmt_set_filter(capmt_t *capmt, int adapter, sbuf_t *sb, int offset)
   capmt_filters_t *cf;
   capmt_service_t *ct;
   mpegts_service_t *t;
-  mpegts_mux_t *mux;
   capmt_caid_ecm_t *cce;
   int i, flags, old, add = 0;
   uint16_t caid;
@@ -1075,22 +1094,20 @@ again:
   cf = &capmt->capmt_demuxes.filters[demux_index];
   if (cf->max && cf->adapter != adapter)
     goto end;
+  if (capmt->capmt_adapters[adapter].ca_mux == NULL)
+    goto end;                 /* the last service has stopped in the meantime */
 
   /* ECM messages have the higher priority */
   t = NULL;
-  mux = NULL;
   caid = 0;
   flags = 0;
   LIST_FOREACH(ct, &capmt->capmt_services, ct_link) {
     if (ct->ct_adapter != adapter)
       continue;
-    if (mux == NULL)          /* for a pid that belongs to no service (EMM) */
-      mux = ((mpegts_service_t *)ct->td_service)->s_dvb_mux;
     LIST_FOREACH(cce, &ct->ct_caid_ecm, cce_link)
       if (cce->cce_ecmpid == pid) {
         flags = CAPMT_MSG_FAST;
         t = cce->cce_service;
-        mux = t->s_dvb_mux;
         caid = cce->cce_caid;
         goto service_found;
       }
@@ -1137,13 +1154,13 @@ cont:
   tvhlog_hexdump(LS_CAPMT, filter->filter.mode, DMX_FILTER_SIZE);
   for (i = 0; i < DMX_FILTER_SIZE; i++)
     filter->filter.filter[i] &= filter->filter.mask[i];
-  if (add)
-    capmt_pid_add(capmt, adapter, pid, mux, t);
   /* Update the max values */
   if (capmt->capmt_demuxes.max <= demux_index)
     capmt->capmt_demuxes.max = demux_index + 1;
   if (cf->max <= filter_index)
     cf->max = filter_index + 1;
+  if (add)                    /* (this releases the mutex) */
+    capmt_pid_add(capmt, adapter, pid, t != NULL);
 end:
   tvh_mutex_unlock(&capmt->capmt_mutex);
 }
@@ -2650,6 +2667,33 @@ capmt_enumerate_services(capmt_t *capmt, int force)
   }
 }
 
+/*
+ * Each mux gets an adapter number of its own. The keys are assigned by adapter
+ * and PID, and an input may run several muxes with the same PIDs (IPTV,
+ * sub-muxes). The number does not matter over the network, although the real one
+ * is taken if it is free. The other modes need the real one.
+ */
+static int
+capmt_adapter_find(capmt_t *capmt, mpegts_mux_t *mux, int number)
+{
+  const int any = capmt_oscam_network(capmt) || capmt_oscam_socket(capmt);
+  int i;
+
+  lock_assert(&capmt->capmt_mutex);
+
+  if (!any)
+    return number < MAX_CA ? number : -1;
+  for (i = 0; i < MAX_CA; i++)
+    if (capmt->capmt_adapters[i].ca_mux == mux)
+      return i;
+  if (number >= 0 && number < MAX_CA && capmt->capmt_adapters[number].ca_mux == NULL)
+    return number;
+  for (i = 0; i < MAX_CA; i++)
+    if (capmt->capmt_adapters[i].ca_mux == NULL)
+      return i;
+  return -1;
+}
+
 /**
  * Check if our CAID's matches, and if so, link
  *
@@ -2697,30 +2741,24 @@ capmt_service_start(caclient_t *cac, service_t *s)
     goto fin;
   }
 
+  tuner = capmt_adapter_find(capmt, t->s_dvb_mux, tuner);
   if (tuner < 0) {
-    for (i = 0; i < MAX_CA; i++) {
-      if (capmt->capmt_adapters[i].ca_tuner == NULL && tuner < 0)
-        tuner = i;
-      if (capmt->capmt_adapters[i].ca_tuner == t->s_dvb_active_input) {
-        tuner = i;
-        break;
-      }
-    }
-    if (tuner < 0 || tuner >= MAX_CA) {
-      tvherror(LS_CAPMT,
-               "%s: No free adapter slot available for service \"%s\"",
-               capmt_name(capmt), t->s_dvb_svcname);
-      tvh_mutex_unlock(&capmt->capmt_mutex);
-      tvh_mutex_unlock(&t->s_stream_mutex);
-      return;
-    }
+    tvherror(LS_CAPMT,
+             "%s: No free adapter slot available for service \"%s\"",
+             capmt_name(capmt), t->s_dvb_svcname);
+    goto fin;
   }
 
   tvhinfo(LS_CAPMT,
           "%s: Starting CAPMT server for service \"%s\" on adapter %d",
           capmt_name(capmt), t->s_dvb_svcname, tuner);
 
-  capmt->capmt_adapters[tuner].ca_tuner = t->s_dvb_active_input;
+  if (capmt->capmt_adapters[tuner].ca_mux == NULL) {
+    /* Forget the PIDs that the server has announced for the previous mux */
+    memset(&capmt->capmt_adapters[tuner].ca_info, 0,
+           sizeof(capmt->capmt_adapters[tuner].ca_info));
+    capmt->capmt_adapters[tuner].ca_mux = t->s_dvb_mux;
+  }
 
   /* create new capmt service */
   ct              = tvh_calloc(1, sizeof(capmt_service_t));
