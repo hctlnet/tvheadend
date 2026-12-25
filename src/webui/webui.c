@@ -388,15 +388,16 @@ http_stream_postop ( void *tcp_id )
 /**
  * HTTP stream loop
  *
- * Returns the reason the subscription could not start for (SM_CODE_*: no
- * tuner is free for it, ...) where nothing went to the client yet, else 0.
+ * Returns an HTTP status if the stream has not started, for example because no
+ * tuner is free. The client has not received anything in this case. Otherwise
+ * the result is zero.
  */
 static int
 http_stream_run(http_connection_t *hc, profile_chain_t *prch,
 		const char *name, th_subscription_t *s)
 {
   streaming_message_t *sm;
-  int run = 1, started = 0, nostart = 0;
+  int run = 1, started = 0, hung_up = 0;
   streaming_queue_t *sq = &prch->prch_sq;
   muxer_t *mux = prch->prch_muxer;
   int timeout = 5, timeout_start = 0, secs, r;
@@ -446,6 +447,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
           /* Check socket status */
           if (tcp_socket_dead(hc->hc_fd)) {
             tvhdebug(LS_WEBUI,  "Stop streaming %s, client hung up", hc->hc_url_orig);
+            hung_up = 1;
             run = 0;
           }
           break;
@@ -523,6 +525,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
       if(tcp_socket_dead(hc->hc_fd)) {
         tvhdebug(LS_WEBUI,  "Stop streaming %s, client hung up",
                  hc->hc_url_orig);
+        hung_up = 1;
         run = 0;
       }
       break;
@@ -536,8 +539,6 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
     case SMT_NOSTART:
       tvhwarn(LS_WEBUI,  "Couldn't start streaming %s, %s",
               hc->hc_url_orig, streaming_code2txt(sm->sm_code));
-      if (!started)
-        nostart = sm->sm_code ?: SM_CODE_NO_FREE_ADAPTER;
       run = 0;
       break;
 
@@ -559,7 +560,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
 
   if(started)
     muxer_close(mux);
-  return nostart;
+  return started || hung_up ? 0 : HTTP_STATUS_SERVICE;
 }
 
 /*
@@ -1377,10 +1378,9 @@ http_stream_service(http_connection_t *hc, service_t *service, int weight)
     if(s) {
       name = tvh_strdupa(service->s_nicename);
       tvh_mutex_unlock(&global_lock);
-      http_stream_run(hc, &prch, name, s);
+      res = http_stream_run(hc, &prch, name, s);
       tvh_mutex_lock(&global_lock);
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
-      res = 0;
     }
   }
 
@@ -1507,8 +1507,7 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
  * hangs up or, with secs, for so many seconds from the start of the stream
  * (a file that ends by itself: a browser keeps what it downloaded then).
  * A PID of datagrams may be silent for long: no packet is no reason to end.
- * Returns the reason the subscription could not start for (SM_CODE_*)
- * where nothing went to the client yet, else 0.
+ * The result is the same as that of http_stream_run().
  */
 static int
 http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
@@ -1518,7 +1517,7 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
   streaming_message_t *sm;
   struct timeval tp;
   sbuf_t out;
-  int run = 1, started = 0, nostart = 0, wsecs;
+  int run = 1, started = 0, hung_up = 0, wsecs;
   int64_t since = 0, looked = mclk(), now;
   streaming_wait_t wait;
 
@@ -1538,6 +1537,7 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
       looked = now;
       if (tcp_socket_dead(hc->hc_fd)) {
         tvhdebug(LS_WEBUI, "Stop the capture %s, client hung up", hc->hc_url_orig);
+        hung_up = 1;
         break;
       }
       if ((wsecs = streaming_wait_expired(&wait)) > 0) {
@@ -1588,8 +1588,6 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
     case SMT_NOSTART:
     case SMT_EXIT:
       tvhwarn(LS_WEBUI, "No capture %s, %s", hc->hc_url_orig, streaming_code2txt(sm->sm_code));
-      if (sm->sm_type == SMT_NOSTART && !started)
-        nostart = sm->sm_code ?: SM_CODE_NO_FREE_ADAPTER;
       run = 0;
       break;
 
@@ -1609,7 +1607,7 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
   sbuf_free(&out);
   tvhdebug(LS_WEBUI, "The capture %s gave %"PRIu64" packets", hc->hc_url_orig,
            mpegts_pcap_count(pc));
-  return nostart;
+  return started || hung_up ? 0 : HTTP_STATUS_SERVICE;
 }
 
 /*
@@ -1688,14 +1686,9 @@ http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const 
                                      NULL);
     if (s) {
       ms = (mpegts_service_t *)s->ths_service;
-      res = 0;
       if (ms->s_update_pids(ms, &pids) == 0) {
         tvh_mutex_unlock(&global_lock);
-        /* (a mux that could not be had - no tuner is free, or it runs
-         * through the other way than path asks for - is an answer, not a
-         * connection that just ends) */
-        if (http_stream_pcap_run(hc, &prch, s, pc, secs))
-          res = HTTP_STATUS_SERVICE;
+        res = http_stream_pcap_run(hc, &prch, s, pc, secs);
         tvh_mutex_lock(&global_lock);
       }
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
@@ -1819,12 +1812,9 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
     if (s) {
       name = tvh_strdupa(s->ths_title);
       ms = (mpegts_service_t *)s->ths_service;
-      res = 0;
       if (ms->s_update_pids(ms, &pids) == 0) {
         tvh_mutex_unlock(&global_lock);
-        /* (as for a capture: a mux that could not be had is an answer) */
-        if (http_stream_run(hc, &prch, name, s))
-          res = HTTP_STATUS_SERVICE;
+        res = http_stream_run(hc, &prch, name, s);
         tvh_mutex_lock(&global_lock);
       }
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
@@ -1883,10 +1873,9 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
     if(s) {
       name = tvh_strdupa(channel_get_name(ch, channel_blank_name));
       tvh_mutex_unlock(&global_lock);
-      http_stream_run(hc, &prch, name, s);
+      res = http_stream_run(hc, &prch, name, s);
       tvh_mutex_lock(&global_lock);
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
-      res = 0;
     }
   }
 
