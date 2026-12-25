@@ -50,6 +50,10 @@ api_decap_stage_list
     /* the ids of the TS it gives the stage makes up itself: not of the signal */
     htsmsg_add_bool(e, "made_tsid", (DECAP_STAGE_VALUE(*s, made) & DECAP_MADE_TSID) != 0);
     htsmsg_add_bool(e, "made_onid", (DECAP_STAGE_VALUE(*s, made) & DECAP_MADE_ONID) != 0);
+#ifdef DECAP_MADE_NOTHING
+    /* it is only used by a probe, which learns the names of streams from it */
+    htsmsg_add_bool(e, "names_only", (DECAP_STAGE_VALUE(*s, made) & DECAP_MADE_NOTHING) != 0);
+#endif
     /* how long it may take to its first packet (a scan waits that long) */
     if (DECAP_STAGE_VALUE(*s, start_ms))
       htsmsg_add_u32(e, "start_ms", DECAP_STAGE_VALUE(*s, start_ms));

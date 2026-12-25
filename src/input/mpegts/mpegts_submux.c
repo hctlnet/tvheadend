@@ -235,6 +235,12 @@ submux_chain_resolve_to ( const submux_chain_t *c, decap_kind_t kind, decap_kind
       snprintf(err, errlen, "no stage '%s' (the plugin with it is not loaded?)", c->sc_name[i]);
       return -1;
     }
+#ifdef DECAP_MADE_NOTHING
+    if (DECAP_STAGE_VALUE(st, made) & DECAP_MADE_NOTHING) {
+      snprintf(err, errlen, "the stage %s only tells names, it unpacks nothing", st->name);
+      return -1;
+    }
+#endif
     if (st->in != kind) {
       snprintf(err, errlen, "the stage %s takes %s, %s gives %s", st->name,
                mpegts_decap_kind_name(st->in), i ? "the stage before it" : "the parent mux",
