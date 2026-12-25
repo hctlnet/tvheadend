@@ -976,7 +976,17 @@ subscription_create_from_channel_or_service(profile_chain_t *prch,
 #endif
 
   if (flags & SUBSCRIPTION_ONESHOT) {
-    if ((si = subscription_start_instance(s, error)) == NULL) {
+    /* There is no later try, so everything that can start now gets one: a
+     * tuner that refuses the mux says nothing about the others. When only
+     * busy ones are left, one more search finds nothing to start and gives
+     * that as the reason. */
+    do {
+      *error = 0;
+      si = subscription_start_instance(s, error);
+    } while (si == NULL &&
+             service_instance_usable(&s->ths_instances,
+                                     *error == SM_CODE_TUNING_FAILED ? INT_MAX : weight));
+    if (si == NULL) {
       subscription_unsubscribe(s, UNSUBSCRIBE_QUIET | UNSUBSCRIBE_FINAL);
       return NULL;
     }
