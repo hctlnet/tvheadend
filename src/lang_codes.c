@@ -653,46 +653,79 @@ static int _split_cmp(const void *_a, const void *_b)
   return strcmp(a->langs, b->langs);
 }
 
+/*
+ * The lists may come from clients (the language of an HTSP or web request), and
+ * each new one stays in memory until the server ends, because the callers keep
+ * the pointer. For this reason, only the beginning of a list is used, and the
+ * number of lists is limited.
+ */
+#define LANG_SPLIT_MAX_CODES 16
+#define LANG_SPLIT_MAX_LEN   128
+#define LANG_SPLIT_MAX_LISTS 1024
+
+static void _lang_split_shorten ( char *dst, const char *codes )
+{
+  char *comma = NULL;
+  int i, n = 1;
+
+  for (i = 0; codes[i] && i < LANG_SPLIT_MAX_LEN; i++) {
+    if (codes[i] == ',') {
+      if (n++ == LANG_SPLIT_MAX_CODES)
+        break;
+      comma = dst + i;
+    }
+    dst[i] = codes[i];
+  }
+  dst[i] = '\0';
+  /* do not leave half a code at the end */
+  if (i == LANG_SPLIT_MAX_LEN && codes[i] && codes[i] != ',' && comma)
+    *comma = '\0';
+}
+
 const lang_code_list_t *lang_code_split ( const char *codes )
 {
-  int n;
+  static tvhlog_limit_t limit;
+  char buf[LANG_SPLIT_MAX_LEN + 1];
+  int n, dflt = codes == NULL;
   const char *c, *p;
   lang_code_list_t *ret, skel;
-  const lang_code_t *co;
 
   /* Defaults */
-  if (!codes) codes = config_get_language();
+  if (dflt) codes = config_get_language();
 
   /* No config */
   if (!codes) return NULL;
 
+  _lang_split_shorten(buf, codes);
+
   tvh_mutex_lock(&lang_code_split_mutex);
 
-  skel.langs = (char *)codes;
+  skel.langs = buf;
   ret = RB_FIND(&lang_code_split_tree, &skel, link, _split_cmp);
   if (ret)
     goto unlock;
 
-  for (n = 1, p = codes; *p; p++)
-    if (*p == ',') n++;
+  if (!dflt && lang_code_split_tree.entries >= LANG_SPLIT_MAX_LISTS) {
+    if (tvhlog_limit(&limit, 3600))
+      tvhwarn(LS_MAIN, "the clients have asked for more than %d different lists of languages, "
+              "using the default language for any others", LANG_SPLIT_MAX_LISTS);
+    tvh_mutex_unlock(&lang_code_split_mutex);
+    return lang_code_split(NULL);
+  }
 
-  ret = calloc(1, sizeof(lang_code_list_t) + n * sizeof(lang_code_t *));
+  ret = calloc(1, sizeof(lang_code_list_t) + LANG_SPLIT_MAX_CODES * sizeof(lang_code_t *));
   if (ret) {
     /* Create list */
-    for (n = 0, p = c = codes; *c; c++)
-      if (*c == ',') {
-        co = lang_code_get3(p);
-        if(co)
-          ret->codes[n++] = co;
+    for (n = 0, p = c = buf; ; c++)
+      if (*c == ',' || *c == '\0') {
+        if (c > p || *c == ',')
+          ret->codes[n++] = _lang_code_get(p, c - p);
+        if (*c == '\0')
+          break;
         p = c + 1;
       }
-    if (*p) {
-      co = lang_code_get3(p);
-      if (co)
-        ret->codes[n++] = co;
-    }
     ret->codeslen = n;
-    ret->langs = tvh_strdup(codes);
+    ret->langs = tvh_strdup(buf);
     RB_INSERT_SORTED(&lang_code_split_tree, ret, link, _split_cmp);
   }
 

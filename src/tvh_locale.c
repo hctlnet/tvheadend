@@ -125,14 +125,18 @@ static void lng_init(struct lng *l)
 static struct lng *lng_get(const char *tvh_lang)
 {
   struct lng *l, ls;
-  char *s;
+  char buf[32];
+  size_t len;
 
   if (tvh_lang != NULL && tvh_lang[0] != '\0') {
-    s = alloca(strlen(tvh_lang) + 1);
-    ls.tvh_lang = s;
-    for ( ; *tvh_lang && *tvh_lang != ','; s++, tvh_lang++)
-      *s = *tvh_lang;
-    *s = '\0';
+    /* Only the first language of the list counts. The list comes from a client
+     * and may have any length, but no language is longer than the buffer. */
+    len = strcspn(tvh_lang, ",");
+    if (len >= sizeof(buf))
+      len = 0;
+    memcpy(buf, tvh_lang, len);
+    buf[len] = '\0';
+    ls.tvh_lang = buf;
     l = RB_FIND(&lngs, &ls, link, lng_cmp);
     if (l) {
       if (!l->msgs_initialized)
