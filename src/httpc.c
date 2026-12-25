@@ -91,6 +91,8 @@ http_client_redirected ( http_client_t *hc );
 static int
 http_client_ssl_write_update( http_client_t *hc );
 static int
+http_client_failed ( http_client_t *hc, int result );
+static int
 http_client_reconnect
   ( http_client_t *hc, http_ver_t ver, const char *scheme,
     const char *host, int port );
@@ -342,14 +344,26 @@ http_client_poll_dir ( http_client_t *hc, int in, int out )
 void
 http_client_unpause( http_client_t *hc )
 {
+  tvh_mutex_lock(&hc->hc_mutex);
   if (hc->hc_pause) {
     int pevents_pause = hc->hc_pevents_pause;
     tvhtrace(LS_HTTPC, "%04X: resuming input", shortid(hc));
     hc->hc_pause = 0;
     hc->hc_pevents_pause = 0;
-    http_client_poll_dir(hc, pevents_pause & TVHPOLL_IN,
-            pevents_pause & TVHPOLL_OUT);
+    /* The rest of the response may be waiting in the TLS buffers already, where
+     * poll does not see it. A socket is nearly always ready for output, so
+     * waiting for that makes the HTTP thread read the buffers at once. */
+    if (hc->hc_fd >= 0)
+      http_client_poll_dir(hc, 1, hc->hc_ssl != NULL || (pevents_pause & TVHPOLL_OUT));
   }
+  tvh_mutex_unlock(&hc->hc_mutex);
+}
+
+/* The part of the TLS data that did not fit into the socket */
+static inline int
+http_client_ssl_unsent ( http_client_t *hc )
+{
+  return hc->hc_ssl != NULL && hc->hc_ssl->wbio_pos > 0;
 }
 
 static void
@@ -358,6 +372,10 @@ http_client_direction ( http_client_t *hc, int sending )
   hc->hc_sending = sending;
   if (hc->hc_ssl == NULL)
     http_client_poll_dir(hc, 1, sending);
+  else if (!sending)
+    /* The TLS routines only ask for an event when they have to wait. If the
+     * server was quick enough, they have not asked for the response yet. */
+    http_client_poll_dir(hc, 1, http_client_ssl_unsent(hc));
 }
 
 /*
@@ -383,10 +401,17 @@ http_client_cmd_destroy( http_client_t *hc, http_client_wcmd_t *cmd )
 static int
 http_client_flush( http_client_t *hc, int result )
 {
+  http_client_wcmd_t *wcmd;
+
   hc->hc_result       = result;
   tvhtrace(LS_HTTPC, "%04X: client flush %i", shortid(hc), result);
-  if (result < 0)
-    http_client_shutdown(hc, 0, 0);
+  if (result < 0) {
+    /* The connection is broken. Do not wait for the other side to finish the
+     * TLS session, and drop the queued commands. */
+    http_client_shutdown(hc, 1, 0);
+    while ((wcmd = TAILQ_FIRST(&hc->hc_wqueue)) != NULL)
+      http_client_cmd_destroy(hc, wcmd);
+  }
   hc->hc_in_data      = 0;
   hc->hc_in_rtp_data  = 0;
   hc->hc_hsize        = 0;
@@ -455,7 +480,7 @@ http_client_ssl_read_update( http_client_t *hc )
   }
   if (r < 0) {
     if (ERRNO_AGAIN(errno)) {
-      http_client_poll_dir(hc, 1, 0);
+      http_client_poll_dir(hc, 1, http_client_ssl_unsent(hc));
       errno = EAGAIN;
       return r;
     }
@@ -468,7 +493,7 @@ http_client_ssl_read_update( http_client_t *hc )
       ssl->rbio_buf = tvh_realloc(ssl->rbio_buf, ssl->rbio_pos + len);
       ssl->rbio_size += len;
     }
-    memcpy(ssl->rbio_buf + ssl->rbio_pos, rbuf + (len - r), len);
+    memcpy(ssl->rbio_buf + ssl->rbio_pos, rbuf + (r - len), len);
     ssl->rbio_pos += len;
   }
   return 0;
@@ -507,7 +532,7 @@ http_client_ssl_write_update( http_client_t *hc )
         ssl->wbio_buf = tvh_realloc(ssl->wbio_buf, ssl->wbio_pos + len);
         ssl->wbio_size += len;
       }
-      memcpy(ssl->wbio_buf + ssl->wbio_pos, rbuf + (len - r), len);
+      memcpy(ssl->wbio_buf + ssl->wbio_pos, rbuf + (r - len), len);
       ssl->wbio_pos += len;
     }
     if (r2 < 0) {
@@ -567,7 +592,8 @@ http_client_ssl_send( http_client_t *hc, const void *buf, size_t len )
 {
   struct http_client_ssl *ssl = hc->hc_ssl;
   ssize_t r, r2;
-  int e;
+  X509 *cert;
+  int e, has_cert;
 
   if (hc->hc_verify_peer < 0)
     http_client_ssl_peer_verify(hc, 1); /* default method - verify */
@@ -577,11 +603,13 @@ http_client_ssl_send( http_client_t *hc, const void *buf, size_t len )
       if (r > 0) {
         ssl->connected = 1;
         if (hc->hc_verify_peer > 0) {
-          if (SSL_get_peer_certificate(ssl->ssl) == NULL ||
-              SSL_get_verify_result(ssl->ssl) != X509_V_OK) {
+          cert = SSL_get_peer_certificate(ssl->ssl);
+          has_cert = cert != NULL;
+          X509_free(cert);
+          if (!has_cert || SSL_get_verify_result(ssl->ssl) != X509_V_OK) {
             tvherror(LS_HTTPC, "%04X: SSL peer verification failed (%s:%i)%s %li",
                    shortid(hc), hc->hc_host, hc->hc_port,
-                   SSL_get_peer_certificate(ssl->ssl) ? " X509" : "",
+                   has_cert ? " X509" : "",
                    SSL_get_verify_result(ssl->ssl));
             errno = EPERM;
             return -1;
@@ -686,7 +714,7 @@ http_client_send_partial( http_client_t *hc )
     if (hc->hc_connect) {
       r = http_client_open(hc);
       if (r < 0)
-        return http_client_flush(hc, r);
+        return hc->hc_in_send ? http_client_flush(hc, r) : http_client_failed(hc, r);
     }
     if (hc->hc_lookup)          /* http_client_lookup_done() continues */
       return HTTP_CON_SENDING;
@@ -1120,17 +1148,14 @@ http_client_run0( http_client_t *hc )
   size_t len;
 
   if (hc->hc_shutdown) {
-    if (hc->hc_ssl && hc->hc_ssl->shutdown) {
+    if (hc->hc_ssl && hc->hc_ssl->shutdown && hc->hc_fd >= 0) {
       r = http_client_ssl_shutdown(hc);
-      if (r < 0) {
-        if (errno != EIO) {
-          if (ERRNO_AGAIN(errno))
-            return HTTP_CON_SENDING;
-          return r;
-        }
-      }
-      if (r == 0)
+      if (r == 0 || (r < 0 && ERRNO_AGAIN(errno)))
         return HTTP_CON_SENDING;
+      /* The other side is gone. Do not wait any longer: poll would report the
+       * end of the connection over and over again. */
+      if (r < 0)
+        http_client_shutdown(hc, 1, 0);
     }
     return hc->hc_result ? hc->hc_result : HTTP_CON_DONE;
   }
