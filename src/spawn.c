@@ -19,6 +19,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -55,6 +56,10 @@ static pthread_t spawn_pipe_tid;
 
 static int spawn_pipe_running;
 
+/* tvheadend may open more files than its children, see spawn_init() */
+#define SPAWN_NOFILE 65536
+static struct rlimit spawn_nofile;
+
 typedef struct spawn {
   LIST_ENTRY(spawn) link;
   pid_t pid;
@@ -63,6 +68,24 @@ typedef struct spawn {
 } spawn_t;
 
 static void spawn_reaper(void);
+
+/*
+ * Give a child process the signal mask and the limit of open files that it
+ * would have without tvheadend. The threads of tvheadend block SIGPIPE,
+ * SIGCHLD, SIGALRM and others: with that mask, a pipeline in the command would
+ * not end when its reader exits, and alarm() would have no effect. A higher
+ * limit is dangerous for programs that use select().
+ */
+static void
+spawn_child_reset(void)
+{
+  sigset_t none;
+
+  sigemptyset(&none);
+  sigprocmask(SIG_SETMASK, &none, NULL);
+  if (spawn_nofile.rlim_cur > 0)
+    setrlimit(RLIMIT_NOFILE, &spawn_nofile);
+}
 
 /*
  *
@@ -570,14 +593,7 @@ spawn_and_give_stdout(const char *prog, char *argv[], char *envp[],
         close(f);
     }
 
-    /* the child gets no signal mask of tvheadend's (its threads block
-     * SIGPIPE, SIGCHLD, SIGALRM ...): a pipeline in the command would not
-     * end when its reader goes, an alarm() would not fire */
-    {
-      sigset_t none;
-      sigemptyset(&none);
-      sigprocmask(SIG_SETMASK, &none, NULL);
-    }
+    spawn_child_reset();
     execve(prog, argv, e);
     spawn_error("pid %d cannot execute %s -- %s\n",
                 getpid(), prog, strerror(errno));
@@ -714,14 +730,7 @@ spawn_with_passthrough(const char *prog, char *argv[], char *envp[],
     for (f = 3; f < maxfd; f++)
       close(f);
 
-    /* the child gets no signal mask of tvheadend's (its threads block
-     * SIGPIPE, SIGCHLD, SIGALRM ...): a pipeline in the command would not
-     * end when its reader goes, an alarm() would not fire */
-    {
-      sigset_t none;
-      sigemptyset(&none);
-      sigprocmask(SIG_SETMASK, &none, NULL);
-    }
+    spawn_child_reset();
     execve(prog, argv, e);
     spawn_error("pid %d cannot execute %s -- %s\n",
                 getpid(), prog, strerror(errno));
@@ -808,11 +817,7 @@ spawnv(const char *prog, char *argv[], pid_t *pid, int redir_stdout, int redir_s
     for (f = 3; f < maxfd; f++)
       close(f);
 
-    {
-      sigset_t none;
-      sigemptyset(&none);
-      sigprocmask(SIG_SETMASK, &none, NULL);
-    }
+    spawn_child_reset();
     execve(prog, argv, environ);
     spawn_error("pid %d cannot execute %s -- %s\n",
 	        getpid(), prog, strerror(errno));
@@ -844,6 +849,20 @@ spawnv(const char *prog, char *argv[], pid_t *pid, int redir_stdout, int redir_s
  */
 void spawn_init(void)
 {
+  struct rlimit rl;
+
+  /* Every client connection, every tuner and every recording needs file
+   * descriptors, and the usual limit is only 1024. This low default protects
+   * programs that use select(), and all others may raise it themselves. */
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 &&
+      rl.rlim_cur < SPAWN_NOFILE && rl.rlim_cur < rl.rlim_max) {
+    spawn_nofile = rl;
+    rl.rlim_cur = MIN(rl.rlim_max, SPAWN_NOFILE);
+    if (setrlimit(RLIMIT_NOFILE, &rl))
+      tvhwarn(LS_SPAWN, "Unable to raise the limit of open files from %ld to %ld -- %s",
+              (long)spawn_nofile.rlim_cur, (long)rl.rlim_cur, strerror(errno));
+  }
+
   tvh_pipe(O_NONBLOCK, &spawn_pipe_info);
   tvh_pipe(O_NONBLOCK, &spawn_pipe_error);
   atomic_set(&spawn_pipe_running, 1);
