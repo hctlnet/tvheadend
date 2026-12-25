@@ -255,6 +255,14 @@ mpegts_table_state_find
   st = RB_FIND(&mt->mt_state, &st_cmp, link, sect_cmp);
   if (st)
     return st;
+  /* The stream determines how many different tables there are. */
+  if (mt->mt_state.entries >= MPEGTS_PSI_MAX_STATES) {
+    if (!mt->mt_state_full)
+      tvhwarn(mt->mt_subsys, "%s: more than %d different tables on PID %04X (%d), ignoring any others",
+              mt->mt_name, MPEGTS_PSI_MAX_STATES, mt->mt_pid, mt->mt_pid);
+    mt->mt_state_full = 1;
+    return NULL;
+  }
   st = tvh_calloc(1, sizeof(*st));
   st->tableid = tableid;
   st->extraid = extraid;
@@ -273,12 +281,8 @@ dvb_table_complete
   (mpegts_psi_table_t *mt)
 {
   if (mt->mt_incomplete || !mt->mt_complete) {
-    int total = 0;
-    mpegts_psi_table_state_t *st;
-    RB_FOREACH(st, &mt->mt_state, link)
-      total++;
     tvhtrace(mt->mt_subsys, "%s: incomplete %d complete %d total %d",
-             mt->mt_name, mt->mt_incomplete, mt->mt_complete, total);
+             mt->mt_name, mt->mt_incomplete, mt->mt_complete, mt->mt_state.entries);
     return 2;
   }
   if (!mt->mt_finished)
@@ -347,6 +351,8 @@ dvb_table_begin
     *last = ptr[4];
     *ver  = (ptr[2] >> 1) & 0x1F;
     *ret = st = mpegts_table_state_find(mt, tableid, extraid, *last);
+    if (st == NULL)
+      return -1;
     tvhtrace(mt->mt_subsys, "%s:  section %d last %d ver %d (ver %d st %d incomp %d comp %d)",
              mt->mt_name, *sect, *last, *ver, st->version, st->complete, mt->mt_incomplete, mt->mt_complete);
 
@@ -417,6 +423,7 @@ dvb_table_reset(mpegts_psi_table_t *mt)
   tvhtrace(mt->mt_subsys, "%s: pid %02X complete reset", mt->mt_name, mt->mt_pid);
   mt->mt_incomplete = 0;
   mt->mt_complete   = 0;
+  mt->mt_state_full = 0;
   mt->mt_last_complete = 0;
   while ((st = RB_FIRST(&mt->mt_state)) != NULL) {
     RB_REMOVE(&mt->mt_state, st, link);
@@ -460,6 +467,7 @@ void dvb_table_parse_reinit_input
   mt->mt_last_complete = 0;
   mt->mt_complete = mt->mt_incomplete = 0;
   mt->mt_finished = 0;
+  mt->mt_state_full = 0;
   mt->mt_sect.ps_cc = -1;
   mt->mt_sect.ps_offset = 0;
   mt->mt_sect.ps_lock = 0;
