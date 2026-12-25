@@ -343,6 +343,7 @@ service_mapper_process
       source_info_t si;
       s->s_setsourceinfo(s, &si);
       channel_tag_map(channel_tag_find_by_name(si.si_network, 1), chn, chn);
+      service_source_info_free(&si);
     }
 
     /* save */
@@ -369,6 +370,7 @@ service_mapper_thread ( void *aux )
 {
   service_t *s;
   service_mapper_item_t *smi;
+  service_mapper_conf_t conf;
   profile_chain_t prch;
   th_subscription_t *sub;
   int run, working = 0, r;
@@ -398,7 +400,8 @@ service_mapper_thread ( void *aux )
     if (!tvheadend_is_running())
       break;
     s = smi->s;
-    service_mapper_remove(s);
+    conf = smi->conf;
+    service_mapper_remove(s);   /* (this frees the item) */
 
     if (!working) {
       working = 1;
@@ -417,6 +420,8 @@ service_mapper_thread ( void *aux )
     /* Failed */
     if (!sub) {
       tvhinfo(LS_SERVICE_MAPPER, "%s: could not subscribe", s->s_nicename);
+      service_mapper_stat.fail++;
+      api_service_mapper_notify();
       continue;
     }
 
@@ -431,6 +436,7 @@ service_mapper_thread ( void *aux )
     start = mclk();
     timeout = start + sec2mono(30);
     timeout_other = start + sec2mono(5);
+    err = NULL;
     while(tvheadend_is_running() && run) {
 
       if (timeout < mclk()) {
@@ -452,16 +458,14 @@ service_mapper_thread ( void *aux )
 
       /* Wait for message */
       tvh_mutex_lock(&sq->sq_mutex);
-      while((sm = TAILQ_FIRST(&sq->sq_queue)) == NULL) {
-        tvh_cond_wait(&sq->sq_cond, &sq->sq_mutex);
-        if (!tvheadend_is_running())
-          break;
-      }
+      sm = TAILQ_FIRST(&sq->sq_queue);
       if (sm)
         streaming_queue_remove(sq, sm);
+      else
+        tvh_cond_timedwait(&sq->sq_cond, &sq->sq_mutex, mclk() + sec2mono(1));
       tvh_mutex_unlock(&sq->sq_mutex);
-      if (!tvheadend_is_running())
-        break;
+      if (sm == NULL)
+        continue;
 
       switch (sm->sm_type) {
       case SMT_GRACE:
@@ -469,7 +473,7 @@ service_mapper_thread ( void *aux )
          * in all (it comes again when that grows): the wait is as much
          * longer, not once more for each message */
         timeout = MAX(timeout, start + sec2mono(30 + sm->sm_code));
-        timeout_other = sec2mono(sm->sm_code);
+        timeout_other = MAX(timeout_other, start + sec2mono(5 + sm->sm_code));
         break;
       case SMT_PACKET:
         run = 0;
@@ -491,8 +495,6 @@ service_mapper_thread ( void *aux )
 
       streaming_msg_free(sm);
     }
-    if (!tvheadend_is_running())
-      break;
 
     tvh_mutex_lock(&sq->sq_mutex);
     streaming_queue_clear(&sq->sq_queue);
@@ -501,11 +503,14 @@ service_mapper_thread ( void *aux )
     tvh_mutex_lock(&global_lock);
     subscription_unsubscribe(sub, UNSUBSCRIBE_FINAL);
 
-    if(err) {
+    if (!tvheadend_is_running()) {
+      /* (the check was not completed) */
+    } else if (err) {
       tvhinfo(LS_SERVICE_MAPPER, "%s: failed [reason: %s]", s->s_nicename, err);
       service_mapper_stat.fail++;
-    } else
-      service_mapper_process(&smi->conf, s, NULL);
+    } else {
+      service_mapper_process(&conf, s, NULL);
+    }
 
     service_unref(s);
     service_mapper_stat.active = NULL;
