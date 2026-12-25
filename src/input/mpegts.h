@@ -385,6 +385,7 @@ struct mpegts_network
   mpegts_mux_queue_t mn_scan_ipend;   // Pending muxes (idle)
   mpegts_mux_queue_t mn_scan_active;  // Active muxes
   mtimer_t           mn_scan_timer;   // Timer for activity
+  int64_t            mn_scan_idle_after; // mono: no idle scan starts before this (a pause after each scan)
   mtimer_t           mn_bouquet_timer;
 
   /*
@@ -586,6 +587,7 @@ struct mpegts_mux
   mpegts_mux_scan_result_t mm_scan_result;  ///< Result of last scan
   int                      mm_scan_weight;  ///< Scan priority
   int64_t                  mm_scan_queued;  ///< mono: when it entered a scan queue
+  int64_t                  mm_scan_after;   ///< mono: it waits in the queue at least until then, as its scan was interrupted (0: it does not)
   int64_t                  mm_scan_ended;   ///< mono: when a scan of it ran to its end last
   int                      mm_scan_flags;   ///< Subscription flags
   int                      mm_scan_paths;   ///< the ways a user scan still goes through (1 << MM_PATH_*), 0 any

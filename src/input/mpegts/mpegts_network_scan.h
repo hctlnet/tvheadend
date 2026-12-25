@@ -30,6 +30,10 @@
  */
 void mpegts_network_scan_timer_cb ( void *p );
 
+/* The scan queues of the network are served within this many seconds. A run
+ * that is due earlier is not put off */
+void mpegts_network_scan_soon ( mpegts_network_t *mn, int secs );
+
 /*
  * Registration functions
  */

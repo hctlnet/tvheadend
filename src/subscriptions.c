@@ -822,7 +822,8 @@ subscription_unsubscribe(th_subscription_t *s, int flags)
     subscription_destroy(s);
 
   subscription_delayed_reschedule(0);
-  notify_reload("subscriptions");
+  if (!(flags & UNSUBSCRIBE_QUIET))
+    notify_reload("subscriptions");
 }
 
 /* **************************************************************************
@@ -891,7 +892,11 @@ subscription_create
   dvbbuffer_subscription(s, 1);
 
   subscription_delayed_reschedule(0);
-  notify_reload("subscriptions");
+  /* (a subscription with a single attempt is only reported once it has started,
+   * because a scan queue makes and drops one for each mux that finds no free
+   * tuner) */
+  if (!(flags & SUBSCRIPTION_ONESHOT))
+    notify_reload("subscriptions");
 
   return s;
 }
@@ -977,6 +982,7 @@ subscription_create_from_channel_or_service(profile_chain_t *prch,
     }
     subscription_link_service(s, si->si_s);
     subscription_show_info(s);
+    notify_reload("subscriptions");
   } else {
     subscription_delayed_reschedule(0);
   }

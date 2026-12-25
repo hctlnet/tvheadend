@@ -1239,6 +1239,10 @@ linuxdvb_frontend_usable
     return w;
   if (access(lfe->lfe_fe_path, R_OK | W_OK))
     return MI_IS_ENABLED_NEVER;
+#if ENABLE_LINUXDVB_NEUMO
+  if (linuxdvb_frontend_blindscan_busy(lfe))
+    return MI_IS_ENABLED_RETRY;
+#endif
   if (mm == NULL)
     return MI_IS_ENABLED_OK;
   /* a mux tuned for its BBFrames: only a frontend whose driver puts them out */
@@ -1250,10 +1254,6 @@ linuxdvb_frontend_usable
   if (lfe->lfe_in_setup &&
       !(mm->mm_active && mm->mm_active->mmi_input == (mpegts_input_t *)lfe))
     return MI_IS_ENABLED_RETRY;
-#if ENABLE_LINUXDVB_NEUMO
-  if (linuxdvb_frontend_blindscan_busy(lfe))
-    return MI_IS_ENABLED_RETRY;
-#endif
   return MI_IS_ENABLED_OK;
 }
 

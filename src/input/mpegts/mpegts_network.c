@@ -631,7 +631,8 @@ mpegts_network_create0
   TAILQ_INIT(&mn->mn_scan_pend);
   TAILQ_INIT(&mn->mn_scan_ipend);
   TAILQ_INIT(&mn->mn_scan_active);
-  mtimer_arm_rel(&mn->mn_scan_timer, mpegts_network_scan_timer_cb, mn, 0);
+  /* (not at once: its muxes and the tuners are still being loaded) */
+  mtimer_arm_rel(&mn->mn_scan_timer, mpegts_network_scan_timer_cb, mn, sec2mono(10));
 
   /* Defaults */
   mn->mn_enabled = 1;
