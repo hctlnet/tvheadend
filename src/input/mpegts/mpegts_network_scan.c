@@ -79,6 +79,8 @@ mm_cmp_idle ( mpegts_mux_t *a, mpegts_mux_t *b )
 }
 
 static int mpegts_network_scan_next_path ( const mpegts_mux_t *mm );
+static void mpegts_network_scan_queue_add0
+  ( mpegts_mux_t *mm, int weight, int flags, int delay );
 
 static void
 mpegts_network_scan_at ( mpegts_network_t *mn, int64_t when )
@@ -587,6 +589,10 @@ mpegts_network_scan_timer_cb ( void *p )
   /* Really this is just a safety measure as we'd normally expect the timer
    * to be forcefully triggered on finish of a mux scan */
   int64_t next = mclk() + sec2mono(120);
+
+  /* (switched off: the muxes wait until it is switched on again) */
+  if (!mn->mn_enabled)
+    return;
 
   next = mpegts_network_scan_run(&mn->mn_scan_pend, MM_SCAN_STATE_PEND, next);
   if (mn->mn_scan_idle_after <= mclk())
@@ -1131,7 +1137,10 @@ mpegts_network_scan_mux_done0
   /* Re-enable? (a user scan of ways goes before an idle scan) */
   if (weight > 0 && !(weight == SUBSCRIPTION_PRIO_SCAN_IDLE && result != MM_SCAN_NONE &&
                       mm->mm_scan_paths)) {
-    mpegts_network_scan_queue_add(mm, weight, mm->mm_scan_flags, 10);
+    /* (also if its network is switched off: it waits in the queue until that is
+     * switched on again) */
+    if (mm->mm_enabled == MM_ENABLE)
+      mpegts_network_scan_queue_add0(mm, weight, mm->mm_scan_flags, 10);
     /* (a scan that was interrupted is not repeated at once, because whatever
      * took its tuner is still there. The other muxes do not wait for that) */
     if (result == MM_SCAN_NONE)
@@ -1361,7 +1370,7 @@ mpegts_network_scan_kick ( mpegts_network_t *skip )
   k = malloc(n * sizeof(*k));
   n = 0;
   LIST_FOREACH(mn, &mpegts_network_all, mn_global_link) {
-    if (mn == skip)
+    if (mn == skip || !mn->mn_enabled)
       continue;
     k[n].since = mpegts_network_scan_waiting(mn, &k[n].weight);
     if (k[n].since == 0)
@@ -1395,8 +1404,8 @@ mpegts_network_scan_queue_del ( mpegts_mux_t *mm )
   mpegts_network_scan_notify(mm);
 }
 
-void
-mpegts_network_scan_queue_add
+static void
+mpegts_network_scan_queue_add0
   ( mpegts_mux_t *mm, int weight, int flags, int delay )
 {
   int requeue = 0;
@@ -1405,8 +1414,6 @@ mpegts_network_scan_queue_add
 #if ENABLE_SDR
   mpegts_mux_t *through;
 #endif
-
-  if (!mm->mm_is_enabled(mm)) return;
 
   if (weight <= 0) return;
 
@@ -1483,6 +1490,16 @@ mpegts_network_scan_queue_add
   }
   mpegts_network_scan_soon(mn, delay);
   mpegts_network_scan_notify(mm);
+}
+
+/* The mux waits for a scan of this weight and kind (flags) from now on, and
+ * its queue is served in at most delay seconds */
+void
+mpegts_network_scan_queue_add
+  ( mpegts_mux_t *mm, int weight, int flags, int delay )
+{
+  if (mm->mm_is_enabled(mm))
+    mpegts_network_scan_queue_add0(mm, weight, flags, delay);
 }
 
 /******************************************************************************
