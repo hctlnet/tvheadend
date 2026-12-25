@@ -544,8 +544,15 @@ epggrab_ota_complete
   /* a module that supplements the EPG of the mux (it finished soon: no
    * carousel on it) ends the grab only after a module of the mux finished
    * with data - the broadcast EIT may have had none yet */
-  if (mod->supplement && !other)
+  if (mod->supplement && !other) {
+    /* The check for data may have passed only because this module was busy.
+     * If no other module has sent anything so far, repeat it now. Otherwise
+     * the grab would hold the tuner until its timeout. */
+    if (done && ota->om_q_type == EPGGRAB_OTA_MUX_ACTIVE &&
+        !mtimer_armed(&ota->om_data_timer))
+      mtimer_arm_rel(&ota->om_data_timer, epggrab_ota_data_timeout_cb, ota, 0);
     return;
+  }
 
   epggrab_ota_complete_mark(ota, done);
 
@@ -586,6 +593,7 @@ epggrab_ota_data_timeout_cb ( void *p )
 {
   epggrab_ota_mux_t *om = p;
   epggrab_ota_map_t *map;
+  int data = 0, busy = 0;
 
   lock_assert(&global_lock);
 
@@ -594,15 +602,23 @@ epggrab_ota_data_timeout_cb ( void *p )
 
   /* Test for any valid data reception */
   LIST_FOREACH(map, &om->om_modules, om_link) {
-    if (!map->om_first)
-      break;
+    if (map->om_first)
+      continue;
+    data = 1;
+    if (!map->om_complete)
+      busy = 1;
   }
 
-  if (map == NULL) {
+  if (!data) {
     /* Abort */
     epggrab_ota_done(om, EPGGRAB_OTA_DONE_NO_DATA);
     /* Not completed, but no data - wait for a manual mux tuning */
     epggrab_ota_complete_mark(om, 1);
+  } else if (!busy) {
+    /* Only a module that supplements the EPG of the mux has sent data, and it
+     * has finished (epggrab_ota_complete). The others have had their time. */
+    epggrab_ota_complete_mark(om, 1);
+    epggrab_ota_done(om, EPGGRAB_OTA_DONE_COMPLETE);
   } else {
     tvhtrace(LS_EPGGRAB, "data timeout check succeed");
   }

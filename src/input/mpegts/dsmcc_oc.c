@@ -49,6 +49,9 @@
  * bind the same objects over and over made it as long as the broadcast
  * liked, with the global lock held) */
 #define OC_MAX_WALK      (4 * OC_MAX_OBJECTS)
+/* a carousel is taken for one without files if its DSI has not pointed to a
+ * directory for this long */
+#define OC_NODIR_TIME    sec2mono(5)
 #define OC_MAX_NAME      128
 #define OC_MAX_DEPTH     16
 #define OC_MAX_PATH      1024
@@ -100,6 +103,7 @@ struct dsmcc_oc {
   oc_ref_t       gateway;       /* service gateway (DSI) */
   int            missing;       /* objects of the tree not read yet (last walk) */
   uint32_t       walk;          /* generation of the current/last tree walk */
+  int64_t        nodir_at;      /* time of the first DSI without a directory */
   size_t         bytes;         /* module buffers allocated right now */
   size_t        *shared;        /* what all carousels of a budget hold: module
                                  * buffers and objects (dsmcc_oc_budget) */
@@ -606,6 +610,25 @@ fail:
  * Messages
  * ----------------------------------------------------------------------*/
 
+/*
+ * This DSI does not point to a directory. The modules then contain something
+ * other than files, such as a software update for receivers, whose DSI lists
+ * groups of modules. If no other DSI follows, there will be no root directory to
+ * wait for.
+ */
+static void no_directory ( dsmcc_oc_t *oc )
+{
+  int64_t now;
+  if (oc->root || oc->gateway.valid) return;
+  now = getmonoclock();
+  if (oc->nodir_at == 0) {
+    oc->nodir_at = now;
+  } else if (now - oc->nodir_at >= OC_NODIR_TIME) {
+    if (oc->ops.root) oc->ops.root(oc->opaque, NULL, 0);
+    oc->root = -1;
+  }
+}
+
 static void handle_dsi ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
 {
   oc_ref_t ref;
@@ -614,7 +637,10 @@ static void handle_dsi ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
   cl = get16(m + q); q += 2 + cl;
   if (q + 2 > len) return;
   q += 2; /* privateDataLength: ServiceGatewayInfo follows */
-  if (parse_ior(m + q, len - q, &ref) < 0 || !ref.valid) return;
+  if (parse_ior(m + q, len - q, &ref) < 0 || !ref.valid) {
+    no_directory(oc);
+    return;
+  }
   if (oc->gateway.valid && ref_eq(&oc->gateway, &ref)) return;
   oc->gateway = ref;
   update_tree(oc);
