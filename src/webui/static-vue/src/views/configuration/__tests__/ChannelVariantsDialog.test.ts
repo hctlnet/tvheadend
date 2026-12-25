@@ -180,7 +180,46 @@ describe('channelVariants', () => {
         { uuid: 's1', variant: 'O' },
         { uuid: 's2', variant: 'Tirol' },
       ],
+      remove: [],
     })
+  })
+
+  it('keeps the name that a channel was given, and suggests one for the others', () => {
+    /* the channel has the name of one of its services, set by hand or automatically */
+    expect(groupOf(orf()).name).toBe('ORF2 HD')
+    expect(groupOf(orf({ name: 'ORF 2 (S2)', autoname: 1 })).name).toBe('ORF2 HD')
+    /* it was named by hand, or has its variants already */
+    expect(groupOf(orf({ name: 'ORF 2' })).name).toBe('ORF 2')
+    expect(groupOf(orf({ has_variants: 1, done: 1 })).name).toBe('ORF2O HD')
+    /* no channel yet */
+    expect(groupOf(other({ name: 'Shop A', common_name: 'Shop' })).name).toBe('Shop')
+  })
+
+  it('shows a channel that has variants as it is, and takes out what is unticked', () => {
+    const g = groupOf(
+      orf({
+        name: 'ORF 2',
+        has_variants: 1,
+        services: [
+          service('s1', 'ORF2O HD', 'O', 'c1'),
+          service('s2', 'ORF2T HD', 'T', 'c1'),
+          service('s3', 'ORF2W HD', 'W', 'c1'),
+          service('s4', 'ORF2St HD', 'St', 'c4'),
+        ],
+      })
+    )
+    expect(g.services.map((s) => s.use)).toEqual([true, true, true, false])
+    expect(isEdited(g)).toBe(false)
+    g.services[1].use = false
+    expect(isEdited(g)).toBe(true)
+    const conf = applyConf(g, true, false)
+    expect(conf.services.map((s) => s.uuid)).toEqual(['s1', 's3'])
+    /* (the one that is in another channel has nothing to leave) */
+    expect(conf.remove).toEqual(['s2'])
+    g.channel = 'c4'
+    expect(applyConf(g, true, false).remove).toEqual(['s4'])
+    g.channel = ''
+    expect(applyConf(g, true, false).remove).toEqual([])
   })
 
   it('adds a service by hand, with its channel to choose, and takes it out again', () => {
@@ -336,8 +375,21 @@ describe('ChannelVariantsDialog', () => {
             { uuid: 's2', variant: 'T' },
             { uuid: 's3', variant: 'W' },
           ],
+          remove: [],
         },
       ],
+    ])
+  })
+
+  it('shows that an unticked service leaves the channel', async () => {
+    const w = await open()
+    expect(w.find('.cv-unused').exists()).toBe(false)
+    const use = w.findAll('.cv-table input[type=checkbox]')
+    await use[0].setValue(false)
+    await use[1].setValue(false)
+    expect(w.findAll('.cv-unused').map((e) => e.text())).toEqual([
+      'Leaves the channel',
+      'Not in the channel',
     ])
   })
 

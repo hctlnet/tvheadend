@@ -29,6 +29,7 @@ import {
   defaultName,
   groupOf,
   groupProblem,
+  inChannel,
   keepEdits,
   removeService,
   sameGroup,
@@ -123,6 +124,12 @@ function otherChannels(g: Group, s: ProposalService): string {
     .filter((c) => c.uuid !== g.channel)
     .map((c) => c.name)
     .join(', ')
+}
+
+/* What a missing tick means for a service of an existing channel */
+function unusedHint(g: Group, s: ProposalService): string {
+  if (g.channel === '') return ''
+  return inChannel(g, s) ? t('Leaves the channel') : t('Not in the channel')
 }
 
 /* The mux, with its network where that is not the one of the group */
@@ -343,6 +350,7 @@ watch(
                 >
                   {{ t('Remove') }}
                 </button>
+                <span v-else-if="!s.use" class="cv-unused">{{ unusedHint(current, s) }}</span>
               </td>
             </tr>
           </tbody>
@@ -533,6 +541,12 @@ watch(
 }
 .cv-off td {
   opacity: 0.5;
+}
+.cv-off td:last-child {
+  opacity: 1;
+}
+.cv-unused {
+  color: var(--tvh-text-muted);
 }
 .cv-add {
   display: flex;

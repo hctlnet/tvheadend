@@ -18,7 +18,13 @@ export interface ProposalService {
 }
 
 export interface Proposal {
+  /* the name of the channel that has one of the services, or their common one */
   name: string
+  /* the channel has no name of its own, it shows that of a service */
+  autoname?: boolean | number
+  /* some of the services are variants of the channel already */
+  has_variants?: boolean | number
+  /* what the names of the services have in common */
   common_name: string
   network: string
   /* the names have enough in common; without, only the streams are the same */
@@ -62,6 +68,8 @@ export interface ApplyConf {
   move: boolean
   remove_empty: boolean
   services: { uuid: string; variant: string }[]
+  /* services that are to leave the channel */
+  remove: string[]
 }
 
 /* The channels that have some of the services, each once */
@@ -69,6 +77,20 @@ function channelsOf(services: ProposalService[]): { uuid: string; name: string }
   const seen = new Map<string, { uuid: string; name: string }>()
   for (const s of services) for (const c of s.channels ?? []) seen.set(c.uuid, c)
   return [...seen.values()]
+}
+
+/* Is the service in the channel that is selected for the group? */
+export function inChannel(g: Pick<Group, 'channel'>, s: ProposalService): boolean {
+  return g.channel !== '' && s.channels.some((c) => c.uuid === g.channel)
+}
+
+/* A channel keeps its name if it has its variants already or if the user has
+ * named it, which means that its name is not that of one of the services.
+ * Otherwise the common name of the services is suggested. */
+function nameOf(p: Proposal): string {
+  const given = !p.autoname && !p.services.some((s) => s.name === p.name)
+  if (p.channel && (p.has_variants || given)) return p.name
+  return p.common_name || p.name
 }
 
 function editState(g: Omit<Group, 'origin'>): string {
@@ -82,17 +104,22 @@ function editState(g: Omit<Group, 'origin'>): string {
 }
 
 export function groupOf(p: Proposal): Group {
+  const channel = p.channel ?? ''
+  const services = p.services.map((s) => ({ ...s, channels: s.channels ?? [] }))
   const g = {
     id: p.services.map((s) => s.uuid).join(),
     network: p.network,
     sure: !!p.sure,
     done: !!p.done,
     picked: false,
-    name: p.common_name || p.name,
-    channel: p.channel ?? '',
+    name: nameOf(p),
+    channel,
     channels: channelsOf(p.services),
     defaultService: (p.services.find((s) => s.variant === p.default) ?? p.services[0])?.uuid ?? '',
-    services: p.services.map((s) => ({ ...s, channels: s.channels ?? [], use: true })),
+    /* By default, all services become variants. A channel that has variants
+     * already is shown as it is instead: a service that is not in it is only
+     * offered, because it may have been removed on purpose. */
+    services: services.map((s) => ({ ...s, use: !p.has_variants || inChannel({ channel }, s) })),
   }
   return { ...g, origin: editState(g) }
 }
@@ -219,6 +246,7 @@ export function applyConf(g: Group, move: boolean, removeEmpty: boolean): ApplyC
     services: g.services
       .filter((s) => s.use)
       .map((s) => ({ uuid: s.uuid, variant: s.variant.trim() })),
+    remove: g.services.filter((s) => !s.use && inChannel(g, s)).map((s) => s.uuid),
   }
 }
 

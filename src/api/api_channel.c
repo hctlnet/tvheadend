@@ -138,9 +138,6 @@ api_channel_variants_proposals
   return 0;
 }
 
-/* Such groups as channels: conf is a list of them. The answer has the
- * channels made (uuid) and which of the list were not applied (failed, by
- * index) */
 /* Services by a part of their name, to put into a group by hand */
 static int
 api_channel_variants_services
@@ -161,6 +158,10 @@ api_channel_variants_services
   return 0;
 }
 
+/* Turns such groups into channels. conf is a list of them. The services listed
+ * in "services" become variants of the channel, those in "remove" leave it. The
+ * answer contains the channels (uuid) and the indexes of the groups that could
+ * not be applied (failed). */
 static int
 api_channel_variants_apply
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
