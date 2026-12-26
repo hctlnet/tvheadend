@@ -57,6 +57,18 @@
  * one does not move the other (stid135: the tuner of the input stays on
  * its LO). It joins the input as a slave - the blindscan's tuner holds it
  * and set it up - and is reserved as the blindscan's tuner is.
+ *
+ * The alignment of an LNB (linuxdvb_lnb_align_start) reserves a tuner in the
+ * same way. The local oscillators of an LNB can be off by anything from some
+ * 100 kHz to a few MHz, and they drift with the temperature. For each of them
+ * the network has a reference carrier, a transponder whose true frequency is
+ * known (lm_lnb_ref). The thread moves the dish if necessary, tunes to these
+ * carriers with their known symbol rates and reads the frequency at which the
+ * demodulator found them. The difference from the true frequency is the error
+ * that the current correction leaves. The new correction is set at every
+ * element that uses this LNB (linuxdvb_satconf_set_lnb_corr), so one alignment
+ * covers all positions of a dish with a rotor. The carriers that were found
+ * are stored for the next alignment (lb_align_keep).
  */
 
 #include "tvheadend.h"
@@ -90,6 +102,11 @@
 #define LB_LIVE_SPAN_MAX  200000
 #define LB_LOCK_LOST_MS   3000    /* a lock lost this long: tuned again */
 
+#define LB_ALIGN_EACH     10000   /* largest search range on either side of a reference carrier (kHz) */
+#define LB_ALIGN_WAIT_MS  8000    /* time for each tune to get a lock */
+#define LB_ALIGN_TUNES    3       /* number of measurements, of which the median is used */
+#define LB_ALIGN_BESIDE   20000   /* largest difference between the true frequency and that of the mux (kHz) */
+
 typedef enum {
   LB_RUNNING = 1,
   LB_DONE,
@@ -98,6 +115,31 @@ typedef enum {
 } lb_state_t;
 
 static const char *lb_state_str[] = { "", "running", "done", "failed", "cancelled" };
+
+typedef enum {
+  LB_REF_WAITING = 0,
+  LB_REF_RUNNING,
+  LB_REF_FOUND,
+  LB_REF_FAILED
+} lb_ref_state_t;
+
+static const char *lb_ref_state_str[] = { "waiting", "running", "found", "failed" };
+
+/* A reference carrier of an alignment and the result of its measurement, which
+ * the thread writes with lb_lock held. */
+typedef struct lb_ref {
+  char           mux[UUID_HEX_SIZE];   /* "" if the band has no reference carrier */
+  char           name[128];
+  uint32_t       freq;                 /* the frequency at which it is transmitted (kHz) */
+  int            vertical;
+  uint32_t       sr;                   /* symbols/s */
+  int            delsys;               /* SYS_DVBS, SYS_DVBS2 */
+  int            pls_mode, pls_code;
+  lb_ref_state_t state;
+  int            dev;                  /* the frequency at which it was received minus freq (kHz) */
+  int            corr_old, corr_new;   /* the correction before and after the alignment (kHz) */
+  char           error[96];
+} lb_ref_t;
 
 typedef struct linuxdvb_blindscan {
   LIST_ENTRY(linuxdvb_blindscan) lb_link;
@@ -117,6 +159,7 @@ typedef struct linuxdvb_blindscan {
   int                     lb_joined;
   int                     lb_cancel;           /* atomic */
   int                     lb_live;             /* a live view, not a blindscan */
+  int                     lb_align;            /* an LNB alignment, not a blindscan */
   /* the second tuner of a live view (global_lock; set before the thread
    * reads it with lb_lock, given back after it is joined) */
   linuxdvb_frontend_t    *lb_lk_lfe;
@@ -142,6 +185,13 @@ typedef struct linuxdvb_blindscan {
   int                     lb_lk_wait;     /* s its blind tune has to lock */
   int                     lb_spectrum_wait; /* s the spectrum of one slice may take (its tuner's setting) */
   int                     lb_lk_gen;
+
+  /* the LNB alignment (protected by lb_lock): the reference carriers of the
+   * low and the high band (lnb_band()), the time at which it ended and the
+   * number of elements at which the new correction was set */
+  lb_ref_t                lb_refs[2];
+  time_t                  lb_align_time;
+  int                     lb_align_elements;
 } linuxdvb_blindscan_t;
 
 static LIST_HEAD(, linuxdvb_blindscan) linuxdvb_blindscans; /* global_lock */
@@ -186,6 +236,20 @@ lb_live_notify_end ( linuxdvb_blindscan_t *lb )
   notify_by_msg("blindscan_live", m, 1, 0);
 }
 
+/* Tells the web interface that the state of an alignment has changed, so that it
+ * calls linuxdvb_lnb_align_status() again. */
+static void
+lb_align_notify ( linuxdvb_blindscan_t *lb )
+{
+  htsmsg_t *m = htsmsg_create_map();
+
+  tvh_mutex_lock(&lb->lb_lock);
+  htsmsg_add_str(m, "uuid", lb->lb_network);
+  htsmsg_add_str(m, "state", lb_state_str[lb->lb_state]);
+  tvh_mutex_unlock(&lb->lb_lock);
+  notify_by_msg("lnb_align", m, 1, 0);
+}
+
 static void
 lb_fail ( linuxdvb_blindscan_t *lb, const char *fmt, ... )
 {
@@ -196,7 +260,8 @@ lb_fail ( linuxdvb_blindscan_t *lb, const char *fmt, ... )
   vsnprintf(lb->lb_error, sizeof(lb->lb_error), fmt, ap);
   va_end(ap);
   tvh_mutex_unlock(&lb->lb_lock);
-  tvhwarn(LS_LINUXDVB, "%s - blindscan: %s", lb->lb_name, lb->lb_error);
+  tvhwarn(LS_LINUXDVB, "%s - %s: %s", lb->lb_name,
+          lb->lb_align ? "LNB alignment" : "blindscan", lb->lb_error);
 }
 
 /* the spectrum from ifl to ifh (kHz at the demodulator): its points and
@@ -1107,6 +1172,293 @@ end:
 }
 
 /* ------------------------------------------------------------------------
+ * LNB alignment: the thread
+ * ----------------------------------------------------------------------*/
+
+/* The search range on either side of a reference carrier (kHz). It has to be
+ * wide because an LNB that was never aligned may be off by several MHz. But the
+ * neighbouring carriers often have the same symbol rate and must not be mistaken
+ * for the reference carrier. They are usually at least 1.2 times the symbol rate
+ * away, so within 0.6 times the symbol rate one of them can only be found if the
+ * reference carrier itself is out of range. */
+static uint32_t
+lb_align_each ( const lb_ref_t *ref )
+{
+  return MIN(LB_ALIGN_EACH, ref->sr / 1000 * 6 / 10);
+}
+
+/* Tunes to a reference carrier in the normal way: the symbol rate is known, and
+ * the demodulator searches for the frequency around the expected one. Returns 0,
+ * or -1 with errno set. */
+static int
+lb_align_tune ( linuxdvb_frontend_t *lfe, const lb_ref_t *ref, uint32_t ifreq )
+{
+  struct dtv_property p[20];
+  struct dtv_property clear = { .cmd = DTV_CLEAR };
+  struct dtv_properties ps = { .num = 1, .props = &clear };
+  struct dvb_frontend_event ev;
+  int n = 0;
+
+  if (linuxdvb_fe_set_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &ps))
+    return -1;
+  memset(p, 0, sizeof(p));
+#define LACMD(c, d) do { p[n].cmd = (c); p[n++].u.data = (d); } while (0)
+  /* These are the properties that linuxdvb_frontend_tune0() sets for a viewer,
+   * but those that may be wrong in the settings of the mux are left to the
+   * driver. */
+  LACMD(DTV_DELIVERY_SYSTEM, ref->delsys);
+  LACMD(DTV_FREQUENCY,       ifreq);
+  LACMD(DTV_INVERSION,       INVERSION_AUTO);
+  if (lfe->lfe_supports_bbframes)
+    LACMD(DTV_OUTPUT_BBFRAMES, 0);
+  LACMD(DTV_ALGORITHM,       ALGORITHM_COLD);
+  LACMD(DTV_SEARCH_RANGE,    lb_align_each(ref) * 2 * 1000);
+  LACMD(DTV_SYMBOL_RATE,     ref->sr);
+  LACMD(DTV_INNER_FEC,       FEC_AUTO);
+  LACMD(DTV_PILOT,           PILOT_AUTO);
+  LACMD(DTV_ROLLOFF,         ref->delsys == SYS_DVBS ? ROLLOFF_35 : ROLLOFF_AUTO);
+  LACMD(DTV_PLS_MODE,        ref->pls_mode);
+  LACMD(DTV_PLS_CODE,        ref->pls_code);
+  LACMD(DTV_STREAM_ID,       NO_STREAM_ID_FILTER);
+  /* The RF path is set up, so the tuners of the other demodulators may join. */
+  if (linuxdvb_frontend_rf_port(lfe))
+    LACMD(DTV_SET_SEC_CONFIGURED, 1);
+  LACMD(DTV_TUNE,            0);
+#undef LACMD
+  while (ioctl(lfe->lfe_fe_fd, FE_GET_EVENT, &ev) >= 0);
+  ps.num = n;
+  ps.props = p;
+  return linuxdvb_fe_set_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &ps);
+}
+
+/* Tunes to a reference carrier once and stores in *dev how far off its true
+ * frequency it was received (kHz). Returns 0, or -1 if it was not found (err
+ * says why) or the alignment was cancelled. */
+static int
+lb_align_find ( linuxdvb_blindscan_t *lb, const lb_ref_t *ref, const lb_win_t *w,
+                int *dev, char *err, size_t errlen )
+{
+  linuxdvb_frontend_t *lfe = lb->lb_lfe;
+  struct dvb_frontend_event ev;
+  struct pollfd pfd;
+  int64_t until;
+  uint32_t sr = 0, ifreq = 0;
+  char found[64];
+  int locked = 0;
+
+  if (lb_align_tune(lfe, ref, lb_win_if(w, ref->freq))) {
+    snprintf(err, errlen, "the tune failed (%s)", strerror(errno));
+    return -1;
+  }
+  /* Wait for the event that reports the lock of this tune. The status that can
+   * be read in the meantime may still be that of the previous tune. */
+  until = mclk() + ms2mono(LB_ALIGN_WAIT_MS);
+  while (!locked) {
+    if (atomic_get(&lb->lb_cancel))
+      return -1;
+    if (mclk() > until) {
+      snprintf(err, errlen, "no lock within %d s (searched up to %u kHz on either side)",
+               LB_ALIGN_WAIT_MS / 1000, lb_align_each(ref));
+      return -1;
+    }
+    pfd.fd = lfe->lfe_fe_fd;
+    pfd.events = POLLIN | POLLPRI;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 200) <= 0)
+      continue;
+    if (pfd.revents & (POLLERR | POLLNVAL)) {
+      snprintf(err, errlen, "the tuner is gone");
+      return -1;
+    }
+    while (ioctl(lfe->lfe_fe_fd, FE_GET_EVENT, &ev) >= 0)
+      locked = (ev.status & FE_HAS_LOCK) != 0;
+  }
+  if (linuxdvb_frontend_live_found(lfe, found, sizeof(found), &sr, &ifreq) || ifreq == 0) {
+    snprintf(err, errlen, "the tuner does not report the frequency it locked to");
+    return -1;
+  }
+  /* This is another carrier nearby. */
+  if (deltaU32(sr, ref->sr) > ref->sr / 50) {
+    snprintf(err, errlen, "found a carrier with %u kBd instead of %u kBd",
+             sr / 1000, ref->sr / 1000);
+    return -1;
+  }
+  *dev = (int)((int64_t)lb_win_tp(w, ifreq) - ref->freq);
+  tvhdebug(LS_LINUXDVB, "%s - LNB alignment: %s found %+d kHz off %u kHz (%s, %u Bd)",
+           lb->lb_name, ref->name, *dev, ref->freq, found, sr);
+  return 0;
+}
+
+static int
+lb_int_cmp ( const void *a, const void *b )
+{
+  return *(const int *)a - *(const int *)b;
+}
+
+/* Measures the reference carrier of a band. Returns 0 whether it was found or
+ * not (see its state), or -1 if the RF path could not be set up or the alignment
+ * was cancelled. */
+static int
+lb_align_measure ( linuxdvb_blindscan_t *lb, int band )
+{
+  lb_ref_t *ref = &lb->lb_refs[band];
+  lb_win_t win;
+  char err[96] = "";
+  int dev[LB_ALIGN_TUNES], corr, i, n = 0;
+
+  tvh_mutex_lock(&lb->lb_lock);
+  ref->state = LB_REF_RUNNING;
+  tvh_mutex_unlock(&lb->lb_lock);
+  lb_align_notify(lb);
+  /* the current correction, on which the RF path below is based */
+  if (lb_satconf_lock(lb))
+    return -1;
+  linuxdvb_lnb_lo(lb->lb_lse->lse_lnb, band, &corr);
+  tvh_mutex_unlock(&global_lock);
+  if (lb_window(lb, ref->vertical, ref->freq, ref->freq - 1000, ref->freq + 1000, &win))
+    return -1;
+  for (i = 0; i < LB_ALIGN_TUNES; i++) {
+    if (lb_align_find(lb, ref, &win, &dev[n], err, sizeof(err)) == 0) {
+      n++;
+      continue;
+    }
+    if (atomic_get(&lb->lb_cancel))
+      return -1;
+    /* If the first attempt fails, the carrier is not received at all. */
+    if (n == 0)
+      break;
+  }
+  qsort(dev, n, sizeof(dev[0]), lb_int_cmp);
+  tvh_mutex_lock(&lb->lb_lock);
+  if (n) {
+    ref->state = LB_REF_FOUND;
+    ref->dev = dev[(n - 1) / 2];
+    ref->corr_old = corr;
+    /* If the carrier is received above its true frequency, the oscillator runs
+     * lower than assumed by the same amount. */
+    ref->corr_new = corr - ref->dev;
+  } else {
+    ref->state = LB_REF_FAILED;
+    strlcpy(ref->error, err, sizeof(ref->error));
+  }
+  tvh_mutex_unlock(&lb->lb_lock);
+  if (n == 0)
+    tvhwarn(LS_LINUXDVB, "%s - LNB alignment: %s band: %s at %u kHz: %s", lb->lb_name,
+            band ? "high" : "low", ref->name, ref->freq, err);
+  lb_align_notify(lb);
+  return 0;
+}
+
+static inline int
+lb_vertical ( const dvb_mux_t *lm )
+{
+  return dvb_polarisation_same_side(lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
+                                    DVB_POLARISATION_VERTICAL);
+}
+
+/* Returns the DVB-S mux if it can be a reference carrier, otherwise NULL. A
+ * sub-mux cannot be one because it has no carrier of its own. */
+static dvb_mux_t *
+lb_transponder ( mpegts_mux_t *mm )
+{
+  dvb_mux_t *lm = (dvb_mux_t *)mm;
+
+  return idnode_is_instance(&mm->mm_id, &dvb_mux_class) && !mpegts_mux_is_submux(mm) &&
+         lm->lm_tuning.dmc_fe_type == DVB_TYPE_S ? lm : NULL;
+}
+
+/* Stores the carriers that were found as the reference carriers of their bands,
+ * in place of the previous ones. A band whose carrier was not found or that was
+ * left out keeps the one it has. This is called with global_lock held; reading
+ * lb_refs needs no lock here because only this thread writes them. */
+static void
+lb_align_keep ( linuxdvb_blindscan_t *lb, mpegts_network_t *mn )
+{
+  const lb_ref_t *refs = lb->lb_refs;
+  mpegts_mux_t *mm;
+  dvb_mux_t *lm;
+  char uuid[UUID_HEX_SIZE];
+  uint32_t freq;
+  int band;
+
+  LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
+    if ((lm = lb_transponder(mm)) == NULL)
+      continue;
+    idnode_uuid_as_str(&mm->mm_id, uuid);
+    freq = lm->lm_lnb_ref;
+    if (freq && linuxdvb_satconf_blindscan_if(lb->lb_lse, freq, lb_vertical(lm), &band) &&
+        refs[band].state == LB_REF_FOUND)
+      freq = 0;
+    for (band = 0; band < 2; band++)
+      if (refs[band].state == LB_REF_FOUND && !strcmp(uuid, refs[band].mux))
+        freq = refs[band].freq;
+    if (lm->lm_lnb_ref == freq)
+      continue;
+    lm->lm_lnb_ref = freq;
+    idnode_changed(&mm->mm_id);
+  }
+}
+
+/* The alignment: moves the dish into position, measures the reference carrier of
+ * each band and then sets the new corrections. They are set together at the end,
+ * so an alignment that is cancelled changes nothing. */
+static void *
+lb_align_thread ( void *aux )
+{
+  linuxdvb_blindscan_t *lb = aux;
+  lb_ref_t *ref;
+  int band, corr, found = 0, elements = 0, ok = 0;
+
+  if (lb_rotor(lb))
+    goto end;
+  for (band = 0; band < 2; band++) {
+    if (lb->lb_refs[band].mux[0] == '\0')
+      continue;
+    if (lb_align_measure(lb, band))
+      goto end;
+    if (lb->lb_refs[band].state == LB_REF_FOUND)
+      found++;
+  }
+  if (found == 0) {
+    lb_fail(lb, "no reference carrier was found");
+    goto end;
+  }
+  if (lb_satconf_lock(lb))
+    goto end;
+  /* The measurements are relative to the correction that was set at the time. */
+  for (band = 0; band < 2; band++) {
+    linuxdvb_lnb_lo(lb->lb_lse->lse_lnb, band, &corr);
+    if (lb->lb_refs[band].state == LB_REF_FOUND && lb->lb_refs[band].corr_old != corr) {
+      tvh_mutex_unlock(&global_lock);
+      lb_fail(lb, "the correction of the LNB was changed in the meantime");
+      goto end;
+    }
+  }
+  for (band = 0; band < 2; band++) {
+    ref = &lb->lb_refs[band];
+    if (ref->state != LB_REF_FOUND)
+      continue;
+    elements = linuxdvb_satconf_set_lnb_corr(lb->lb_lse, band, ref->corr_new);
+    tvhinfo(LS_LINUXDVB, "%s - LNB alignment: '%s' receives %s %+d kHz off %u kHz: correction of the "
+            "%s band oscillator %d -> %d kHz, set at %d satconf element(s)",
+            lb->lb_name, lb->lb_lse_name, ref->name, ref->dev, ref->freq,
+            band ? "high" : "low", ref->corr_old, ref->corr_new, elements);
+  }
+  lb_align_keep(lb, mpegts_network_find(lb->lb_network));
+  tvh_mutex_unlock(&global_lock);
+  ok = 1;
+
+end:
+  tvh_mutex_lock(&lb->lb_lock);
+  lb->lb_align_time = gclk();
+  lb->lb_align_elements = elements;
+  lb->lb_state = ok ? LB_DONE : atomic_get(&lb->lb_cancel) ? LB_CANCELLED : LB_FAILED;
+  tvh_mutex_unlock(&lb->lb_lock);
+  tasklet_arm_alloc(lb_end_cb, (void *)(intptr_t)lb->lb_id);
+  return NULL;
+}
+
+/* ------------------------------------------------------------------------
  * Start, end (global_lock)
  * ----------------------------------------------------------------------*/
 
@@ -1271,6 +1623,9 @@ lb_end_cb ( void *opaque, int disarmed )
     lb_release(lb);
     if (lb->lb_live) {
       lb_live_notify_end(lb);
+    } else if (lb->lb_align) {
+      tvhinfo(LS_LINUXDVB, "%s - LNB alignment %s", lb->lb_name, lb_state_str[lb->lb_state]);
+      lb_align_notify(lb);
     } else {
       lb_save(lb);
       tvhinfo(LS_LINUXDVB, "%s - blindscan %s", lb->lb_name, lb_state_str[lb->lb_state]);
@@ -1306,17 +1661,18 @@ lb_weight ( linuxdvb_frontend_t *lfe )
   return MAX(w, 1);
 }
 
-/* the muxes of a tuner stop for a blindscan (overridden): their
- * subscriptions go to another tuner or end - an EPG grab is queued again */
+/* Stops the muxes of a tuner for a blindscan or an LNB alignment (overridden).
+ * Their subscriptions move to another tuner or end; an EPG grab is queued again. */
 static void
-lb_evict ( linuxdvb_frontend_t *lfe )
+lb_evict ( linuxdvb_frontend_t *lfe, int align )
 {
   mpegts_mux_instance_t *mmi;
   char name[256];
 
   while ((mmi = LIST_FIRST(&lfe->mi_mux_active)) != NULL) {
     lfe->mi_display_name((mpegts_input_t *)lfe, name, sizeof(name));
-    tvhinfo(LS_LINUXDVB, "%s - %s stops for a blindscan", name, mmi->mmi_mux->mm_nicename);
+    tvhinfo(LS_LINUXDVB, "%s - %s stops for %s", name, mmi->mmi_mux->mm_nicename,
+            align ? "an LNB alignment" : "a blindscan");
     mmi->mmi_mux->mm_stop(mmi->mmi_mux, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
     if (LIST_FIRST(&lfe->mi_mux_active) == mmi)
       break;
@@ -1371,10 +1727,15 @@ lb_has_spectrum ( const linuxdvb_frontend_t *lfe )
  * rotor's way (where a tune prefers the fixed dish: linuxdvb_satconf).
  *
  * live: for the live view, which takes no element behind Unicable (its
- * second tuner would need a user band of its own) */
+ * second tuner would need a user band of its own)
+ *
+ * lnb: for the alignment of the LNB that this element uses, otherwise NULL. Only
+ * elements that use the same LNB are considered then, and any tuner will do
+ * because no spectrum is needed. */
 static linuxdvb_frontend_t *
 lb_frontend
-  ( mpegts_network_t *mn, int path, int live, linuxdvb_satconf_ele_t **lsep, const char **err )
+  ( mpegts_network_t *mn, int path, int live, linuxdvb_satconf_ele_t *lnb,
+    linuxdvb_satconf_ele_t **lsep, const char **err )
 {
   tvh_hardware_t *th, *th2;
   linuxdvb_adapter_t *la, *la2;
@@ -1393,6 +1754,8 @@ lb_frontend
       if (lse->lse_enabled && idnode_set_exists(lse->lse_networks, &mn->mn_id)) {
         if (path != MM_PATH_NONE && path != linuxdvb_path_of_ele(lse))
           continue;
+        if (lnb && !linuxdvb_satconf_same_lnb(lnb, lse))
+          continue;
         if (live && lse->lse_en50494) {
           unicable = 1;
           continue;
@@ -1406,7 +1769,7 @@ lb_frontend
       lse = lse2;
     if (lse == NULL)
       continue;
-    if (!lb_has_spectrum(lfe)) {
+    if (lnb == NULL && !lb_has_spectrum(lfe)) {
       tvhdebug(LS_LINUXDVB, "blindscan: %s cannot take a spectrum, other tuners of its card can",
                lfe->lfe_fe_path);
       no_spectrum = 1;
@@ -1457,10 +1820,10 @@ lb_frontend
     return NULL;
   }
   if (best_w > 0) {
-    lb_evict(best);
+    lb_evict(best, lnb != NULL);
     LINUXDVB_FOREACH_FRONTEND(th2, la2, lfe2)
       if (lb_in_the_way(best, best_lse, lfe2))
-        lb_evict(lfe2);
+        lb_evict(lfe2, lnb != NULL);
   }
   /* what was in the way has gone (an emptied tuner may still be kept) */
   w = lb_weight(best) != 0;
@@ -1498,6 +1861,15 @@ lb_create ( mpegts_network_t *mn, linuxdvb_frontend_t *lfe, linuxdvb_satconf_ele
   return lb;
 }
 
+/* what is running on the network, as the reason why nothing else can start */
+static const char *
+lb_runs ( const linuxdvb_blindscan_t *lb )
+{
+  return lb->lb_align ? "an LNB alignment is running on this network" :
+         lb->lb_live ? "the live view of this network is running" :
+                       "a blindscan is running on this network";
+}
+
 int
 linuxdvb_blindscan_start
   ( mpegts_network_t *mn, const char *pols, uint32_t start, uint32_t end, int lock_snr,
@@ -1514,7 +1886,7 @@ linuxdvb_blindscan_start
   idnode_uuid_as_str(&mn->mn_id, uuid);
   if ((lb = lb_find(uuid)) != NULL) {
     if (lb->lb_lfe != NULL) {
-      *err = lb->lb_live ? "the live view of this network runs" : "a blindscan of this network runs";
+      *err = lb_runs(lb);
       return EBUSY;
     }
     lb_destroy(lb);
@@ -1529,7 +1901,7 @@ linuxdvb_blindscan_start
     *err = "the range (kHz) must be within 1 to 30 GHz, start below end, 3 GHz at most";
     return EINVAL;
   }
-  if ((lfe = lb_frontend(mn, path, 0, &lse, err)) == NULL)
+  if ((lfe = lb_frontend(mn, path, 0, NULL, &lse, err)) == NULL)
     return EBUSY;
   if (linuxdvb_frontend_blindscan_open(lfe)) {
     *err = "the tuner's device does not open";
@@ -1619,7 +1991,7 @@ linuxdvb_blindscan_live
   idnode_uuid_as_str(&mn->mn_id, uuid);
   if ((lb = lb_find(uuid)) != NULL) {
     if (lb->lb_lfe != NULL && !lb->lb_live) {
-      *err = "a blindscan of this network runs";
+      *err = lb_runs(lb);
       return EBUSY;
     }
     /* running: the window, and it goes on */
@@ -1650,7 +2022,7 @@ linuxdvb_blindscan_live
     /* (ended, its end has not come yet: it is the one waited for here) */
     lb_destroy(lb);
   }
-  if ((lfe = lb_frontend(mn, path, 1, &lse, err)) == NULL)
+  if ((lfe = lb_frontend(mn, path, 1, NULL, &lse, err)) == NULL)
     return EBUSY;
   if (linuxdvb_frontend_blindscan_open(lfe)) {
     *err = "the tuner's device does not open";
@@ -2113,8 +2485,9 @@ linuxdvb_blindscan_result ( mpegts_network_t *mn, int points )
 
   lock_assert(&global_lock);
   idnode_uuid_as_str(&mn->mn_id, uuid);
-  /* (a live view keeps nothing: the last blindscan's result is shown) */
-  if ((lb = lb_find(uuid)) != NULL && !lb->lb_live) {
+  /* During a live view or an LNB alignment, the result of the last blindscan is
+   * shown. */
+  if ((lb = lb_find(uuid)) != NULL && !lb->lb_live && !lb->lb_align) {
     tvh_mutex_lock(&lb->lb_lock);
     running = lb->lb_state == LB_RUNNING;
     htsmsg_add_str(r, "state", lb_state_str[lb->lb_state]);
@@ -2146,6 +2519,296 @@ linuxdvb_blindscan_result ( mpegts_network_t *mn, int points )
     htsmsg_destroy(res);
   }
   htsmsg_add_msg(r, "pols", out);
+  return r;
+}
+
+/* ------------------------------------------------------------------------
+ * LNB alignment: start and state (global_lock)
+ * ----------------------------------------------------------------------*/
+
+#define LB_LNBS 16   /* the largest number of LNBs listed for a network */
+
+/* Collects the LNBs that receive the network. Each of them is represented by the
+ * first element found that uses it; elements with a rotor come first, as in
+ * lb_frontend(). Returns the number of LNBs. */
+static int
+lb_lnbs ( mpegts_network_t *mn, linuxdvb_satconf_ele_t *lnbs[LB_LNBS] )
+{
+  tvh_hardware_t *th;
+  linuxdvb_adapter_t *la;
+  linuxdvb_frontend_t *lfe;
+  linuxdvb_satconf_ele_t *lse;
+  int rotor, i, n = 0;
+
+  for (rotor = 1; rotor >= 0; rotor--)
+    LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
+      if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_neumo_supported || !lfe->mi_enabled ||
+          lfe->lfe_satconf == NULL)
+        continue;
+      TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link) {
+        if (!lse->lse_enabled || lse->lse_lnb == NULL || (lse->lse_rotor != NULL) != rotor ||
+            !idnode_set_exists(lse->lse_networks, &mn->mn_id))
+          continue;
+        for (i = 0; i < n; i++)
+          if (linuxdvb_satconf_same_lnb(lnbs[i], lse))
+            break;
+        if (i == n && n < LB_LNBS)
+          lnbs[n++] = lse;
+      }
+    }
+  return n;
+}
+
+/* Returns the index of the LNB that is represented by the element with this uuid.
+ * Without a uuid, the LNB of a fixed dish is preferred because the alignment of
+ * the other one moves a dish. Returns -1 if there is none. */
+static int
+lb_lnb_find ( linuxdvb_satconf_ele_t *lnbs[LB_LNBS], int n, const char *uuid )
+{
+  char ubuf[UUID_HEX_SIZE];
+  int i;
+
+  for (i = 0; i < n; i++)
+    if (uuid && *uuid ? !strcmp(idnode_uuid_as_str(&lnbs[i]->lse_id, ubuf), uuid)
+                      : lnbs[i]->lse_rotor == NULL)
+      return i;
+  return n > 0 && !(uuid && *uuid) ? 0 : -1;
+}
+
+/* Checks the reference carrier requested for a band and copies it to ref. Returns
+ * NULL, or the reason why it cannot be used. */
+static const char *
+lb_align_ref
+  ( mpegts_network_t *mn, linuxdvb_satconf_ele_t *lse, int band,
+    const linuxdvb_lnb_ref_t *want, lb_ref_t *ref )
+{
+  const char *err = NULL;
+  dvb_mux_t *lm;
+  int b = -1;
+
+  if ((lm = lb_mux_named(mn, want->mux, &err)) == NULL)
+    return err;
+  if (lm->mm_enabled != MM_ENABLE)
+    return "the mux of the reference carrier is not enabled";
+  if (want->freq < 1000000 || want->freq > 30000000 ||
+      deltaU32(want->freq, lm->lm_tuning.dmc_fe_freq) > LB_ALIGN_BESIDE)
+    return "the true frequency of the reference carrier (kHz) does not match its mux";
+  if (lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate < 100000)
+    return "the symbol rate of the reference carrier is not known";
+  linuxdvb_satconf_blindscan_if(lse, want->freq, lb_vertical(lm), &b);
+  if (b != band)
+    return band ? "the LNB does not receive the reference carrier of the high band in its high band"
+                : "the LNB does not receive the reference carrier of the low band in its low band";
+  idnode_uuid_as_str(&lm->mm_id, ref->mux);
+  strlcpy(ref->name, lm->mm_nicename ?: "", sizeof(ref->name));
+  ref->freq = want->freq;
+  ref->vertical = lb_vertical(lm);
+  ref->sr = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
+  ref->delsys = lm->lm_tuning.dmc_fe_delsys == DVB_SYS_DVBS ? SYS_DVBS : SYS_DVBS2;
+  ref->pls_mode = lm->lm_tuning.dmc_fe_pls_mode;
+  ref->pls_code = lm->lm_tuning.dmc_fe_pls_code;
+  return NULL;
+}
+
+int
+linuxdvb_lnb_align_start
+  ( mpegts_network_t *mn, const char *lnb, const linuxdvb_lnb_ref_t want[2], const char **err )
+{
+  linuxdvb_blindscan_t *lb;
+  linuxdvb_frontend_t *lfe;
+  linuxdvb_satconf_ele_t *lnbs[LB_LNBS], *lse = NULL;
+  lb_ref_t refs[2];
+  char uuid[UUID_HEX_SIZE];
+  int band, n = 0, l;
+
+  lock_assert(&global_lock);
+  *err = NULL;
+  if (!idnode_is_instance(&mn->mn_id, &dvb_network_dvbs_class)) {
+    *err = "not a DVB-S network";
+    return EINVAL;
+  }
+  idnode_uuid_as_str(&mn->mn_id, uuid);
+  if ((lb = lb_find(uuid)) != NULL && lb->lb_lfe != NULL) {
+    *err = lb_runs(lb);
+    return EBUSY;
+  }
+  if ((l = lb_lnb_find(lnbs, lb_lnbs(mn, lnbs), lnb)) < 0) {
+    *err = lnb && *lnb ? "the satconf element of this LNB does not receive this network (any more)"
+                       : "no Neumo DVB-S tuner has this network";
+    return ENOENT;
+  }
+  memset(refs, 0, sizeof(refs));
+  for (band = 0; band < 2; band++) {
+    if (want[band].mux == NULL || *want[band].mux == '\0')
+      continue;
+    if ((*err = lb_align_ref(mn, lnbs[l], band, &want[band], &refs[band])) != NULL)
+      return EINVAL;
+    n++;
+  }
+  if (n == 0) {
+    *err = "no reference carrier selected";
+    return EINVAL;
+  }
+  /* The previous alignment has ended; its result is kept until this one starts. */
+  if (lb)
+    lb_destroy(lb);
+  if ((lfe = lb_frontend(mn, MM_PATH_NONE, 0, lnbs[l], &lse, err)) == NULL)
+    return EBUSY;
+  if (linuxdvb_frontend_blindscan_open(lfe)) {
+    *err = "the tuner's device does not open";
+    return EIO;
+  }
+  lb = lb_create(mn, lfe, lse);
+  lb->lb_align = 1;
+  lb->lb_lock_snr = -1;
+  memcpy(lb->lb_refs, refs, sizeof(refs));
+  LIST_INSERT_HEAD(&linuxdvb_blindscans, lb, lb_link);
+  /* The tuner is reserved as for a blindscan. */
+  lfe->lfe_blindscan = lb;
+  lfe->lfe_blindscan_rf = !lb->lb_unicable;
+  if (!lb->lb_unicable)
+    linuxdvb_frontend_rf_input_release(lfe, 1);
+  tvhinfo(LS_LINUXDVB, "%s - LNB alignment of '%s' at %s: %s%s%s", lb->lb_name, lb->lb_lse_name,
+          mn->mn_network_name ?: "", refs[0].name, refs[0].mux[0] && refs[1].mux[0] ? ", " : "",
+          refs[1].name);
+  if (tvh_thread_create(&lb->lb_thread, NULL, lb_align_thread, lb, "lnb-align")) {
+    lb->lb_joined = 1;
+    lb_destroy(lb);
+    *err = "the thread of the alignment could not be started";
+    return EAGAIN;
+  }
+  lb_align_notify(lb);
+  return 0;
+}
+
+/* Describes the current or last alignment for the web interface. It is called
+ * with lb_lock held. lnb is the element that represents the LNB in the list sent
+ * to the web interface, or NULL if the LNB no longer receives the network. */
+static htsmsg_t *
+lb_align_run ( const linuxdvb_blindscan_t *lb, const linuxdvb_satconf_ele_t *lnb )
+{
+  htsmsg_t *m = htsmsg_create_map(), *l = htsmsg_create_list(), *e;
+  const lb_ref_t *ref;
+  char ubuf[UUID_HEX_SIZE];
+  int band;
+
+  if (lnb)
+    htsmsg_add_str(m, "lnb", idnode_uuid_as_str(&lnb->lse_id, ubuf));
+  htsmsg_add_str(m, "state", lb_state_str[lb->lb_state]);
+  if (lb->lb_error[0])
+    htsmsg_add_str(m, "error", lb->lb_error);
+  htsmsg_add_str(m, "tuner", lb->lb_name);
+  htsmsg_add_str(m, "element", lb->lb_lse_name);
+  htsmsg_add_str(m, "path", lb->lb_path == MM_PATH_ROTOR ? "rotor" : "fixed");
+  if (lb->lb_state != LB_RUNNING) {
+    htsmsg_add_s64(m, "time", lb->lb_align_time);
+    htsmsg_add_s32(m, "elements", lb->lb_align_elements);
+  }
+  for (band = 0; band < 2; band++) {
+    ref = &lb->lb_refs[band];
+    if (ref->mux[0] == '\0')
+      continue;
+    e = htsmsg_create_map();
+    htsmsg_add_s32(e, "band", band);
+    htsmsg_add_str(e, "mux", ref->mux);
+    htsmsg_add_u32(e, "freq", ref->freq);
+    htsmsg_add_str(e, "state", lb_ref_state_str[ref->state]);
+    if (ref->state == LB_REF_FOUND) {
+      htsmsg_add_s32(e, "dev", ref->dev);
+      htsmsg_add_s32(e, "corr_old", ref->corr_old);
+      htsmsg_add_s32(e, "corr_new", ref->corr_new);
+    } else if (ref->error[0]) {
+      htsmsg_add_str(e, "error", ref->error);
+    }
+    htsmsg_add_msg(l, NULL, e);
+  }
+  htsmsg_add_msg(m, "refs", l);
+  return m;
+}
+
+htsmsg_t *
+linuxdvb_lnb_align_status ( mpegts_network_t *mn, const char *lnb )
+{
+  linuxdvb_blindscan_t *lb;
+  linuxdvb_satconf_ele_t *lnbs[LB_LNBS], *lse, *of_run = NULL;
+  linuxdvb_frontend_t *lfe;
+  htsmsg_t *r = htsmsg_create_map(), *l, *e, *lo, *co;
+  mpegts_mux_t *mm;
+  dvb_mux_t *lm;
+  char ubuf[UUID_HEX_SIZE], name[256];
+  int i, n, sel, band, path, corr;
+
+  lock_assert(&global_lock);
+  n = lb_lnbs(mn, lnbs);
+  sel = lb_lnb_find(lnbs, n, lnb);
+  if ((lb = lb_find(idnode_uuid_as_str(&mn->mn_id, ubuf))) != NULL && !lb->lb_align)
+    lb = NULL;
+  if (lb && (lse = idnode_find(lb->lb_lse_uuid, &linuxdvb_satconf_ele_class, NULL)) != NULL)
+    for (i = 0; i < n && of_run == NULL; i++)
+      if (linuxdvb_satconf_same_lnb(lnbs[i], lse)) {
+        of_run = lnbs[i];
+        /* If no LNB was requested, show the one that is being aligned. */
+        if (lb->lb_lfe && !(lnb && *lnb))
+          sel = i;
+      }
+  l = htsmsg_create_list();
+  for (i = 0; i < n; i++) {
+    lse = lnbs[i];
+    lfe = (linuxdvb_frontend_t *)lse->lse_parent->ls_frontend;
+    lfe->mi_display_name((mpegts_input_t *)lfe, name, sizeof(name));
+    e = htsmsg_create_map();
+    htsmsg_add_str(e, "uuid", idnode_uuid_as_str(&lse->lse_id, ubuf));
+    htsmsg_add_str(e, "name", lse->lse_name ?: "");
+    htsmsg_add_str(e, "tuner", name);
+    htsmsg_add_str(e, "path", linuxdvb_path_of_ele(lse) == MM_PATH_ROTOR ? "rotor" : "fixed");
+    htsmsg_add_str(e, "type", lse->lse_lnb->ld_type);
+    /* the nominal frequency and the correction of its low and its high
+     * oscillator (kHz) */
+    lo = htsmsg_create_list();
+    co = htsmsg_create_list();
+    for (band = 0; band < 2; band++) {
+      htsmsg_add_s32(lo, NULL, linuxdvb_lnb_lo(lse->lse_lnb, band, &corr));
+      htsmsg_add_s32(co, NULL, corr);
+    }
+    htsmsg_add_msg(e, "lo", lo);
+    htsmsg_add_msg(e, "corr", co);
+    htsmsg_add_msg(l, NULL, e);
+  }
+  htsmsg_add_msg(r, "lnbs", l);
+  if (sel >= 0) {
+    /* the transponders of the network, each with the band of this LNB in which
+     * it is received */
+    lse = lnbs[sel];
+    path = linuxdvb_path_of_ele(lse);
+    htsmsg_add_str(r, "lnb", idnode_uuid_as_str(&lse->lse_id, ubuf));
+    l = htsmsg_create_list();
+    LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
+      if ((lm = lb_transponder(mm)) == NULL || mm->mm_enabled != MM_ENABLE)
+        continue;
+      linuxdvb_satconf_blindscan_if(lse, lm->lm_lnb_ref ?: lm->lm_tuning.dmc_fe_freq,
+                                    lb_vertical(lm), &band);
+      e = htsmsg_create_map();
+      htsmsg_add_str(e, "uuid", idnode_uuid_as_str(&mm->mm_id, ubuf));
+      htsmsg_add_u32(e, "freq", lm->lm_tuning.dmc_fe_freq);
+      htsmsg_add_str(e, "pol", dvb_pol2str(lm->lm_tuning.u.dmc_fe_qpsk.polarisation) ?: "");
+      htsmsg_add_u32(e, "sr", lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate);
+      htsmsg_add_str(e, "delsys", dvb_delsys2str(lm->lm_tuning.dmc_fe_delsys) ?: "");
+      htsmsg_add_s32(e, "band", band);
+      htsmsg_add_bool(e, "received", mm->mm_scan_result == MM_SCAN_OK ||
+                                     mm->mm_scan_result == MM_SCAN_PARTIAL);
+      if (lm->lm_cn[path].last_t && lm->lm_cn[path].last_fec == DVB_MUX_CN_FEC)
+        htsmsg_add_s32(e, "cn", lm->lm_cn[path].last);
+      if (lm->lm_lnb_ref)
+        htsmsg_add_u32(e, "ref", lm->lm_lnb_ref);
+      htsmsg_add_msg(l, NULL, e);
+    }
+    htsmsg_add_msg(r, "carriers", l);
+  }
+  if (lb) {
+    tvh_mutex_lock(&lb->lb_lock);
+    htsmsg_add_msg(r, "run", lb_align_run(lb, of_run));
+    tvh_mutex_unlock(&lb->lb_lock);
+  }
   return r;
 }
 

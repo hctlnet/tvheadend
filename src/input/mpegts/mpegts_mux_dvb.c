@@ -1527,6 +1527,19 @@ const idclass_t dvb_mux_dvbs_class =
       .opts     = PO_STATE | PO_EXPERT | PO_RDONLY | PO_HIDDEN
     },
     {
+      .type     = PT_U32,
+      .id       = "lnb_ref",
+      .name     = N_("LNB reference frequency (kHz)"),
+      .desc     = N_("If this mux is a reference carrier for the LNB "
+                     "alignment, the frequency at which it is transmitted. "
+                     "The alignment measures how far off this frequency the "
+                     "mux is received. Enter the published frequency, not one "
+                     "that was measured with an LNB that has not been aligned. "
+                     "Set it to 0 if the mux is not a reference carrier."),
+      .off      = offsetof(dvb_mux_t, lm_lnb_ref),
+      .opts     = PO_EXPERT,
+    },
+    {
       .type     = PT_TIME,
       .id       = "tuning_ok",
       .name     = N_("Tuning confirmed"),

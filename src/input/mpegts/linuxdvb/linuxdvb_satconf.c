@@ -1814,6 +1814,67 @@ linuxdvb_satconf_blindscan_path
   return 0;
 }
 
+/*
+ * Tells whether two elements use the same LNB. They do if they are on the same
+ * cable and if the switch and the Unicable unit select the same input. The
+ * elements of one satconf are always on the same cable, those of two tuners only
+ * if the tuners share an RF input. All positions of a dish with a rotor use the
+ * same LNB.
+ */
+int
+linuxdvb_satconf_same_lnb
+  ( const linuxdvb_satconf_ele_t *a, const linuxdvb_satconf_ele_t *b )
+{
+  const linuxdvb_en50494_t *u1 = (const linuxdvb_en50494_t *)a->lse_en50494;
+  const linuxdvb_en50494_t *u2 = (const linuxdvb_en50494_t *)b->lse_en50494;
+
+  if (a == b)
+    return 1;
+  if (a->lse_lnb == NULL || b->lse_lnb == NULL ||
+      strcmp(a->lse_lnb->ld_type, b->lse_lnb->ld_type))
+    return 0;
+  if (a->lse_parent != b->lse_parent &&
+      !linuxdvb_frontend_shares_input((linuxdvb_frontend_t *)a->lse_parent->ls_frontend,
+                                      (linuxdvb_frontend_t *)b->lse_parent->ls_frontend))
+    return 0;
+  if ((u1 == NULL) != (u2 == NULL) ||
+      (u1 && (strcmp(u1->ld_type, u2->ld_type) || u1->le_position != u2->le_position)))
+    return 0;
+  return linuxdvb_switch_same(a->lse_switch, b->lse_switch);
+}
+
+/*
+ * Sets the correction of a local oscillator (kHz) at every element that uses the
+ * same LNB as lse. Returns the number of these elements.
+ */
+int
+linuxdvb_satconf_set_lnb_corr ( linuxdvb_satconf_ele_t *lse, int band, int corr )
+{
+  tvh_hardware_t *th;
+  linuxdvb_adapter_t *la;
+  linuxdvb_frontend_t *lfe;
+  linuxdvb_satconf_ele_t *e;
+  int n = 0, changed;
+
+  lock_assert(&global_lock);
+  LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
+    if (lfe->lfe_satconf == NULL)
+      continue;
+    changed = 0;
+    TAILQ_FOREACH(e, &lfe->lfe_satconf->ls_elements, lse_link) {
+      if (!linuxdvb_satconf_same_lnb(lse, e))
+        continue;
+      linuxdvb_lnb_set_corr(e->lse_lnb, band, corr);
+      idnode_notify_changed(&e->lse_lnb->ld_id);
+      changed = 1;
+      n++;
+    }
+    if (changed)
+      linuxdvb_adapter_changed(la);
+  }
+  return n;
+}
+
 /* a blindscan gives the tuner back: what it started and does not wait for
  * any more ends - an external rotor command that has not answered (where
  * the dish stops is not known), the command of a polarizer; the next tune

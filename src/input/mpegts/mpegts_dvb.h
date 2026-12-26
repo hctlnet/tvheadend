@@ -143,6 +143,14 @@ typedef struct dvb_mux
   time_t   lm_tuning_ok_saved;
 
   /*
+   * DVB-S: if the mux is a reference carrier for the LNB alignment
+   * (linuxdvb_lnb_align_start()), the frequency at which it is transmitted
+   * (kHz), which can differ from the one in the tuning data above. 0 if the
+   * mux is not a reference carrier.
+   */
+  uint32_t lm_lnb_ref;
+
+  /*
    * DVB-S: the orbital position that the NIT actual gives for this mux.
    * lm_nit_pos_read is set once a position has been read, lm_nit_pos_now
    * only if that was during the last tune. After a scan, the timer checks

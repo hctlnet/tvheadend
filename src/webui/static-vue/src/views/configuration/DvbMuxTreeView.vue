@@ -140,6 +140,7 @@ import {
   Activity,
   ChevronDown,
   ChevronRight,
+  Crosshair,
   HelpCircle,
   Info,
   KeyRound,
@@ -155,6 +156,7 @@ import {
 } from 'lucide-vue-next'
 import IdnodeEditor from '@/components/IdnodeEditor.vue'
 import BlindscanDialog from './BlindscanDialog.vue'
+import LnbAlignDialog from './LnbAlignDialog.vue'
 import MuxPidsDialog from './MuxPidsDialog.vue'
 import { useCapabilitiesStore } from '@/stores/capabilities'
 import IdnodePickEntityDialog from '@/components/IdnodePickEntityDialog.vue'
@@ -1921,6 +1923,15 @@ function openBlindscan(net: NetworkEntry) {
   blindscanVisible.value = true
 }
 
+/* the alignment of an LNB that receives a DVB-S network (offered by the same
+ * servers as the blindscan) */
+const alignNet = ref<NetworkEntry | null>(null)
+const alignVisible = ref(false)
+function openLnbAlign(net: NetworkEntry) {
+  alignNet.value = net
+  alignVisible.value = true
+}
+
 /* the network row: all muxes of the network (through the way given);
  * followed after a failed request too, as a scan of muxes */
 /* the scan button of a network row: a network a fixed dish and the rotor
@@ -3222,6 +3233,17 @@ onMounted(() => {
               >
                 <Radar :size="15" :stroke-width="2" />
               </button>
+              <button
+                v-if="r.network && r.network.dvbs && capabilities.has('blindscan')"
+                type="button"
+                class="mux-tree__scan"
+                :title="t('LNB alignment: measure the reference carriers of this satellite and correct the LNB accordingly')"
+                :aria-label="t('LNB alignment')"
+                @click.stop="openLnbAlign(r.network)"
+                @dblclick.stop
+              >
+                <Crosshair :size="15" :stroke-width="2" />
+              </button>
             </td>
           </tr>
           <tr v-if="padBottom > 0" class="mux-tree__pad" aria-hidden="true">
@@ -3261,6 +3283,11 @@ onMounted(() => {
     :network-uuid="blindscanNet?.uuid ?? null"
     :network-name="blindscanNet?.name ?? ''"
     :both-ways="!!blindscanNet && hasBothWays(blindscanNet.row)"
+  />
+  <LnbAlignDialog
+    v-model:visible="alignVisible"
+    :network-uuid="alignNet?.uuid ?? null"
+    :network-name="alignNet?.name ?? ''"
   />
   <IdnodePickEntityDialog
     :visible="pickerVisible"

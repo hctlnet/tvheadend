@@ -298,6 +298,31 @@ linuxdvb_switch_create0
   return (linuxdvb_diseqc_t*)ld;
 }
 
+#if ENABLE_LINUXDVB_NEUMO
+/* The input that a switch selects. A setting that is not used is -1, and without
+ * a switch all of them are. */
+static void
+linuxdvb_switch_input ( const linuxdvb_diseqc_t *ld, int input[3] )
+{
+  const linuxdvb_switch_t *ls = (const linuxdvb_switch_t *)ld;
+
+  input[0] = ls ? ls->ls_committed : -1;
+  input[1] = ls ? ls->ls_uncommitted : -1;
+  input[2] = ls ? ls->ls_toneburst : -1;
+}
+
+/* Tells whether two switch settings select the same input (NULL: no switch). */
+int
+linuxdvb_switch_same ( const linuxdvb_diseqc_t *a, const linuxdvb_diseqc_t *b )
+{
+  int i1[3], i2[3];
+
+  linuxdvb_switch_input(a, i1);
+  linuxdvb_switch_input(b, i2);
+  return !memcmp(i1, i2, sizeof(i1));
+}
+#endif
+
 void
 linuxdvb_switch_destroy ( linuxdvb_diseqc_t *ld )
 {

@@ -103,6 +103,39 @@ int linuxdvb_blindscan_tune
 /* state and the last result, spectra reduced to points points (0 = all) */
 htsmsg_t *linuxdvb_blindscan_result ( struct mpegts_network *mn, int points );
 void linuxdvb_blindscan_done ( void );
+
+/*
+ * LNB alignment. Both functions are called with global_lock held.
+ *
+ * linuxdvb_lnb_align_start() has a tuner measure how far off their true
+ * frequencies the reference carriers of a DVB-S network are received, and sets
+ * the correction of the LNB's local oscillators accordingly at every satconf
+ * element that uses this LNB. A dish with a rotor is moved to the satellite
+ * first.
+ *
+ * lnb is the uuid of a satconf element that uses the LNB. If it is NULL, an LNB
+ * is chosen, preferably that of a fixed dish. refs are the reference carriers
+ * of the low and the high band, each a mux of the network and the frequency at
+ * which it is transmitted. If the mux is NULL, the correction and the stored
+ * reference carrier of that band stay as they are. The carriers that are found
+ * are stored as the reference carriers of the network (lm_lnb_ref).
+ *
+ * The function returns 0, or an error code with the reason in *err. The message
+ * "lnb_align" announces every step, and linuxdvb_blindscan_stop() cancels the
+ * alignment.
+ *
+ * linuxdvb_lnb_align_status() returns the LNBs of the network, its transponders
+ * with the band in which each of them is received, and the current or last
+ * alignment.
+ */
+typedef struct linuxdvb_lnb_ref {
+  const char *mux;
+  uint32_t    freq;   /* kHz */
+} linuxdvb_lnb_ref_t;
+int linuxdvb_lnb_align_start
+  ( struct mpegts_network *mn, const char *lnb, const linuxdvb_lnb_ref_t refs[2],
+    const char **err );
+htsmsg_t *linuxdvb_lnb_align_status ( struct mpegts_network *mn, const char *lnb );
 #endif
 
 #endif /* __TVH_LINUX_DVB_H__ */
