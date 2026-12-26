@@ -27,7 +27,8 @@
  * Rows are selected by a click (Ctrl/Cmd adds one, Shift a range) or
  * their check box; the toolbar adds a mux (to the network of the
  * selection, else one picked), edits the selection (several of a kind at
- * once) and deletes it.
+ * once) and deletes it: the services selected, else the muxes, and a
+ * network only when nothing else is selected.
  *
  * The filter finds muxes by name, label, type, chain, what they carry,
  * provider network and tuning (all networks are loaded for it) and by
@@ -1477,12 +1478,13 @@ watch([selection, searching], ([now, busy]) => {
   if (!busy && now.length < selected.value.size) setSelected(new Set(now.map((x) => x.uuid)))
 })
 
-/* how many of the selected rows are inside closed ones and thus not visible */
-const selectionClosed = computed(() => {
-  if (!selection.value.length) return 0
+/* how many of these selected rows are inside closed ones and thus not visible */
+function rowsClosed(rows: { uuid: string }[]): number {
+  if (!rows.length) return 0
   const seen = new Set(visible.value.map(selectableUuid))
-  return selection.value.filter((x) => !seen.has(x.uuid)).length
-})
+  return rows.filter((x) => !seen.has(x.uuid)).length
+}
+const selectionClosed = computed(() => rowsClosed(selection.value))
 
 /* networks, muxes and services; a virtual row is no mux to act on */
 function selectableUuid(r: FlatRow): string | null {
@@ -1696,12 +1698,23 @@ function onEditorClose() {
   editingNets = []
 }
 
+/* What Delete deletes: rows of a single kind. If services are selected, only
+ * these services; otherwise the selected muxes; a network only if nothing else
+ * is selected. A click on a row selects it and the checkboxes add to that, so a
+ * network or a mux clicked earlier can still be selected when someone ticks
+ * services in order to delete them. The class goes along in the request, and the
+ * server deletes nothing that is not of this class. */
+const DELETE_KINDS: { kind: RowKind; cls: string; count: (n: number) => string }[] = [
+  { kind: 'service', cls: 'service', count: (n) => tn('{0} service', '{0} services', n) },
+  { kind: 'mux', cls: 'mpegts_mux', count: (n) => tn('{0} mux', '{0} muxes', n) },
+  { kind: 'network', cls: 'mpegts_network', count: (n) => tn('{0} network', '{0} networks', n) },
+]
+
 /* The number of muxes that are deleted together with the selected ones because
  * they are unpacked from them, including those that the tree hides, but without
- * those that are selected themselves. (nets: the networks that are deleted as a
- * whole) */
-function selectedSubMuxes(nets: Set<string>): number {
-  const muxes = selection.value.filter((x) => x.kind === 'mux' && !nets.has(x.net.uuid))
+ * those that are selected themselves. */
+function selectedSubMuxes(): number {
+  const muxes = selection.value.filter((x) => x.kind === 'mux')
   const chosen = new Set(muxes.map((x) => x.uuid))
   const below = new Set<string>()
   for (const x of muxes)
@@ -1711,26 +1724,21 @@ function selectedSubMuxes(nets: Set<string>): number {
 }
 
 async function onDelete() {
-  const sel = selection.value
-  if (!sel.length) return
-  const count = (kind: RowKind) => sel.filter((x) => x.kind === kind).length
-  const nets = count('network')
-  const muxes = count('mux')
-  const svcs = count('service')
-  const parts = [
-    nets ? tn('{0} network', '{0} networks', nets) : '',
-    muxes ? tn('{0} mux', '{0} muxes', muxes) : '',
-    svcs ? tn('{0} service', '{0} services', svcs) : '',
-  ].filter(Boolean)
-  const what = parts.length > 1 ? `${parts.slice(0, -1).join(', ')}${t(' and ')}${parts[parts.length - 1]}` : parts[0]
+  const parts = DELETE_KINDS.map((k) => ({ ...k, rows: selection.value.filter((x) => x.kind === k.kind) })).filter(
+    (k) => k.rows.length,
+  )
+  if (!parts.length) return
+  const { kind, cls, count, rows } = parts[0]
+  const what = count(rows.length)
   /* Say explicitly that a network is deleted with all its muxes and services,
-   * and how many of the selected rows are not visible. */
+   * how many of the rows to delete are not visible, and what is kept although it
+   * is selected. */
   const question = [
-    nets
+    kind === 'network'
       ? t('Do you really want to delete {0}? A network is deleted with all its muxes and services.', what)
       : t('Do you really want to delete {0}?', what),
   ]
-  const below = selectedSubMuxes(new Set(sel.filter((x) => x.kind === 'network').map((x) => x.uuid)))
+  const below = kind === 'mux' ? selectedSubMuxes() : 0
   if (below)
     question.push(
       tn(
@@ -1739,22 +1747,25 @@ async function onDelete() {
         below,
       ),
     )
-  const closed = selectionClosed.value
+  const closed = rowsClosed(rows)
   if (closed) question.push(tn('{0} of them is in a closed row.', '{0} of them are in closed rows.', closed))
+  const kept = parts.slice(1).map((k) => k.count(k.rows.length))
+  if (kept.length) question.push(t('Also selected, but not deleted: {0}.', kept.join(', ')))
   const ok = await confirmDialog.ask(question.join(' '), { severity: 'danger' })
   if (!ok) return
   try {
-    await apiCall('idnode/delete', { uuid: JSON.stringify(sel.map((x) => x.uuid)) })
+    await apiCall('idnode/delete', { class: cls, uuid: JSON.stringify(rows.map((x) => x.uuid)) })
+    /* (what was kept is deselected as well: another Delete must not take it) */
     setSelected(new Set())
   } catch (e) {
     /* (whatever still exists stays selected) */
     toast.error(`${t('Failed to delete')}: ${apiErrorMessage(e)}`)
   }
-  if (nets) {
+  if (kind === 'network') {
     void reload()
     return
   }
-  for (const net of new Set(sel.map((x) => x.net))) {
+  for (const net of new Set(rows.map((x) => x.net))) {
     void loadMuxes(net, false)
     refreshServices(net)
   }

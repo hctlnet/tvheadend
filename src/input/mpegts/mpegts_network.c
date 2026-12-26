@@ -558,6 +558,10 @@ mpegts_network_delete
 
   idnode_save_check(&mn->mn_id, delconf);
 
+  if (delconf)
+    tvhinfo(LS_MPEGTS, "%s - deleting the network with all its muxes",
+            mn->mn_network_name ?: "");
+
   /* Bouquet */
   mtimer_disarm(&mn->mn_bouquet_timer);
   if (delconf)
