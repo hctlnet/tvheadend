@@ -957,6 +957,33 @@ mpegts_submux_scan_wait ( mpegts_mux_t *mm )
   return 0;
 }
 
+/* whether the sub-mux gets the stream it is unpacked from. If it lies in
+ * another sub-mux, that one has to get its own stream too: it counts as
+ * delivering as soon as it has started */
+static int
+submux_gets_stream ( const mpegts_mux_t *mm )
+{
+  mpegts_submux_t *sm;
+
+  while (mm && mm->mm_active && (sm = mm->mm_active->mmi_submux) != NULL) {
+    if (!atomic_get(&sm->sm_parent_delivers))
+      return 0;
+    mm = mpegts_submux_parent(mm);
+  }
+  return 1;
+}
+
+void
+mpegts_submux_scan_ends ( mpegts_mux_t *mm )
+{
+  lock_assert(&global_lock);
+
+  if (mm->mm_active == NULL || mm->mm_active->mmi_submux == NULL)
+    return;
+  mm->mm_scan_rx.path = mpegts_mux_path_tuned(mm);
+  mm->mm_scan_rx.looked = submux_gets_stream(mm) || mpegts_mux_tune_no_signal(mm);
+}
+
 const char *
 mpegts_submux_stream_kind ( mpegts_mux_t *mm )
 {
