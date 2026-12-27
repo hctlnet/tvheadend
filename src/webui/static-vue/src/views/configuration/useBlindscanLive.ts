@@ -32,6 +32,9 @@ interface LiveAnswer {
   run?: number
   /* the way its tuner has to the position */
   path?: 'fixed' | 'rotor'
+  /* the widest window (kHz) its tuner can fill: a user band of Unicable is
+   * narrow */
+  span_max?: number
   error?: string
   /* not started: the one before was stopped and has not ended yet */
   ending?: boolean
@@ -77,6 +80,8 @@ export function useBlindscanLive(o: {
   const lockError = ref('')
   /* the way the run takes, undefined before the first one */
   const path = shallowRef<'fixed' | 'rotor' | undefined>()
+  /* the widest window of that way (MHz) */
+  const spanMaxMhz = ref(Infinity)
   let run: number | undefined
   let pingTimer: number | undefined
   let windowTimer: number | undefined
@@ -129,6 +134,7 @@ export function useBlindscanLive(o: {
     }
     run = r.run
     path.value = r.path
+    spanMaxMhz.value = r.span_max ? r.span_max / 1000 : Infinity
     return true
   }
 
@@ -249,6 +255,7 @@ export function useBlindscanLive(o: {
     failed,
     lockError,
     path,
+    spanMaxMhz,
     start,
     stop,
     windowChanged,

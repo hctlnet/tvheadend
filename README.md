@@ -174,6 +174,8 @@ which has the fixes this work needed.
   for aligning a dish by hand. It shows the level of a carrier above the
   noise floor, a max-hold trace, the curve from the last blindscan, and the
   C/N reported by a second tuner that locks to the carrier at the same time.
+  Through Unicable the window is at most 45 MHz wide, and the second tuner
+  needs a user band of its own.
 - **MODCODs:** the MODCODs seen on a transponder during the last 30 days
   (for an ACM/VCM carrier, the list reported by the tuner with their shares)
   and the C/N required by the most demanding one, which the mux tree shows

@@ -163,6 +163,8 @@ typedef struct linuxdvb_blindscan {
   /* the second tuner of a live view (global_lock; set before the thread
    * reads it with lb_lock, given back after it is joined) */
   linuxdvb_frontend_t    *lb_lk_lfe;
+  linuxdvb_satconf_ele_t *lb_lk_lse;           /* through Unicable its own element, otherwise NULL */
+  char                    lb_lk_lse_uuid[UUID_HEX_SIZE];
   char                    lb_lk_name[256];
 
   /* written by the thread */
@@ -356,10 +358,12 @@ lb_acquire ( linuxdvb_blindscan_t *lb, int fd, uint32_t ifl, uint32_t ifh,
  * enabled, with an LNB and the network, and through Unicable or not as at
  * the start - the slices, and how the tuner is given back, were chosen for
  * that. It only tries: whoever stops the thread (cancel, then join) holds
- * global_lock. 0 with global_lock held, -1 when cancelled or the element
- * is gone or changed */
+ * global_lock. This is lb_satconf_lock(); lb_ele_lock() does the same for any
+ * tuner reserved for the blindscan and its element. 0 with global_lock held,
+ * -1 when cancelled, -2 when the element is gone or changed */
 static int
-lb_satconf_lock ( linuxdvb_blindscan_t *lb )
+lb_ele_lock ( linuxdvb_blindscan_t *lb, linuxdvb_frontend_t *lfe,
+              linuxdvb_satconf_ele_t *ele, const char *uuid )
 {
   linuxdvb_satconf_ele_t *lse;
   mpegts_network_t *mn;
@@ -371,15 +375,25 @@ lb_satconf_lock ( linuxdvb_blindscan_t *lb )
     tvh_safe_usleep(5000);
   }
   mn = mpegts_network_find(lb->lb_network);
-  if (mn && lb->lb_lfe->lfe_satconf)
-    TAILQ_FOREACH(lse, &lb->lb_lfe->lfe_satconf->ls_elements, lse_link)
-      if (lse == lb->lb_lse && !strcmp(idnode_uuid_as_str(&lse->lse_id, ubuf), lb->lb_lse_uuid) &&
+  if (mn && lfe->lfe_satconf)
+    TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link)
+      if (lse == ele && !strcmp(idnode_uuid_as_str(&lse->lse_id, ubuf), uuid) &&
           lse->lse_lnb && lse->lse_enabled && idnode_set_exists(lse->lse_networks, &mn->mn_id) &&
           (lse->lse_en50494 != NULL) == lb->lb_unicable)
         return 0;
   tvh_mutex_unlock(&global_lock);
-  lb_fail(lb, "the satconf of the tuner changed");
-  return -1;
+  return -2;
+}
+
+/* (0 with global_lock held, or -1) */
+static int
+lb_satconf_lock ( linuxdvb_blindscan_t *lb )
+{
+  int r = lb_ele_lock(lb, lb->lb_lfe, lb->lb_lse, lb->lb_lse_uuid);
+
+  if (r == -2)
+    lb_fail(lb, "the satconf of the tuner changed");
+  return r ? -1 : 0;
 }
 
 /* a time (ms) waited without the global lock: 0, or -1 (cancelled) */
@@ -398,9 +412,10 @@ lb_wait ( linuxdvb_blindscan_t *lb, int ms )
 
 /* a window of the spectrum at the demodulator, its RF path set up
  * (lb_window): from ifl to ifh (kHz there); the transponder frequency fref
- * is at ifreq, dir the direction of the LNB's conversion */
+ * is at ifreq, dir the direction of the LNB's conversion; the tuner tunes
+ * fmin to fmax (0: not known) */
 typedef struct lb_win {
-  uint32_t ifreq, fref, ifl, ifh;
+  uint32_t ifreq, fref, ifl, ifh, fmin, fmax;
   int      dir;
 } lb_win_t;
 
@@ -422,24 +437,26 @@ lb_win_tp ( const lb_win_t *w, uint32_t ifreq )
   return f > 0 && f < UINT32_MAX ? (uint32_t)f : 0;
 }
 
-/* the window from lo to hi: the RF path for ref (in the band of the
- * window, or the middle of a Unicable slice); 0 or -1 */
+/* the RF path of a tuner through its element for ref: where ref is at the
+ * demodulator then (win, without ifl and ifh); 0, or -1 (err says why, ""
+ * when cancelled) */
 static int
-lb_window ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
-            uint32_t lo, uint32_t hi, lb_win_t *win )
+lb_rf_path ( linuxdvb_blindscan_t *lb, linuxdvb_frontend_t *lfe, linuxdvb_satconf_ele_t *lse,
+             const char *uuid, int vertical, uint32_t ref, lb_win_t *win, char *err, size_t errlen )
 {
-  linuxdvb_frontend_t *lfe = lb->lb_lfe;
   linuxdvb_blindscan_path_t st = { 0 };
-  uint32_t ifreq, fref, ifl, ifh, fmin = 0, fmax = 0;
-  int64_t a, b;
-  int dir, w, range;
+  int w;
 
+  err[0] = '\0';
   /* (what the path waits for - an RF input still busy, the command of a
    * polarizer and the time it tells - is waited without global_lock) */
   for (;;) {
-    if (lb_satconf_lock(lb))
+    if ((w = lb_ele_lock(lb, lfe, lse, uuid)) != 0) {
+      if (w == -2)
+        snprintf(err, errlen, "the satconf of the tuner changed");
       return -1;
-    if ((w = linuxdvb_satconf_blindscan_path(lb->lb_lse, lfe, ref, vertical, &ifreq, &st)) <= 0)
+    }
+    if ((w = linuxdvb_satconf_blindscan_path(lse, lfe, ref, vertical, &win->ifreq, &st)) <= 0)
       break;
     tvh_mutex_unlock(&global_lock);
     if (lb_wait(lb, w))
@@ -447,7 +464,7 @@ lb_window ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
   }
   if (w) {
     tvh_mutex_unlock(&global_lock);
-    lb_fail(lb, "RF path for %u kHz %c failed", ref, vertical ? 'V' : 'H');
+    snprintf(err, errlen, "RF path for %u kHz %c failed", ref, vertical ? 'V' : 'H');
     return -1;
   }
   /* at the demodulator: the slice around ifreq (the LNB's frequency of
@@ -455,13 +472,32 @@ lb_window ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
    * frequency there (fref) is ref, but through Unicable II the one of the
    * whole MHz in the command, up to 500 kHz off (an LNB frequency of ref
    * that is not a whole MHz: a LO correction in kHz) */
-  dir = linuxdvb_satconf_blindscan_ele_dir(lb->lb_lse, ref, vertical);
-  fref = linuxdvb_satconf_blindscan_ele_ref(lb->lb_lse, ref, vertical);
+  win->dir = linuxdvb_satconf_blindscan_ele_dir(lse, ref, vertical);
+  win->fref = linuxdvb_satconf_blindscan_ele_ref(lse, ref, vertical);
   /* (what the tuner tunes: asked with global_lock, as a tune reads it) */
-  range = linuxdvb_frontend_range(lfe, &fmin, &fmax);
+  if (!linuxdvb_frontend_range(lfe, &win->fmin, &win->fmax))
+    win->fmin = win->fmax = 0;
   tvh_mutex_unlock(&global_lock);
-  a = (int64_t)ifreq + dir * ((int64_t)lo - ref);
-  b = (int64_t)ifreq + dir * ((int64_t)hi - ref);
+  return 0;
+}
+
+/* the window from lo to hi: the RF path for ref (in the band of the
+ * window, or the middle of a Unicable slice); 0 or -1 */
+static int
+lb_window ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
+            uint32_t lo, uint32_t hi, lb_win_t *win )
+{
+  uint32_t ifl, ifh;
+  char err[96];
+  int64_t a, b;
+
+  if (lb_rf_path(lb, lb->lb_lfe, lb->lb_lse, lb->lb_lse_uuid, vertical, ref, win, err, sizeof(err))) {
+    if (err[0])
+      lb_fail(lb, "%s", err);
+    return -1;
+  }
+  a = (int64_t)win->ifreq + win->dir * ((int64_t)lo - ref);
+  b = (int64_t)win->ifreq + win->dir * ((int64_t)hi - ref);
   if (MIN(a, b) <= 0) {
     lb_fail(lb, "no frequency at the tuner for %u to %u kHz", lo, hi);
     return -1;
@@ -471,13 +507,13 @@ lb_window ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
   /* only what the tuner tunes: a carrier beyond it shows in the spectrum
    * of the driver, but no tune reaches it */
   {
-    if (range) {
-      if (ifl < fmin)
-        ifl = fmin;
-      if (ifh > fmax)
-        ifh = fmax;
+    if (win->fmax) {
+      if (ifl < win->fmin)
+        ifl = win->fmin;
+      if (ifh > win->fmax)
+        ifh = win->fmax;
       if (ifl >= ifh) {
-        lb_fail(lb, "%u to %u kHz: not at the tuner (it tunes %u to %u kHz)", lo, hi, fmin, fmax);
+        lb_fail(lb, "%u to %u kHz: not at the tuner (it tunes %u to %u kHz)", lo, hi, win->fmin, win->fmax);
         return -1;
       }
     }
@@ -490,11 +526,8 @@ lb_window ( linuxdvb_blindscan_t *lb, int vertical, uint32_t ref,
             ifl + (BS_POINTS - 1) * BS_RESOLUTION);
     ifh = ifl + (BS_POINTS - 1) * BS_RESOLUTION;
   }
-  win->ifreq = ifreq;
-  win->fref = fref;
   win->ifl = ifl;
   win->ifh = ifh;
-  win->dir = dir;
   return 0;
 }
 
@@ -860,6 +893,7 @@ typedef struct lb_lk {
   int      gen, win_gen;        /* the carrier and the window it is tuned for */
   uint32_t freq, sr;            /* ... the carrier (kHz, symbols/s; 0 none) */
   int      reserved;            /* it joined the RF input */
+  lb_win_t win;                 /* where its carrier is at the demodulator */
   int      tuned, locked;
   int64_t  tuned_at, lost_at;   /* mclk; lost_at 0: not lost */
   char     found[64];           /* what it locked to */
@@ -868,15 +902,16 @@ typedef struct lb_lk {
 } lb_lk_t;
 
 /* the second tuner tunes blind to its carrier, within the search range a
- * blind tune of the blindscan takes for the symbol rate; 0 or -1 */
+ * blind tune of the blindscan takes for the symbol rate; own_path: it has set
+ * up an RF path of its own, which the driver learns with the tune. 0 or -1 */
 static int
-lb_live_tune ( linuxdvb_frontend_t *lfe, const lb_win_t *w, lb_lk_t *k )
+lb_live_tune ( linuxdvb_frontend_t *lfe, int own_path, lb_lk_t *k )
 {
   struct dtv_property p[16];
   struct dtv_property clear = { .cmd = DTV_CLEAR };
   struct dtv_properties ps = { .num = 1, .props = &clear };
   struct dvb_frontend_event ev;
-  uint32_t ifreq = lb_win_if(w, k->freq);
+  uint32_t ifreq = lb_win_if(&k->win, k->freq);
   uint32_t range = MIN(20000, MAX(4000, k->sr / 1000 * 2));
   int n = 0;
 
@@ -902,6 +937,8 @@ lb_live_tune ( linuxdvb_frontend_t *lfe, const lb_win_t *w, lb_lk_t *k )
   LKCMD(DTV_SYMBOL_RATE,     k->sr);
   LKCMD(DTV_INNER_FEC,       FEC_AUTO);
   LKCMD(DTV_STREAM_ID,       NO_STREAM_ID_FILTER);
+  if (own_path && linuxdvb_frontend_rf_port(lfe))
+    LKCMD(DTV_SET_SEC_CONFIGURED, 1);
   LKCMD(DTV_TUNE,            0);
 #undef LKCMD
   while (ioctl(lfe->lfe_fe_fd, FE_GET_EVENT, &ev) >= 0);
@@ -933,11 +970,16 @@ lb_live_tune ( linuxdvb_frontend_t *lfe, const lb_win_t *w, lb_lk_t *k )
  * for LB_LOCK_LOST_MS (the dish is being moved). What it has: state,
  * C/N and level (0.01 dB, dBm), and what it locked to. NULL without a
  * second tuner.
+ *
+ * Through Unicable every tuner hears only its own user band. The second one
+ * then has an element of its own, and sends the command for its carrier
+ * before each tune.
  */
 static htsmsg_t *
-lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t *k )
+lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, int vertical, lb_lk_t *k )
 {
   linuxdvb_frontend_t *lfe;
+  linuxdvb_satconf_ele_t *lse;
   struct dtv_property p[2];
   struct dtv_properties ps = { .num = 2, .props = p };
   struct dvb_frontend_event ev;
@@ -949,6 +991,7 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
 
   tvh_mutex_lock(&lb->lb_lock);
   lfe = lb->lb_lk_lfe;
+  lse = lb->lb_lk_lse;
   freq = lb->lb_lk_freq;
   sr = lb->lb_lk_sr;
   gen = lb->lb_lk_gen;
@@ -961,6 +1004,7 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
   if (gen != k->gen || win_gen != k->win_gen) {
     k->gen = gen;
     k->win_gen = win_gen;
+    k->win = *w;
     k->freq = freq;
     k->sr = sr;
     k->tuned = k->locked = 0;
@@ -973,7 +1017,7 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
   }
   htsmsg_add_u32(m, "freq", k->freq);
   htsmsg_add_u32(m, "sr", k->sr);
-  if (!k->error[0] && !k->reserved) {
+  if (!k->error[0] && !k->reserved && lse == NULL) {
     /* (a tuner without an RF input to choose - the slave tuner of the
      * live view's - listens to the cable as it is) */
     r = linuxdvb_frontend_rf_port(lfe)
@@ -994,7 +1038,13 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
       (!k->tuned ||
        (!k->locked && !k->lost_at && now - k->tuned_at > sec2mono(wait)) ||
        (k->lost_at && now - k->lost_at > ms2mono(LB_LOCK_LOST_MS)))) {
-    if (lb_live_tune(lfe, w, k) == 0)
+    if (lse && lb_rf_path(lb, lfe, lse, lb->lb_lk_lse_uuid, vertical, k->freq,
+                          &k->win, k->error, sizeof(k->error))) {
+      if (!k->error[0]) {       /* (cancelled) */
+        htsmsg_destroy(m);
+        return NULL;
+      }
+    } else if (lb_live_tune(lfe, lse != NULL, k) == 0)
       tvhdebug(LS_LINUXDVB, "%s - live view: %s tunes blind to %u kHz (%u sym/s), %d s to lock",
                lb->lb_name, lb->lb_lk_name, k->freq, k->sr, wait);
   }
@@ -1011,7 +1061,7 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, lb_lk_t
     if (!k->locked) {
       k->locked = 1;
       if (linuxdvb_frontend_live_found(lfe, k->found, sizeof(k->found), &k->found_sr, &fi) == 0)
-        k->found_freq = lb_win_tp(w, fi);
+        k->found_freq = lb_win_tp(&k->win, fi);
       else
         k->found[0] = '\0';
     }
@@ -1081,9 +1131,10 @@ lb_live_send ( linuxdvb_blindscan_t *lb, uint32_t freq, uint32_t span, char pol,
  * apart at least. Its RF path is set up once - again when another window
  * is asked for, or a spectrum failed - in the band of its middle: the LNB
  * puts some 100 MHz beyond the change of band within reach of the tuner
- * too (a blindscan takes 50 MHz of the other band so). It ends when the
- * page has not asked for LB_LIVE_IDLE_MS, after LB_LIVE_MAX_MS, or is
- * stopped.
+ * too (a blindscan takes 50 MHz of the other band so). Through Unicable only
+ * the user band around its middle is there, so a wider window has points in
+ * its middle only. It ends when the page has not asked for LB_LIVE_IDLE_MS,
+ * after LB_LIVE_MAX_MS, or is stopped.
  */
 static void *
 lb_live_thread ( void *aux )
@@ -1093,7 +1144,7 @@ lb_live_thread ( void *aux )
   int32_t *lbuf = malloc(BS_POINTS * sizeof(int32_t));
   lb_win_t win = { 0 };
   lb_lk_t lk = { 0 };
-  uint32_t freq = 0, span = 0, nfreq, nspan;
+  uint32_t freq = 0, span = 0, half, nfreq, nspan;
   int64_t started = mclk(), seen, t0;
   int gen = -1, ngen, win_gen = 0, failed = 0, ok = 0;
   char pol = 'H', npol;
@@ -1128,7 +1179,8 @@ lb_live_thread ( void *aux )
       freq = nfreq;
       span = nspan;
       pol = npol;
-      if (lb_window(lb, pol == 'V', freq, freq - span / 2, freq + span / 2, &win)) {
+      half = (lb->lb_unicable ? MIN(span, BS_UNI_WIDTH) : span) / 2;
+      if (lb_window(lb, pol == 'V', freq, freq - half, freq + half, &win)) {
         if (atomic_get(&lb->lb_cancel) || ++failed > 3)
           goto end;
         if (lb_wait(lb, 1000))
@@ -1153,7 +1205,7 @@ lb_live_thread ( void *aux )
     tvh_mutex_lock(&lb->lb_lock);
     lb->lb_error[0] = '\0';
     tvh_mutex_unlock(&lb->lb_lock);
-    lock = lb_live_lock(lb, &win, win_gen, &lk);
+    lock = lb_live_lock(lb, &win, win_gen, pol == 'V', &lk);
     lb_live_send(lb, freq, span, pol, fbuf, lbuf, n, mono2ms(getfastmonoclock() - t0), lock);
     if (lb_wait(lb, LB_LIVE_PAUSE_MS))
       break;
@@ -1494,11 +1546,16 @@ lb_release ( linuxdvb_blindscan_t *lb )
     pthread_join(lb->lb_thread, NULL);
     lb->lb_joined = 1;
   }
-  /* the second tuner of a live view first: it is on the input as a slave */
+  /* the second tuner of a live view first: it is on the input as a slave (or
+   * has, through Unicable, an RF path of its own as the first one) */
   if (lb->lb_lk_lfe) {
     lb->lb_lk_lfe->lfe_blindscan = NULL;
-    linuxdvb_frontend_live_close(lb->lb_lk_lfe);
+    if (lb->lb_lk_lse)
+      linuxdvb_frontend_blindscan_close(lb->lb_lk_lfe, 0);
+    else
+      linuxdvb_frontend_live_close(lb->lb_lk_lfe);
     lb->lb_lk_lfe = NULL;
+    lb->lb_lk_lse = NULL;
   }
   if (lfe) {
     lfe->lfe_blindscan = NULL;
@@ -1726,8 +1783,8 @@ lb_has_spectrum ( const linuxdvb_frontend_t *lfe )
  * more through it - and the fixed dish only when no tuner can take the
  * rotor's way (where a tune prefers the fixed dish: linuxdvb_satconf).
  *
- * live: for the live view, which takes no element behind Unicable (its
- * second tuner would need a user band of its own)
+ * live: for the live view, which takes an element behind Unicable only when no
+ * tuner has another one: the user band limits the width of its window
  *
  * lnb: for the alignment of the LNB that this element uses, otherwise NULL. Only
  * elements that use the same LNB are considered then, and any tuner will do
@@ -1741,7 +1798,7 @@ lb_frontend
   linuxdvb_adapter_t *la, *la2;
   linuxdvb_frontend_t *lfe, *lfe2, *best = NULL;
   linuxdvb_satconf_ele_t *lse, *lse2, *best_lse = NULL;
-  int found = 0, unicable = 0, no_spectrum = 0, w, w2, best_w = 0;
+  int found = 0, no_spectrum = 0, better, w, w2, best_w = 0;
 
   LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
     if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_neumo_supported || !lfe->mi_enabled ||
@@ -1756,13 +1813,9 @@ lb_frontend
           continue;
         if (lnb && !linuxdvb_satconf_same_lnb(lnb, lse))
           continue;
-        if (live && lse->lse_en50494) {
-          unicable = 1;
-          continue;
-        }
-        if (path != MM_PATH_NONE || lse->lse_rotor)
+        if ((path != MM_PATH_NONE || lse->lse_rotor) && !(live && lse->lse_en50494))
           break;
-        if (lse2 == NULL)
+        if (lse2 == NULL || (live && lse2->lse_en50494 && !lse->lse_en50494))
           lse2 = lse;
       }
     if (lse == NULL)
@@ -1799,10 +1852,17 @@ lb_frontend
              lse->lse_name ?: "", w);
     if (w >= BS_WEIGHT)
       continue;
-    /* (any way: the rotor's before a fixed dish's, then the lighter) */
-    if (best == NULL ||
-        (path == MM_PATH_NONE && (lse->lse_rotor != NULL) != (best_lse->lse_rotor != NULL)
-           ? lse->lse_rotor != NULL : w < best_w)) {
+    /* (any way: the rotor's before a fixed dish's; the live view: without
+     * Unicable before Unicable; then the lighter) */
+    if (best == NULL)
+      better = 1;
+    else if (path == MM_PATH_NONE && (lse->lse_rotor != NULL) != (best_lse->lse_rotor != NULL))
+      better = lse->lse_rotor != NULL;
+    else if (live && (lse->lse_en50494 != NULL) != (best_lse->lse_en50494 != NULL))
+      better = lse->lse_en50494 == NULL;
+    else
+      better = w < best_w;
+    if (better) {
       best = lfe;
       best_lse = lse;
       best_w = w;
@@ -1814,7 +1874,6 @@ lb_frontend
                  : found ? "all tuners for this network are busy (or their RF input is)"
                  : no_spectrum
                  ? "the tuners for this network cannot take a spectrum, only other tuners of their card can"
-                 : unicable ? "not through Unicable: the second tuner would need a user band of its own"
                  : path != MM_PATH_NONE ? "no Neumo DVB-S tuner has this network through that way"
                  : "no Neumo DVB-S tuner has this network";
     return NULL;
@@ -1940,29 +1999,59 @@ linuxdvb_blindscan_start
 /* a second tuner for the live view: a free Neumo frontend on the cable of
  * its tuner - on its RF input, or linked to it as master and slave where
  * the tuners have no RF input to choose (linuxdvb_frontend_shares_input) -
- * of another demod, all frontends of that demod free */
+ * of another demod, all frontends of that demod free. Through Unicable the
+ * cable does not matter, because each tuner has its own user band: one that
+ * has the network through Unicable the same way, with this element (*lsep) */
 static linuxdvb_frontend_t *
-lb_lock_frontend ( linuxdvb_blindscan_t *lb, const char **err )
+lb_lock_frontend
+  ( linuxdvb_blindscan_t *lb, mpegts_network_t *mn, linuxdvb_satconf_ele_t **lsep, const char **err )
 {
   tvh_hardware_t *th, *th2;
   linuxdvb_adapter_t *la, *la2;
   linuxdvb_frontend_t *lfe, *lfe2;
+  linuxdvb_satconf_ele_t *lse;
   int free;
 
+  *lsep = NULL;
   LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
     if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_neumo_supported || !lfe->mi_enabled ||
-        !linuxdvb_frontend_shares_input(lb->lb_lfe, lfe) ||
         linuxdvb_frontend_same_demod(lfe, lb->lb_lfe))
       continue;
+    lse = NULL;
+    if (lb->lb_unicable) {
+      if (lfe->lfe_satconf)
+        TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link)
+          if (lse->lse_enabled && lse->lse_en50494 && lse->lse_lnb &&
+              idnode_set_exists(lse->lse_networks, &mn->mn_id) &&
+              linuxdvb_path_of_ele(lse) == lb->lb_path)
+            break;
+      if (lse == NULL)
+        continue;
+    } else if (!linuxdvb_frontend_shares_input(lb->lb_lfe, lfe)) {
+      continue;
+    }
     free = 1;
     LINUXDVB_FOREACH_FRONTEND(th2, la2, lfe2)
       if (linuxdvb_frontend_same_demod(lfe2, lfe) && lb_weight(lfe2) != 0)
         free = 0;
-    if (free)
+    if (free) {
+      *lsep = lse;
       return lfe;
+    }
   }
-  *err = "no second tuner on the RF input is free (without RF inputs: a slave tuner of this one)";
+  *err = lb->lb_unicable
+           ? "no second tuner that has this network through Unicable is free"
+           : "no second tuner on the RF input is free (without RF inputs: a slave tuner of this one)";
   return NULL;
+}
+
+/* what the page is told about the live view that runs */
+static void
+lb_live_run ( const linuxdvb_blindscan_t *lb, linuxdvb_live_run_t *run )
+{
+  run->id = lb->lb_id;
+  run->path = lb->lb_path;
+  run->span_max = lb->lb_unicable ? BS_UNI_WIDTH : LB_LIVE_SPAN_MAX;
 }
 
 int
@@ -2015,8 +2104,7 @@ linuxdvb_blindscan_live
     }
     tvh_mutex_unlock(&lb->lb_lock);
     if (running) {
-      run->id = lb->lb_id;
-      run->path = lb->lb_path;
+      lb_live_run(lb, run);
       return 0;
     }
     /* (ended, its end has not come yet: it is the one waited for here) */
@@ -2040,21 +2128,23 @@ linuxdvb_blindscan_live
   lb->lb_live_gen = 1;
   lb->lb_live_seen = mclk();
   LIST_INSERT_HEAD(&linuxdvb_blindscans, lb, lb_link);
-  /* reserved as for a blindscan (the RF input alone); the dish stays */
+  /* reserved as for a blindscan (the RF input alone, but not through
+   * Unicable); the dish stays */
   lfe->lfe_blindscan = lb;
-  lfe->lfe_blindscan_rf = 1;
-  linuxdvb_frontend_rf_input_release(lfe, 1);
+  lfe->lfe_blindscan_rf = !lb->lb_unicable;
+  if (!lb->lb_unicable)
+    linuxdvb_frontend_rf_input_release(lfe, 1);
   linuxdvb_satconf_blindscan_stay(lse, lfe);
-  tvhinfo(LS_LINUXDVB, "%s - live view of %s at %u kHz %c, %u kHz wide; the dish stays where it stands",
-          lb->lb_name, mn->mn_network_name ?: uuid, freq, pol[0], span);
+  tvhinfo(LS_LINUXDVB, "%s - live view of %s at %u kHz %c, %u kHz wide%s; the dish stays where it stands",
+          lb->lb_name, mn->mn_network_name ?: uuid, freq, pol[0], span,
+          lb->lb_unicable ? ", through Unicable" : "");
   if (tvh_thread_create(&lb->lb_thread, NULL, lb_live_thread, lb, "bs-live")) {
     lb->lb_joined = 1;
     lb_destroy(lb);
     *err = "the thread of the live view could not be started";
     return EAGAIN;
   }
-  run->id = lb->lb_id;
-  run->path = lb->lb_path;
+  lb_live_run(lb, run);
   return 0;
 }
 
@@ -2064,6 +2154,7 @@ linuxdvb_blindscan_live_lock
 {
   linuxdvb_blindscan_t *lb;
   linuxdvb_frontend_t *lfe;
+  linuxdvb_satconf_ele_t *lse;
   char uuid[UUID_HEX_SIZE];
   int running, wait;
 
@@ -2085,17 +2176,22 @@ linuxdvb_blindscan_live_lock
     return EINVAL;
   }
   if (freq && lb->lb_lk_lfe == NULL) {
-    if ((lfe = lb_lock_frontend(lb, err)) == NULL)
+    if ((lfe = lb_lock_frontend(lb, mn, &lse, err)) == NULL)
       return EBUSY;
     if (linuxdvb_frontend_blindscan_open(lfe)) {
       *err = "the device of the second tuner does not open";
       return EIO;
     }
     lfe->lfe_blindscan = lb;
+    if (lse) {
+      idnode_uuid_as_str(&lse->lse_id, lb->lb_lk_lse_uuid);
+      linuxdvb_satconf_blindscan_stay(lse, lfe);
+    }
     lfe->mi_display_name((mpegts_input_t *)lfe, lb->lb_lk_name, sizeof(lb->lb_lk_name));
     tvhinfo(LS_LINUXDVB, "%s - live view: %s locks to the carriers", lb->lb_name, lb->lb_lk_name);
     tvh_mutex_lock(&lb->lb_lock);
     lb->lb_lk_lfe = lfe;
+    lb->lb_lk_lse = lse;
     tvh_mutex_unlock(&lb->lb_lock);
   }
   wait = lb->lb_lk_lfe ? linuxdvb_frontend_blind_wait(lb->lb_lk_lfe) : LINUXDVB_BLIND_WAIT;

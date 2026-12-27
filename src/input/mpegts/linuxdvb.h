@@ -73,13 +73,15 @@ void linuxdvb_blindscan_stop ( struct mpegts_network *mn, uint32_t run );
  * dish stays where it stands, where it is is not known afterwards. Asked
  * again while it runs: the window may change, and it goes on - it ends when
  * not asked for 15 s (linuxdvb_blindscan_stop ends it at once). _lock: a
- * second tuner of the RF input locks to the carrier at freq (symbol rate
- * sr) and tells C/N and level with each sweep; freq 0 no more. 0, or an
- * error (*err says why); EINPROGRESS: the one before was stopped and has
- * not ended yet - ask again shortly */
+ * second tuner of the RF input (through Unicable: one with a user band of its
+ * own) locks to the carrier at freq (symbol rate sr) and tells C/N and level
+ * with each sweep; freq 0 no more. 0, or an error (*err says why);
+ * EINPROGRESS: the one before was stopped and has not ended yet - ask again
+ * shortly */
 typedef struct linuxdvb_live_run {
   uint32_t id;      /* of this live view ("run" of its messages) */
   int      path;    /* the way its tuner has: MM_PATH_FIXED, MM_PATH_ROTOR */
+  uint32_t span_max; /* kHz of the widest window it can fill: a user band of Unicable is narrow */
 } linuxdvb_live_run_t;
 int linuxdvb_blindscan_live
   ( struct mpegts_network *mn, uint32_t freq, uint32_t span, const char *pol, int path,

@@ -97,7 +97,7 @@ const windowProblem = computed(() => {
   return ''
 })
 
-const { running, status, failed, lockError, path, ...live } = useBlindscanLive({
+const { running, status, failed, lockError, path, spanMaxMhz, ...live } = useBlindscanLive({
   networkUuid: props.networkUuid,
   path: () => props.path,
   window: () => ({ centerMhz: centerMhz.value, spanMhz: spanMhz.value, pol: pol.value }),
@@ -127,6 +127,13 @@ function start() {
   resetHold()
   void live.start()
 }
+
+/* Through Unicable the tuner only gets a user band. A wider window would be
+ * empty at both ends, so it takes the widest one that fits. */
+const spans = computed(() => SPANS.filter((s) => s <= spanMaxMhz.value))
+watch(spans, (s) => {
+  if (!s.includes(spanMhz.value)) spanMhz.value = s[s.length - 1]
+})
 
 /* another window */
 watch([centerMhz, spanMhz, pol], () => {
@@ -316,7 +323,7 @@ function db(v: number | null | undefined, unit = 'dB'): string {
       <label class="bsl-field">
         <span>{{ t('Width (MHz)') }}</span>
         <select v-model.number="spanMhz">
-          <option v-for="s in SPANS" :key="s" :value="s">{{ s }}</option>
+          <option v-for="s in spans" :key="s" :value="s">{{ s }}</option>
         </select>
       </label>
       <label class="bsl-field">
