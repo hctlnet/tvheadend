@@ -97,6 +97,7 @@
 #define LB_LIVE_IDLE_MS   15000   /* the page asks every few seconds: not for this long, the live view ends */
 #define LB_LIVE_MAX_MS    3600000 /* it runs an hour at most */
 #define LB_LIVE_PAUSE_MS  100     /* between two sweeps at least */
+#define LB_LIVE_LEAVE_MS  250     /* a closed device gives the RF input back within a few ms */
 #define LB_LIVE_POINTS    1000    /* of a sweep sent at most (the highest of each group) */
 #define LB_LIVE_SPAN_MIN  2000    /* kHz of the window */
 #define LB_LIVE_SPAN_MAX  200000
@@ -349,6 +350,19 @@ lb_acquire ( linuxdvb_blindscan_t *lb, int fd, uint32_t ifl, uint32_t ifh,
   return MIN(p[0].u.spectrum.num_freq, BS_POINTS);
 }
 
+/* global_lock for the thread. It only tries: whoever stops the thread (cancel,
+ * then join) holds that lock. 0 with it held, -1 when cancelled */
+static int
+lb_global_lock ( linuxdvb_blindscan_t *lb )
+{
+  while (tvh_mutex_trylock(&global_lock)) {
+    if (atomic_get(&lb->lb_cancel))
+      return -1;
+    tvh_safe_usleep(5000);
+  }
+  return 0;
+}
+
 /* The satconf of the frontend (its element, LNB, switch, Unicable) belongs
  * to global_lock: the web interface changes and frees it, and the Unicable
  * path of a group slave looks for its master. The thread takes global_lock
@@ -357,10 +371,9 @@ lb_acquire ( linuxdvb_blindscan_t *lb, int fd, uint32_t ifl, uint32_t ifh,
  * another type has new elements, and one of them can have the address),
  * enabled, with an LNB and the network, and through Unicable or not as at
  * the start - the slices, and how the tuner is given back, were chosen for
- * that. It only tries: whoever stops the thread (cancel, then join) holds
- * global_lock. This is lb_satconf_lock(); lb_ele_lock() does the same for any
- * tuner reserved for the blindscan and its element. 0 with global_lock held,
- * -1 when cancelled, -2 when the element is gone or changed */
+ * that. This is lb_satconf_lock(); lb_ele_lock() does the same for any tuner
+ * reserved for the blindscan and its element. 0 with global_lock held, -1 when
+ * cancelled, -2 when the element is gone or changed */
 static int
 lb_ele_lock ( linuxdvb_blindscan_t *lb, linuxdvb_frontend_t *lfe,
               linuxdvb_satconf_ele_t *ele, const char *uuid )
@@ -369,11 +382,8 @@ lb_ele_lock ( linuxdvb_blindscan_t *lb, linuxdvb_frontend_t *lfe,
   mpegts_network_t *mn;
   char ubuf[UUID_HEX_SIZE];
 
-  while (tvh_mutex_trylock(&global_lock)) {
-    if (atomic_get(&lb->lb_cancel))
-      return -1;
-    tvh_safe_usleep(5000);
-  }
+  if (lb_global_lock(lb))
+    return -1;
   mn = mpegts_network_find(lb->lb_network);
   if (mn && lfe->lfe_satconf)
     TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link)
@@ -957,6 +967,28 @@ lb_live_tune ( linuxdvb_frontend_t *lfe, int own_path, lb_lk_t *k )
 }
 
 /*
+ * The second tuner leaves the RF input before the polarisation changes. The
+ * driver switches the LNB voltage only while a single tuner holds the input;
+ * with a second one it ignores the change without an error, and the spectrum
+ * would go on showing the old polarisation. It frees the reservation when the
+ * device is closed, once the thread of the frontend has gone to sleep, which
+ * is waited for here. The tuner joins the input again after the next sweep
+ * (lb_live_lock). 0, or -1 when cancelled.
+ */
+static int
+lb_live_leave ( linuxdvb_blindscan_t *lb, lb_lk_t *k )
+{
+  if (!k->reserved || !linuxdvb_frontend_rf_port(lb->lb_lk_lfe))
+    return 0;
+  if (lb_global_lock(lb))
+    return -1;
+  linuxdvb_frontend_rf_input_drop(lb->lb_lk_lfe);
+  tvh_mutex_unlock(&global_lock);
+  k->reserved = 0;
+  return lb_wait(lb, LB_LIVE_LEAVE_MS);
+}
+
+/*
  * The second tuner of a live view, once a sweep, right after it (the
  * thread, without global_lock: the tuner is reserved for the live view).
  * More often would tell nothing new: the stid135 driver takes the
@@ -1017,6 +1049,16 @@ lb_live_lock ( linuxdvb_blindscan_t *lb, const lb_win_t *w, int win_gen, int ver
   }
   htsmsg_add_u32(m, "freq", k->freq);
   htsmsg_add_u32(m, "sr", k->sr);
+  if (!k->error[0] && !k->reserved && lse == NULL && lfe->lfe_fe_fd <= 0) {
+    /* (it left the input for a change of the polarisation) */
+    if (lb_global_lock(lb)) {
+      htsmsg_destroy(m);
+      return NULL;
+    }
+    if (linuxdvb_frontend_rf_input_reopen(lfe))
+      snprintf(k->error, sizeof(k->error), "the device of the second tuner does not open");
+    tvh_mutex_unlock(&global_lock);
+  }
   if (!k->error[0] && !k->reserved && lse == NULL) {
     /* (a tuner without an RF input to choose - the slave tuner of the
      * live view's - listens to the cable as it is) */
@@ -1176,6 +1218,8 @@ lb_live_thread ( void *aux )
       break;
     }
     if (ngen != gen) {
+      if (npol != pol && lb_live_leave(lb, &lk))
+        goto end;
       freq = nfreq;
       span = nspan;
       pol = npol;
