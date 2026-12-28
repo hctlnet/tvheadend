@@ -78,17 +78,20 @@ void dvbbuffer_mux_scanned(struct mpegts_mux *mm, int flags);
    while a client streams, global_lock held */
 void dvbbuffer_subscription(struct th_subscription *s, int start);
 
-/* The size of a start from the ring, in one place. A live start that finds
- * no start point passes on the newest DVBBUFFER_START_BURST bytes at most:
- * of TS (tsstart.c) and of parsed packets (start.c, the other profiles); a
- * consumer's queue has to take that and what its reader has not taken
- * yet: DVBBUFFER_START_QUEUE. Without the live start (the profile option
- * off) the whole backlog comes: dvbbuffer_backlog_bytes(), buffer_sec of a
- * service at 25 Mbit/s. The HTTP streams size their queue by these
- * (webui.c) */
+/* The size of a start from the ring, in one place. All its data arrives within
+ * a few milliseconds, and the queue of a client has to hold it until the client
+ * can read it. At most, this is the whole backlog, which is calculated as
+ * buffer_sec at 25 Mbit/s: dvbbuffer_backlog_bytes(). This much arrives without
+ * the live start (if it is switched off in the profile). A live start passes on
+ * the data from its key frame on, which is not much less with a long GOP or a
+ * large start_lag_ms. Only if it does not find a key frame does it pass on no
+ * more than the newest DVBBUFFER_START_BURST bytes: of TS (tsstart.c) and of
+ * parsed packets (start.c, for the other profiles). dvbbuffer_queue_bytes() is
+ * the size that a queue needs in all these cases, including the live data that
+ * arrives before the client has read the burst. */
 #define DVBBUFFER_START_BURST (4u << 20)
-#define DVBBUFFER_START_QUEUE (DVBBUFFER_START_BURST + (2u << 20))
 size_t dvbbuffer_backlog_bytes(void);
+size_t dvbbuffer_queue_bytes(void);
 
 /* how long a start from the ring waits for its first key (monoclock): a
  * live start holds it that long at most, the descrambler keeps its queue

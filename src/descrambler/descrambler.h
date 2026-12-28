@@ -208,6 +208,7 @@ void descrambler_notify        ( th_descrambler_t *t,
                                  const char *protocol );
 int  descrambler_pass          ( struct service *t, struct elementary_stream *st,
                                  const uint8_t *tsb, int len );
+int  descrambler_ring_waits    ( struct service *t );
 int  descrambler_descramble    ( struct service *t,
                                  struct elementary_stream *st,
                                  const uint8_t *tsb, int len );

@@ -19,6 +19,7 @@
 
 #include <signal.h>
 #include <ctype.h>
+#include <poll.h>
 #include "tvheadend.h"
 #include "config.h"
 #include "input.h"
@@ -40,6 +41,8 @@
 #define RTP_TCP_BUFFER_SIZE (64*1024*1024)
 #define RTP_TCP_BUFFER_ROOM (2048)
 
+#define RTP_SEND_TIMEOUT 200   /* ms, how long RTP_PACKETS packets may take */
+
 typedef struct satip_rtp_table {
   TAILQ_ENTRY(satip_rtp_table) link;
   mpegts_psi_table_t tbl;
@@ -52,6 +55,7 @@ typedef struct satip_rtp_session {
   pthread_t tid;
   struct sockaddr_storage peer;
   struct sockaddr_storage peer2;
+  char peername[50];
   int port;
   th_subscription_t *subs;
   streaming_queue_t *sq;
@@ -60,6 +64,7 @@ typedef struct satip_rtp_session {
   int frontend;
   int source;
   int allow_data;
+  int closing;
   int disable_rtcp;
   dvb_mux_conf_t dmc;
   mpegts_apids_t pids;
@@ -71,6 +76,8 @@ typedef struct satip_rtp_session {
   uint32_t tcp_buffer_size;
   int um_packet;
   uint16_t seq;
+  int64_t lost_logged;
+  uint64_t lost;
   signal_status_t sig;
   int sig_lock;
   tvh_mutex_t lock;
@@ -166,11 +173,68 @@ satip_rtp_header(satip_rtp_session_t *rtp, struct iovec *v, uint32_t off)
   memset(data + off + 8, 0xa5, 4);
 }
 
+/*
+ * Send the collected packets. After a delay, a lot of data arrives at once and
+ * fills the send buffer. So wait until there is room again, but not too long,
+ * because the queue in front of this thread fills up in the meantime. Packets
+ * that cannot be sent are lost for the client, but the stream goes on: the
+ * cause may be temporary, and if the client has gone away, its session times
+ * out.
+ */
+static void
+satip_rtp_send_packets(satip_rtp_session_t *rtp, int packets)
+{
+  const int64_t limit = getmonoclock() + ms2mono(RTP_SEND_TIMEOUT);
+  struct pollfd pfd;
+  int r, sent = 0, failed = -1, lost = 0, err = 0;
+
+  while (sent < packets && !atomic_get(&rtp->closing)) {
+    r = udp_multisend_send(&rtp->um, rtp->fd_rtp, sent, packets - sent);
+    if (r > 0) {
+      sent += r;
+      continue;
+    }
+    if (r < 0 && errno == EINTR)
+      continue;
+    if (r == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (getmonoclock() >= limit) {
+        lost += packets - sent;
+        err = EAGAIN;
+        break;
+      }
+      pfd.fd = rtp->fd_rtp;
+      pfd.events = POLLOUT;
+      pfd.revents = 0;
+      poll(&pfd, 1, 10);
+      continue;
+    }
+    /* The error may belong to an earlier packet (ECONNREFUSED), so try this one
+     * again before giving it up. */
+    if (failed != sent) {
+      failed = sent;
+    } else {
+      sent++;
+      lost++;
+      err = errno;
+    }
+  }
+
+  if (lost) {
+    rtp->lost += lost;
+    if (rtp->lost_logged == 0 || rtp->lost_logged + sec2mono(10) < mclk()) {
+      rtp->lost_logged = mclk();
+      tvhwarn(LS_SATIPS, "%i: unable to send RTP packets to %s:%d, %"PRIu64" lost so far: %s",
+              rtp->frontend, rtp->peername, rtp->port, rtp->lost,
+              err == EAGAIN ? "the network is too slow" : strerror(err));
+    }
+  }
+}
+
 static int
 satip_rtp_send(satip_rtp_session_t *rtp)
 {
   struct iovec *v = rtp->um_iovec, *v2;
-  int packets, copy, len, r;
+  int packets, copy, len;
   if (v->iov_len == RTP_PAYLOAD) {
     packets = rtp->um_packet;
     v2 = v + packets;
@@ -179,24 +243,7 @@ satip_rtp_send(satip_rtp_session_t *rtp)
       packets++;
       copy = 0;
     }
-    while (1) {
-      r = udp_multisend_send(&rtp->um, rtp->fd_rtp, packets);
-      if (r < 0) {
-        if (errno == EINTR)
-          continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          tvh_usleep(100);
-          continue;
-        }
-        tvhtrace(LS_SATIPS, "rtp udp multisend failed (errno %d)", errno);
-        return r;
-      }
-      break;
-    }
-    if (r != packets) {
-      tvhtrace(LS_SATIPS, "rtp udp multisend failed (packets %d written %d)", packets, r);
-      return -1;
-    }
+    satip_rtp_send_packets(rtp, packets);
     if (copy)
       memcpy(v->iov_base, v2->iov_base, len = v2->iov_len);
     else
@@ -380,30 +427,34 @@ satip_rtp_thread(void *aux)
   streaming_message_t *sm;
   th_subscription_t *subs = rtp->subs;
   pktbuf_t *pb;
-  char peername[50];
-  int alive = 1, fatal = 0, r;
+  int alive = 1, fatal = 0, flushed = 0, r;
   int tcp = rtp->port == RTSP_TCP_DATA;
 
-  tcp_get_str_from_ip(&rtp->peer, peername, sizeof(peername));
-  tvhdebug(LS_SATIPS, "RTP streaming to %s:%d open", peername,
+  tvhdebug(LS_SATIPS, "RTP streaming to %s:%d open", rtp->peername,
            tcp ? ntohs(IP_PORT(rtp->peer)) : rtp->port);
 
   tvh_mutex_lock(&sq->sq_mutex);
   while (rtp->sq && !fatal) {
     sm = TAILQ_FIRST(&sq->sq_queue);
     if (sm == NULL) {
+      if (flushed) {
+        tvh_cond_wait(&sq->sq_cond, &sq->sq_mutex);
+        continue;
+      }
+      /* Send the collected packets. The input must not wait for that. */
+      tvh_mutex_unlock(&sq->sq_mutex);
       if (tcp) {
         r = satip_rtp_flush_tcp_data(rtp);
       } else {
         r = satip_rtp_send(rtp);
       }
-      if (r) {
+      flushed = 1;
+      if (r)
         fatal = 1;
-        continue;
-      }
-      tvh_cond_wait(&sq->sq_cond, &sq->sq_mutex);
+      tvh_mutex_lock(&sq->sq_mutex);
       continue;
     }
+    flushed = 0;
     streaming_queue_remove(sq, sm);
     tvh_mutex_unlock(&sq->sq_mutex);
 
@@ -453,7 +504,7 @@ satip_rtp_thread(void *aux)
   tvh_mutex_unlock(&sq->sq_mutex);
 
   tvhdebug(LS_SATIPS, "RTP streaming to %s:%d closed (%s request)%s",
-           peername,
+           rtp->peername,
            tcp ? ntohs(IP_PORT(rtp->peer)) : rtp->port,
            alive ? "remote" : "streaming",
            fatal ? " (fatal)" : "");
@@ -475,15 +526,15 @@ void *satip_rtp_queue(th_subscription_t *subs,
                       void *no_data_opaque)
 {
   satip_rtp_session_t *rtp = calloc(1, sizeof(*rtp));
-  size_t len;
   socklen_t socklen;
-  int dscp, payload;
+  int dscp, payload, len;
 
   if (rtp == NULL)
     return NULL;
 
   rtp->peer = *peer;
   rtp->peer2 = *peer;
+  tcp_get_str_from_ip(&rtp->peer, rtp->peername, sizeof(rtp->peername));
   if (port != RTSP_TCP_DATA)
     IP_PORT_SET(rtp->peer2, htons(port + 1));
   rtp->port = port;
@@ -514,11 +565,9 @@ void *satip_rtp_queue(th_subscription_t *subs,
     socklen = sizeof(len);
     if (getsockopt(fd_rtp, SOL_SOCKET, SO_SNDBUF, &len, &socklen) == 0) {
       rtp->tcp_buffer_size = len;
-      if (len - RTP_TCP_BUFFER_ROOM < rtp->tcp_payload) {
-        rtp->tcp_payload = len - RTP_TCP_BUFFER_ROOM;
-        rtp->tcp_payload -= rtp->tcp_payload % 188;
-        rtp->tcp_payload += 12 + 4;
-      }
+      len -= RTP_TCP_BUFFER_ROOM;
+      if (len < (int)rtp->tcp_payload)
+        rtp->tcp_payload = MAX(len - len % 188 + 12 + 4, RTP_TCP_MIN_PAYLOAD);
     }
   }
   rtp->frontend = frontend;
@@ -601,6 +650,7 @@ void satip_rtp_update_pmt_pids(void *_rtp, mpegts_apids_t *pmt_pids)
   for (tbl = TAILQ_FIRST(&rtp->pmt_tables); tbl; tbl = tbl_next){
     tbl_next = TAILQ_NEXT(tbl, link);
     if (tbl->remove_mark) {
+      dvb_table_parse_done(&tbl->tbl);
       TAILQ_REMOVE(&rtp->pmt_tables, tbl, link);
       free(tbl);
     }
@@ -617,6 +667,7 @@ void satip_rtp_close(void *_rtp)
 
   if (rtp == NULL)
     return;
+  atomic_set(&rtp->closing, 1);
   tvh_mutex_lock(&satip_rtp_lock);
   tvhtrace(LS_SATIPS, "rtp close %p", rtp);
   TAILQ_REMOVE(&satip_rtp_sessions, rtp, link);

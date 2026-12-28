@@ -767,31 +767,33 @@ udp_multisend_clean( udp_multisend_t *um )
 }
 
 int
-udp_multisend_send( udp_multisend_t *um, int fd, int packets )
+udp_multisend_send( udp_multisend_t *um, int fd, int first, int packets )
 {
   static char use_emul = 0;
+  struct mmsghdr *msg;
   int n, i;
-  if (um == NULL) {
+  if (um == NULL || first < 0 || first >= um->um_packets) {
     errno = EINVAL;
     return -1;
   }
-  if (packets > um->um_packets)
-    packets = um->um_packets;
+  if (packets > um->um_packets - first)
+    packets = um->um_packets - first;
+  msg = (struct mmsghdr *)um->um_msg + first;
   for (i = 0; i < packets; i++)
-    ((struct mmsghdr *)um->um_msg)[i].msg_len = um->um_iovec[i].iov_len;
+    msg[i].msg_len = um->um_iovec[first + i].iov_len;
   if (!use_emul) {
-    n = sendmmsg(fd, (struct mmsghdr *)um->um_msg, packets, MSG_DONTWAIT);
+    n = sendmmsg(fd, msg, packets, MSG_DONTWAIT);
   } else {
     n = -1;
     errno = ENOSYS;
   }
   if (n < 0 && errno == ENOSYS) {
     use_emul = 1;
-    n = sendmmsg_i(fd, (struct mmsghdr *)um->um_msg, packets, MSG_DONTWAIT);
+    n = sendmmsg_i(fd, msg, packets, MSG_DONTWAIT);
   }
   if (n > 0) {
     for (i = 0; i < n; i++)
-      um->um_iovec[i].iov_len = ((struct mmsghdr *)um->um_msg)[i].msg_len;
+      um->um_iovec[first + i].iov_len = msg[i].msg_len;
   }
   return n;
 }

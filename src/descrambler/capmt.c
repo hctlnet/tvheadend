@@ -1706,6 +1706,19 @@ show_connection(capmt_t *capmt, const char *what)
   }
 }
 
+/*
+ * Only capmt_conf_changed() may write to capmt_running, because the flag also
+ * tells whether there is a thread. The byte that comes through the pipe just
+ * wakes the thread up. It carries no meaning of its own, as it may be left
+ * over from an earlier change.
+ */
+static inline int
+capmt_stay_connected(capmt_t *capmt)
+{
+  return atomic_get(&capmt->capmt_running) &&
+         !atomic_get(&capmt->capmt_reconfigure);
+}
+
 #if ENABLE_LINUXDVB
 static void 
 handle_ca0(capmt_t *capmt)
@@ -1732,7 +1745,7 @@ handle_ca0(capmt_t *capmt)
 
   i = 0;
 
-  while (atomic_get(&capmt->capmt_running)) {
+  while (capmt_stay_connected(capmt)) {
 
     nfds = tvhpoll_wait(capmt->capmt_poll, ev, MAX_CA + 1, 500);
 
@@ -1743,13 +1756,8 @@ handle_ca0(capmt_t *capmt)
 
       if (ev[i].ptr == &capmt->capmt_pipe) {
         ret = read(capmt->capmt_pipe.rd, buf, 1);
-        if (ret == 1 && buf[0] == 'c') {
+        if (ret == 1 && buf[0] == 'c')
           capmt_flush_queue(capmt, 0);
-          continue;
-        }
-
-        tvhtrace(LS_CAPMT, "%s: thread received shutdown", capmt_name(capmt));
-        atomic_set(&capmt->capmt_running, 0);
         continue;
       }
 
@@ -1831,7 +1839,7 @@ handle_single(capmt_t *capmt)
   capmt_poll_add(capmt, capmt->capmt_pipe.rd, &capmt->capmt_pipe);
   capmt_poll_add(capmt, capmt->capmt_sock[0], capmt->capmt_sock);
 
-  while (atomic_get(&capmt->capmt_running)) {
+  while (capmt_stay_connected(capmt)) {
 
     nfds = tvhpoll_wait(capmt->capmt_poll, &ev, 1, 500);
 
@@ -1840,13 +1848,8 @@ handle_single(capmt_t *capmt)
 
     if (ev.ptr == &capmt->capmt_pipe) {
       ret = read(capmt->capmt_pipe.rd, buf, 1);
-      if (ret == 1 && buf[0] == 'c') {
+      if (ret == 1 && buf[0] == 'c')
         capmt_flush_queue(capmt, 0);
-        continue;
-      }
-      
-      tvhtrace(LS_CAPMT, "%s: thread received shutdown", capmt_name(capmt));
-      atomic_set(&capmt->capmt_running, 0);
       continue;
     }
     
@@ -2026,6 +2029,8 @@ capmt_thread(void *aux)
   while (atomic_get(&capmt->capmt_running)) {
     fatal = 0;
     tvh_mutex_lock(&capmt->capmt_mutex);
+    /* All settings made so far are taken into account from here on */
+    atomic_set(&capmt->capmt_reconfigure, 0);
     capmt_pid_flush(capmt);
     for (i = 0; i < MAX_CA; i++) {
       ca = &capmt->capmt_adapters[i];
@@ -2128,14 +2133,7 @@ capmt_thread(void *aux)
         close(capmt->capmt_adapters[i].ca_sock);
     }
 
-    if (atomic_get(&capmt->capmt_reconfigure)) {
-      atomic_set(&capmt->capmt_reconfigure, 0);
-      atomic_set(&capmt->capmt_running, 1);
-      tvh_mutex_unlock(&capmt->capmt_mutex);
-      continue;
-    }
-
-    if (!atomic_get(&capmt->capmt_running)) {
+    if (!capmt_stay_connected(capmt)) {
       tvh_mutex_unlock(&capmt->capmt_mutex);
       continue;
     }
@@ -2798,6 +2796,7 @@ capmt_free(caclient_t *cac)
           capmt_oscam_network(capmt) ? "IP address" : "sockfile",
           capmt->capmt_sockfile, capmt->capmt_port);
   capmt_flush_queue(capmt, 1);
+  tvh_pipe_close(&capmt->capmt_pipe);
   free(capmt->capmt_sockfile);
 }
 

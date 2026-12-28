@@ -78,9 +78,18 @@ Option     | Explanation
 profile    | (except /mux) Override streaming profile
 weight     | Override subscription weight
 qsize      | Override queue size in bytes (default value is 1500000 for channel/service, 10000000 for mux)
+variant    | (channels only) name of the regional variant to play, otherwise the default variant of the channel is used
 descramble | (/service only) do not descramble (if set to 0)
 emm        | (/service only) pass EMM to the stream (if set to 1)
 pids       | (/mux only) list of subscribed PIDs (comma separated)
+program    | (/mux only) service ID of a program. The PAT, SDT and EIT of the stream then contain only this program. The PIDs still have to be listed in *pids*.
+path       | (/mux only) for a satellite mux: *fixed* uses only a fixed dish, *rotor* uses only a dish that is moved by a rotor
+pcap       | (/mux only, administrators only) do not send the transport stream, but a capture file with the IP datagrams that a chain of stages unpacks from it, for example *mpe pid=102*
+secs       | (with *pcap* only) stop after this number of seconds (3600 at most)
+only       | (with *pcap* only) *multicast* leaves out the datagrams that are sent to a single host
+
+The options *profile*, *variant*, *pids*, *program* and *path* also work with
+/play. The address in the playlist contains them.
 
 ### /xmltv[/WHAT][/IDENTIFIER]
 

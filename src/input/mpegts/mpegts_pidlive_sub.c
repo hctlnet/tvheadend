@@ -1511,6 +1511,27 @@ plsub_via_run ( plsub_t *ss, mpegts_mux_t *mm )
   }
 }
 
+static void
+plsub_flags ( th_subscription_t *s, int flags )
+{
+  if (s)
+    s->ths_flags = (s->ths_flags & ~SUBSCRIPTION_NOMOVE) | (flags & SUBSCRIPTION_NOMOVE);
+}
+
+/* The view got or lost the permission to turn a dish: its running subscriptions
+ * follow, and later ones start with the new flags */
+void
+mpegts_pidlive_sub_flags ( mpegts_pidlive_sub_t *ss, int flags )
+{
+  int i;
+
+  lock_assert(&global_lock);
+  ss->ss_flags = flags;
+  plsub_flags(ss->ss_sub, flags);
+  for (i = 0; i < ss->ss_nvia; i++)
+    plsub_flags(ss->ss_via[i]->pv_sub, flags);
+}
+
 void
 mpegts_pidlive_sub_stop ( mpegts_pidlive_sub_t *ss )
 {

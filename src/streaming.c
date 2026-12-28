@@ -700,6 +700,64 @@ const char *signal2str(signal_state_t st)
   return r;
 }
 
+/**
+ * A client starts to wait. start is the minimum number of seconds for the first
+ * start (zero for the default), data the number of seconds without data in a
+ * running stream (zero for no limit).
+ */
+void
+streaming_wait_init(streaming_wait_t *sw, int start, int data)
+{
+  sw->sw_since = mclk();
+  sw->sw_started = 0;
+  sw->sw_start = sw->sw_grace = start > 0 ? start : 20;
+  sw->sw_data = data;
+}
+
+/**
+ * Adjust the wait to a message that the client has received
+ */
+void
+streaming_wait_update(streaming_wait_t *sw, streaming_message_t *sm)
+{
+  switch (sm->sm_type) {
+  case SMT_GRACE:
+    /* Wait a little longer than that: if this tuner does not receive anything
+     * either, the next one is tried. */
+    sw->sw_grace = sm->sm_code + 5;
+    if (!sw->sw_started)
+      sw->sw_grace = MAX(sw->sw_grace, sw->sw_start);
+    break;
+  case SMT_START:
+    sw->sw_started = 1;
+    sw->sw_grace = 0;
+    break;
+  case SMT_PACKET:
+  case SMT_MPEGTS:
+    if (!sw->sw_started || streaming_message_data_size(sm) == 0)
+      return;
+    sw->sw_grace = 0;
+    break;
+  default:
+    return;
+  }
+  sw->sw_since = mclk();
+}
+
+/**
+ * Returns zero as long as it makes sense to wait, otherwise the number of
+ * seconds that the client has waited.
+ */
+int
+streaming_wait_expired(const streaming_wait_t *sw)
+{
+  int secs = sw->sw_grace;
+
+  if (sw->sw_started)
+    secs = sw->sw_data > 0 ? MAX(sw->sw_data, sw->sw_grace) : 0;
+  return secs > 0 && mclk() - sw->sw_since > sec2mono(secs) ? secs : 0;
+}
+
 /*
  *
  */

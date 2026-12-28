@@ -496,6 +496,24 @@ streaming_pad_probe_type(streaming_pad_t *sp, streaming_message_type_t smt)
 
 const char *streaming_code2txt(int code);
 
+/**
+ * How long a client waits for the data of its stream. The profile limits the
+ * time without data, but a tuner needs some time until the stream starts. It
+ * tells us how long (SMT_GRACE), and so does another tuner that takes over
+ * later. If a dish has to move, this may be longer than the limit.
+ */
+typedef struct streaming_wait {
+  int64_t sw_since;     /* time of the last data, or when the tuner started */
+  int     sw_started;   /* the stream has started once */
+  int     sw_grace;     /* seconds allowed until the (next) start, 0 = running */
+  int     sw_start;     /* minimum of sw_grace for the first start */
+  int     sw_data;      /* seconds allowed without data in a running stream, 0 = no limit */
+} streaming_wait_t;
+
+void streaming_wait_init(streaming_wait_t *sw, int start, int data);
+void streaming_wait_update(streaming_wait_t *sw, streaming_message_t *sm);
+int streaming_wait_expired(const streaming_wait_t *sw);
+
 streaming_start_component_t *streaming_start_component_find_by_index(streaming_start_t *ss, int idx);
 
 void streaming_init(void);

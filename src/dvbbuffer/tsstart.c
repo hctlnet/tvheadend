@@ -17,7 +17,8 @@
  *     from their first PES with a PTS at or after it, the rest from the
  *     keyframe. (Teletext from before it would keep its PTS - seconds older
  *     than the PCR of the start - and come first: a player such as VLC then
- *     finds no PCR for seconds and runs on a clock of its own.)
+ *     finds no PCR for seconds and runs on a clock of its own.) If one of
+ *     them carries the PCR, only the PCR passes from the keyframe until then.
  *  Keyframes are found on the clear ES after the PES header (parameter sets
  *  + IDR/I slice, IRAP, I picture), the random access indicator otherwise.
  *  Without video (radio) the start is the newest audio PES.
@@ -31,10 +32,10 @@
 #include "streaming.h"
 #include "packet.h"
 
-#define TSS_MAXBYTES (24 << 20)     /* bytes: held at most this much (the backlog
-                                       of a clear service: a start point is looked
-                                       for in all of it; what is passed on without
-                                       one is DVBBUFFER_START_BURST at most) */
+#define TSS_MAXBYTES (24 << 20)     /* bytes: at most this much is held, always the
+                                       newest (the start point is near the end;
+                                       without one, DVBBUFFER_START_BURST at most
+                                       is passed on) */
 #define TSS_ES_SCAN     4096        /* ES bytes checked for a keyframe */
 #define TSS_CHUNK        100        /* TS packets per message passed on */
 #define TSS_RETRY     100000        /* us: waiting for a keyframe, the hold is
@@ -48,6 +49,7 @@
 enum { K_OTHER = 0, K_VIDEO, K_AUDIO, K_SUB, K_TTX };
 enum { V_UNKNOWN = 0, V_MPEG2, V_H264, V_HEVC };
 enum { RAP_NO = 0, RAP_YES, RAP_UNKNOWN };
+enum { TSS_DROP = 0, TSS_PASS, TSS_PCR };    /* what passes; TSS_PCR = only the PCR */
 
 typedef struct dvbbuffer_tsstart {
   streaming_target_t  ts_input;
@@ -69,7 +71,9 @@ typedef struct dvbbuffer_tsstart {
   int64_t             ts_ahead_at;  /* when that last grew */
   struct streaming_message_queue ts_q;
   size_t              ts_qbytes;
-  int                 ts_vpid, ts_vtype, ts_lead, ts_apid;
+  int                 ts_vpid, ts_vtype, ts_lead, ts_apid, ts_pcr;
+  int                 ts_pcr_cc;    /* continuity counter of the packets that
+                                       keep only their PCR, -1 = none yet */
   int                 ts_pmt;
   int                 ts_sid;       /* service id (for a PAT of our own) */
   int                 ts_tsid;      /* transport stream id (same), -1 unknown */
@@ -104,6 +108,12 @@ static int
 tss_rai(const uint8_t *p)
 {
   return (p[3] & 0x20) && p[4] > 0 && (p[5] & 0x40);
+}
+
+static int
+tss_has_pcr(const uint8_t *p)
+{
+  return (p[3] & 0x20) && p[4] >= 7 && p[4] <= 183 && (p[5] & 0x10);
 }
 
 /* PTS of the PES starting in this packet, -1 = none; *es = offset of the ES */
@@ -379,6 +389,26 @@ tss_out_add(tss_out_t *o, const uint8_t *p)
     tss_out_flush(o);
 }
 
+/* Passes on only the PCR of a packet: the adaptation field stays, and stuffing
+ * replaces the payload. The continuity counter only counts packets with a
+ * payload, so all of these packets get the same one. */
+static void
+tss_out_pcr(tss_out_t *o, const uint8_t *p)
+{
+  dvbbuffer_tsstart_t *ts = o->ts;
+  const int n = 5 + p[4];
+  uint8_t b[188];
+
+  if (ts->ts_pcr_cc < 0)
+    ts->ts_pcr_cc = (p[3] - 1) & 0x0f;
+  memcpy(b, p, n);
+  memset(b + n, 0xff, sizeof(b) - n);
+  b[1] &= ~0x40;                   /* no PES starts here */
+  b[3] = (p[3] & 0xc0) | 0x20 | ts->ts_pcr_cc;
+  b[4] = 183;
+  tss_out_add(o, b);
+}
+
 /*
  * A PAT of our own for the start point: a source without a ring has no PAT in
  * front of the start (the table packets of the first chunk pass the service
@@ -456,6 +486,24 @@ tss_flush(dvbbuffer_tsstart_t *ts, int deliver)
   ts->ts_qbytes = 0;
 }
 
+/* Drops the oldest held data until no more than max bytes are left. Returns the
+ * number of bytes that were dropped. */
+static size_t
+tss_drop_oldest(dvbbuffer_tsstart_t *ts, size_t max)
+{
+  streaming_message_t *sm;
+  size_t n, cut = 0;
+
+  while (ts->ts_qbytes > max && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
+    TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
+    n = pktbuf_len(sm->sm_data);
+    ts->ts_qbytes -= MIN(n, ts->ts_qbytes);
+    cut += n;
+    streaming_msg_free(sm);
+  }
+  return cut;
+}
+
 /* the hold is given up - no start point in it, or none to find: what is
  * passed on as it is, is the newest of it, and no more than a consumer's
  * queue takes. (All of it went on: up to 24 MiB at once into a queue of
@@ -464,16 +512,8 @@ tss_flush(dvbbuffer_tsstart_t *ts, int deliver)
 static void
 tss_pass_newest(dvbbuffer_tsstart_t *ts)
 {
-  streaming_message_t *sm;
-  size_t n, cut = 0;
+  const size_t cut = tss_drop_oldest(ts, DVBBUFFER_START_BURST);
 
-  while (ts->ts_qbytes > DVBBUFFER_START_BURST && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
-    TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
-    n = pktbuf_len(sm->sm_data);
-    ts->ts_qbytes -= MIN(n, ts->ts_qbytes);
-    cut += n;
-    streaming_msg_free(sm);
-  }
   if (cut)
     tvhdebug(LS_DVBBUFFER, "live start (TS): the oldest %zu kB of the hold left out, "
              "%zu kB passed", cut / 1024, ts->ts_qbytes / 1024);
@@ -569,40 +609,64 @@ tss_find_key(dvbbuffer_tsstart_t *ts, tss_pkts_t *pk, int64_t edge, int64_t *kpt
   return key;
 }
 
-/* the packet passes from the start on: audio, subtitles and teletext from
- * their first PES at the start, the rest from the key */
+/* A packet of an audio, subtitle or teletext PID after the key: the PID begins
+ * with its first PES that belongs to the start. Before that, only its PCR
+ * passes. */
 static int
-tss_passes(dvbbuffer_tsstart_t *ts, const uint8_t *p, int i, int key, int *ttx)
+tss_begins(dvbbuffer_tsstart_t *ts, const uint8_t *p)
 {
   int pid = tss_pid(p);
 
+  if (!tss_is_started(ts, pid)) {
+    if (!tss_starts(ts, p))
+      return pid == ts->ts_pcr && tss_has_pcr(p) ? TSS_PCR : TSS_DROP;
+    tss_set_started(ts, pid);
+  }
+  return TSS_PASS;
+}
+
+/* Decides what passes of the held packet i (TSS_*): audio, subtitles and
+ * teletext from their first PES that belongs to the start, everything else from
+ * the key on. */
+static int
+tss_passes(dvbbuffer_tsstart_t *ts, const uint8_t *p, int i, int key, int *ttx)
+{
+  int pid = tss_pid(p), pass;
+
   switch (ts->ts_kind[pid]) {
   case K_TTX:
-    if (!tss_is_started(ts, pid)) {
-      if (!tss_starts(ts, p))
-        return 0;
-      tss_set_started(ts, pid);
-    }
-    (*ttx)++;
-    return 1;
   case K_AUDIO:
   case K_SUB:
     if (pid == ts->ts_lead) {
       if (i < key)
-        return 0;
+        return TSS_DROP;
       tss_set_started(ts, pid);
-      return 1;
+      return TSS_PASS;
     }
-    if (!tss_is_started(ts, pid)) {
-      if (!tss_starts(ts, p))
-        return 0;
-      tss_set_started(ts, pid);
-    }
-    return 1;
+    pass = tss_begins(ts, p);
+    if (pass == TSS_PCR && i < key)
+      return TSS_DROP;
+    if (pass == TSS_PASS && ts->ts_kind[pid] == K_TTX)
+      (*ttx)++;
+    return pass;
   default:
     /* video, PCR, the rest; PAT/PMT before the start went first */
-    return i >= key;
+    return i >= key ? TSS_PASS : TSS_DROP;
   }
+}
+
+/* The continuity counter for the packets that keep only their PCR: the value
+ * before the first whole packet of the PID, if that one is already held; -1 =
+ * not known */
+static int
+tss_find_pcr_cc(dvbbuffer_tsstart_t *ts, const tss_pkts_t *pk)
+{
+  int i;
+
+  for (i = 0; i < pk->n; i++)
+    if (tss_pid(pk->p[i]) == ts->ts_pcr && tss_starts(ts, pk->p[i]))
+      return (pk->p[i][3] - 1) & 0x0f;
+  return -1;
 }
 
 /* PAT and PMT before the start, then what passes; the number passed, -1 =
@@ -613,7 +677,7 @@ tss_emit(dvbbuffer_tsstart_t *ts, tss_pkts_t *pk, int key, int *ttx, char *notes
   tss_out_t *o;
   uint8_t *done;
   size_t l = 0;
-  int i, pid, pat = -1, pmt = -1, sent;
+  int i, pid, pat = -1, pmt = -1, sent, pass;
 
   /* the last PAT and PMT section before it */
   for (i = 0; i < key; i++) {
@@ -646,9 +710,16 @@ tss_emit(dvbbuffer_tsstart_t *ts, tss_pkts_t *pk, int key, int *ttx, char *notes
   if (pmt < 0)
     tvh_strlcatf(notes, nsize, l, ", no PMT");
   tss_out_section(o, pk, pmt, ts->ts_pmt, done);
-  for (i = 0; i < pk->n; i++)
-    if (!done[i] && tss_passes(ts, pk->p[i], i, key, ttx))
+  ts->ts_pcr_cc = tss_find_pcr_cc(ts, pk);
+  for (i = 0; i < pk->n; i++) {
+    if (done[i])
+      continue;
+    pass = tss_passes(ts, pk->p[i], i, key, ttx);
+    if (pass == TSS_PASS)
       tss_out_add(o, pk->p[i]);
+    else if (pass == TSS_PCR)
+      tss_out_pcr(o, pk->p[i]);
+  }
   tss_out_flush(o);
   sent = o->sent;
   free(o);
@@ -709,24 +780,17 @@ tss_cut_live(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
   pktbuf_t *pb = sm->sm_data;
   const uint8_t *p, *q, *start, *end;
   tss_out_t *o = NULL;
-  int pid, k, pass;
+  int k, pass;
 
   start = pktbuf_ptr(pb);
   end = start + pktbuf_len(pb);
   for (p = start; p + 188 <= end; p += 188) {
-    pid = tss_pid(p);
-    k = ts->ts_kind[pid];
-    pass = 1;
-    if ((k == K_AUDIO || k == K_SUB || k == K_TTX) && !tss_is_started(ts, pid)) {
-      if (tss_starts(ts, p))
-        tss_set_started(ts, pid);
-      else
-        pass = 0;
-    }
+    k = ts->ts_kind[tss_pid(p)];
+    pass = k == K_AUDIO || k == K_SUB || k == K_TTX ? tss_begins(ts, p) : TSS_PASS;
     if (o == NULL) {
-      if (pass)
+      if (pass == TSS_PASS)
         continue;
-      /* the first packet dropped: from here on a copy of what passes */
+      /* the first packet that does not pass unchanged: copy from here on */
       if ((o = malloc(sizeof(*o))) == NULL) {
         streaming_target_deliver2(ts->ts_output, sm);
         return;
@@ -735,10 +799,11 @@ tss_cut_live(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
       o->n = o->sent = 0;
       for (q = start; q < p; q += 188)
         tss_out_add(o, q);
-      continue;
     }
-    if (pass)
+    if (pass == TSS_PASS)
       tss_out_add(o, p);
+    else if (pass == TSS_PCR)
+      tss_out_pcr(o, p);
   }
   if (o == NULL) {
     streaming_target_deliver2(ts->ts_output, sm);
@@ -845,6 +910,7 @@ tss_arm(dvbbuffer_tsstart_t *ts, const streaming_start_t *ss)
   ts->ts_cut = -1;
   ts->ts_vpid = ts->ts_lead = -1;
   ts->ts_vtype = V_UNKNOWN;
+  ts->ts_pcr = ts->ts_pcr_cc = -1;
   ts->ts_last = 0;
   ts->ts_lead_seen = 0;
   ts->ts_scr = 0;
@@ -855,6 +921,7 @@ tss_arm(dvbbuffer_tsstart_t *ts, const streaming_start_t *ss)
   if (!ts->ts_live || !ss->ss_dvbbuffer || !dvbbuffer_running || !dvbbuffer_conf.enabled)
     return;
   ts->ts_pmt = ss->ss_pmt_pid;
+  ts->ts_pcr = ss->ss_pcr_pid;
   ts->ts_sid = ss->ss_service_id;
   ts->ts_tsid = ss->ss_si.si_dvb_ids ? ss->ss_si.si_tsid : -1;
   for (i = 0; i < ss->ss_num_components; i++) {
@@ -916,11 +983,7 @@ tss_hold(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
       return;
     }
     /* (held meanwhile: no more than will be passed) */
-    while (ts->ts_qbytes > DVBBUFFER_START_BURST && (sm = TAILQ_FIRST(&ts->ts_q)) != NULL) {
-      TAILQ_REMOVE(&ts->ts_q, sm, sm_link);
-      ts->ts_qbytes -= MIN(pktbuf_len(sm->sm_data), ts->ts_qbytes);
-      streaming_msg_free(sm);
-    }
+    tss_drop_oldest(ts, DVBBUFFER_START_BURST);
     ts->ts_last = now;
     return;
   }
@@ -941,8 +1004,14 @@ tss_hold(dvbbuffer_tsstart_t *ts, streaming_message_t *sm)
   if (lead)
     ts->ts_lead_seen = 1;
   ts->ts_last = now;
+  if (!ts->ts_armed)
+    return;
+  /* The backlog may be larger than what is held here: many seconds of a service
+   * with a high bit rate. The start point is near the end, so the oldest part
+   * is dropped. */
+  tss_drop_oldest(ts, TSS_MAXBYTES);
   /* safety: something else than a backlog burst - pass it as it is */
-  if (ts->ts_armed && (now - ts->ts_first > dvbbuffer_hold_time() || ts->ts_qbytes > TSS_MAXBYTES)) {
+  if (now - ts->ts_first > dvbbuffer_hold_time()) {
     tvhdebug(LS_DVBBUFFER, "live start (TS): no start point after %"PRId64" ms in "
              "%zu kB, the newest passed as they are", (now - ts->ts_first) / 1000,
              ts->ts_qbytes / 1024);
@@ -1042,7 +1111,7 @@ dvbbuffer_ts_start_create(streaming_target_t *output, int live)
     return output;    /* no live start (the chain destroys only a filter) */
   ts->ts_output = output;
   ts->ts_live = live;
-  ts->ts_vpid = ts->ts_lead = -1;
+  ts->ts_vpid = ts->ts_lead = ts->ts_pcr = ts->ts_pcr_cc = -1;
   ts->ts_cut = -1;
   TAILQ_INIT(&ts->ts_q);
   streaming_target_init(&ts->ts_input, &tss_input_ops, ts, 0);

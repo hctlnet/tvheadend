@@ -388,21 +388,23 @@ http_stream_postop ( void *tcp_id )
 /**
  * HTTP stream loop
  *
- * Returns the reason the subscription could not start for (SM_CODE_*: no
- * tuner is free for it, ...) where nothing went to the client yet, else 0.
+ * Returns an HTTP status if the stream has not started, for example because no
+ * tuner is free. The client has not received anything in this case. Otherwise
+ * the result is zero.
  */
 static int
 http_stream_run(http_connection_t *hc, profile_chain_t *prch,
 		const char *name, th_subscription_t *s)
 {
   streaming_message_t *sm;
-  int run = 1, started = 0, nostart = 0;
+  int run = 1, started = 0, hung_up = 0;
   streaming_queue_t *sq = &prch->prch_sq;
   muxer_t *mux = prch->prch_muxer;
-  int ptimeout = 5, ptimeout_start = 0, grace = 20, r;
+  int timeout = 5, timeout_start = 0, secs, r;
   struct timeval tp;
   streaming_start_t *ss_copy;
-  int64_t lastpkt, mono;
+  streaming_wait_t wait;
+  int64_t mono;
 
   if(muxer_open_stream(mux, hc->hc_fd))
     run = 0;
@@ -414,24 +416,14 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
   if (config.dscp >= 0)
     socket_set_dscp(hc->hc_fd, config.dscp, NULL, 0);
 
-  lastpkt = mclk();
-
   if (prch->prch_pro) {
-    struct profile *pro = prch->prch_pro;
-
-    ptimeout = pro->pro_timeout;
-    ptimeout_start = pro->pro_timeout_start;
-    tvhdebug(LS_WEBUI, "Using timeouts from profile: %s", pro->pro_name);
-    tvhdebug(LS_WEBUI, "Packet timeout (from profile): %d secs", ptimeout);
-  } else {
-    tvhdebug(LS_WEBUI, "Packet timeout (default): %d secs", ptimeout);
+    timeout = prch->prch_pro->pro_timeout;
+    timeout_start = prch->prch_pro->pro_timeout_start;
+    tvhdebug(LS_WEBUI, "Using timeouts from profile: %s", prch->prch_pro->pro_name);
   }
-  if (ptimeout_start > 0) {
-    grace = ptimeout_start;
-    tvhdebug(LS_WEBUI, "Grace period (from profile): %d secs", grace);
-  } else {
-    tvhdebug(LS_WEBUI, "Grace period (default): %d secs", grace);
-  }
+  streaming_wait_init(&wait, timeout_start, timeout);
+  tvhdebug(LS_WEBUI, "Timeouts: %d secs for the start, %d secs without packets",
+           wait.sw_start, wait.sw_data);
 
   if (hc->hc_no_output) {
     tvh_mutex_lock(&sq->sq_mutex);
@@ -440,6 +432,11 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
   }
 
   while(!hc->hc_shutdown && run && tvheadend_is_running()) {
+    if ((secs = streaming_wait_expired(&wait)) > 0) {
+      tvhwarn(LS_WEBUI, "Stop streaming %s, timeout (%d secs) waiting for %s",
+              hc->hc_url_orig, secs, started ? "packets" : "the stream to start");
+      break;
+    }
     tvh_mutex_lock(&sq->sq_mutex);
     sm = TAILQ_FIRST(&sq->sq_queue);
     if(sm == NULL) {
@@ -450,12 +447,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
           /* Check socket status */
           if (tcp_socket_dead(hc->hc_fd)) {
             tvhdebug(LS_WEBUI,  "Stop streaming %s, client hung up", hc->hc_url_orig);
-            run = 0;
-          } else if (!started && mclk() - lastpkt > sec2mono(grace)) {
-            tvhwarn(LS_WEBUI, "Stop streaming %s, timeout (%d secs) waiting for data packets to start", hc->hc_url_orig, grace);
-            run = 0;
-          } else if (started && ptimeout > 0 && mclk() - lastpkt > sec2mono(ptimeout)) {
-            tvhwarn(LS_WEBUI, "Stop streaming %s, timeout (%d secs) waiting for data packets", hc->hc_url_orig, ptimeout);
+            hung_up = 1;
             run = 0;
           }
           break;
@@ -468,36 +460,28 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
     streaming_queue_remove(sq, sm);
     tvh_mutex_unlock(&sq->sq_mutex);
 
+    streaming_wait_update(&wait, sm);
+
     switch(sm->sm_type) {
     case SMT_MPEGTS:
     case SMT_PACKET:
       if(started) {
         pktbuf_t *pb;
-        int len;
         if (sm->sm_type == SMT_PACKET)
           pb = ((th_pkt_t*)sm->sm_data)->pkt_payload;
         else
           pb = sm->sm_data;
-        subscription_add_bytes_out(s, len = pktbuf_len(pb));
-        if (len > 0)
-          lastpkt = mclk();
+        subscription_add_bytes_out(s, pktbuf_len(pb));
         muxer_write_pkt(mux, sm->sm_type, sm->sm_data);
         sm->sm_data = NULL;
       }
       break;
 
     case SMT_GRACE:
-      if (sm->sm_code > grace) {
-        grace = sm->sm_code > 5 ? sm->sm_code : 5;
-        tvhdebug(LS_WEBUI, "Increased grace period to %d secs", grace);
-      } else {
-        tvhdebug(LS_WEBUI, "Ignored grace period change to %d secs", sm->sm_code);
-      }
+      tvhdebug(LS_WEBUI, "%s: a tuner needs up to %d secs", hc->hc_url_orig, sm->sm_code);
       break;
 
     case SMT_START:
-      grace = 10;
-      tvhdebug(LS_WEBUI, "New grace period: %d secs", grace);
       if(!started) {
         tvhdebug(LS_WEBUI, "%s streaming %s",
                  hc->hc_no_output ? "Probe" : "Start", hc->hc_url_orig);
@@ -523,9 +507,6 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
       } else if(muxer_reconfigure(mux, sm->sm_data) < 0) {
         tvhwarn(LS_WEBUI,  "Unable to reconfigure stream %s", hc->hc_url_orig);
       }
-      /* the packet timeout runs from the start of the stream: the tuning
-       * before it may take longer (another tuner after one with no input) */
-      lastpkt = mclk();
       break;
 
     case SMT_STOP:
@@ -544,10 +525,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
       if(tcp_socket_dead(hc->hc_fd)) {
         tvhdebug(LS_WEBUI,  "Stop streaming %s, client hung up",
                  hc->hc_url_orig);
-        run = 0;
-      } else if((!started && mclk() - lastpkt > sec2mono(grace)) ||
-                 (started && ptimeout > 0 && mclk() - lastpkt > sec2mono(ptimeout))) {
-        tvhwarn(LS_WEBUI,  "Stop streaming %s, timeout waiting for packets", hc->hc_url_orig);
+        hung_up = 1;
         run = 0;
       }
       break;
@@ -561,8 +539,6 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
     case SMT_NOSTART:
       tvhwarn(LS_WEBUI,  "Couldn't start streaming %s, %s",
               hc->hc_url_orig, streaming_code2txt(sm->sm_code));
-      if (!started)
-        nostart = sm->sm_code ?: SM_CODE_NO_FREE_ADAPTER;
       run = 0;
       break;
 
@@ -584,7 +560,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
 
   if(started)
     muxer_close(mux);
-  return nostart;
+  return started || hung_up ? 0 : HTTP_STATUS_SERVICE;
 }
 
 /*
@@ -1278,6 +1254,7 @@ enum {
   STREAM_ARG_PIDS,
   STREAM_ARG_PROGRAM,
   STREAM_ARG_PATH,
+  STREAM_ARG_VARIANT,
 };
 
 static const char * const http_stream_args[] = {
@@ -1285,6 +1262,7 @@ static const char * const http_stream_args[] = {
   [STREAM_ARG_PIDS]    = "pids",
   [STREAM_ARG_PROGRAM] = "program",
   [STREAM_ARG_PATH]    = "path",
+  [STREAM_ARG_VARIANT] = "variant",
 };
 
 /* the value of one of them (NULL: not given) */
@@ -1330,23 +1308,16 @@ http_stream_arg_qsize(http_connection_t *hc, size_t dflt)
 }
 
 /*
- * Instant zapping: a stream may start with a burst from the ring buffer
- * (the backlog of a warm mux) - the queue takes it instead of dropping data
- * silently. How big a start is, the buffer says: with the live start of
- * the profile the newest part of the backlog at most, without it all of it
+ * Instant zapping: a stream may start with a burst from the ring buffer, and
+ * the queue would drop what does not fit in. This is only a limit, no memory is
+ * allocated in advance.
  */
 static inline size_t
-http_stream_qsize(const profile_t *pro, size_t qsize)
+http_stream_qsize(size_t qsize)
 {
 #if ENABLE_DVBBUFFER
-  size_t need = DVBBUFFER_START_QUEUE;
-
-  if (dvbbuffer_mux_count() > 0) {
-    if (pro && !pro->pro_dvbbuffer_live)
-      need = MAX(need, dvbbuffer_backlog_bytes() + (DVBBUFFER_START_QUEUE - DVBBUFFER_START_BURST));
-    if (qsize < need)
-      qsize = need;
-  }
+  if (dvbbuffer_mux_count() > 0)
+    qsize = MAX(qsize, dvbbuffer_queue_bytes());
 #endif
   return qsize;
 }
@@ -1390,7 +1361,7 @@ http_stream_service(http_connection_t *hc, service_t *service, int weight)
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -1407,10 +1378,9 @@ http_stream_service(http_connection_t *hc, service_t *service, int weight)
     if(s) {
       name = tvh_strdupa(service->s_nicename);
       tvh_mutex_unlock(&global_lock);
-      http_stream_run(hc, &prch, name, s);
+      res = http_stream_run(hc, &prch, name, s);
       tvh_mutex_lock(&global_lock);
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
-      res = 0;
     }
   }
 
@@ -1499,7 +1469,7 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
     return HTTP_STATUS_NOT_ALLOWED;    
   }
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
@@ -1537,8 +1507,7 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
  * hangs up or, with secs, for so many seconds from the start of the stream
  * (a file that ends by itself: a browser keeps what it downloaded then).
  * A PID of datagrams may be silent for long: no packet is no reason to end.
- * Returns the reason the subscription could not start for (SM_CODE_*)
- * where nothing went to the client yet, else 0.
+ * The result is the same as that of http_stream_run().
  */
 static int
 http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
@@ -1548,13 +1517,15 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
   streaming_message_t *sm;
   struct timeval tp;
   sbuf_t out;
-  int run = 1, started = 0, grace = 20, nostart = 0;
-  int64_t since = mclk(), looked = since, now;
+  int run = 1, started = 0, hung_up = 0, wsecs;
+  int64_t since = 0, looked = mclk(), now;
+  streaming_wait_t wait;
 
   tp.tv_sec  = 5;
   tp.tv_usec = 0;
   setsockopt(hc->hc_fd, SOL_SOCKET, SO_SNDTIMEO, &tp, sizeof(tp));
   sbuf_init(&out);
+  streaming_wait_init(&wait, 0, 0);
 
   while (!hc->hc_shutdown && run && tvheadend_is_running()) {
     now = mclk();
@@ -1566,13 +1537,12 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
       looked = now;
       if (tcp_socket_dead(hc->hc_fd)) {
         tvhdebug(LS_WEBUI, "Stop the capture %s, client hung up", hc->hc_url_orig);
+        hung_up = 1;
         break;
       }
-      /* (some seconds more than a tuner is given: where the mux comes
-       * another way too, that one is tried then, with a time of its own) */
-      if (!started && now - since > sec2mono(grace + 5)) {
+      if ((wsecs = streaming_wait_expired(&wait)) > 0) {
         tvhwarn(LS_WEBUI, "Stop the capture %s, timeout (%d secs) waiting for the stream to start",
-                hc->hc_url_orig, grace);
+                hc->hc_url_orig, wsecs);
         break;
       }
     }
@@ -1586,19 +1556,13 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
     streaming_queue_remove(sq, sm);
     tvh_mutex_unlock(&sq->sq_mutex);
 
+    streaming_wait_update(&wait, sm);
+
     switch (sm->sm_type) {
     case SMT_MPEGTS:
       if (started)
         mpegts_pcap_packets(pc, pktbuf_ptr((pktbuf_t *)sm->sm_data),
                             pktbuf_len((pktbuf_t *)sm->sm_data), &out);
-      break;
-
-    case SMT_GRACE:
-      /* a tuner begins: the time it is given counts from now */
-      if (!started) {
-        grace = MAX(sm->sm_code, 5);
-        since = mclk();
-      }
       break;
 
     case SMT_START:
@@ -1624,8 +1588,6 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
     case SMT_NOSTART:
     case SMT_EXIT:
       tvhwarn(LS_WEBUI, "No capture %s, %s", hc->hc_url_orig, streaming_code2txt(sm->sm_code));
-      if (sm->sm_type == SMT_NOSTART && !started)
-        nostart = sm->sm_code ?: SM_CODE_NO_FREE_ADAPTER;
       run = 0;
       break;
 
@@ -1645,7 +1607,7 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
   sbuf_free(&out);
   tvhdebug(LS_WEBUI, "The capture %s gave %"PRIu64" packets", hc->hc_url_orig,
            mpegts_pcap_count(pc));
-  return nostart;
+  return started || hung_up ? 0 : HTTP_STATUS_SERVICE;
 }
 
 /*
@@ -1724,14 +1686,9 @@ http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const 
                                      NULL);
     if (s) {
       ms = (mpegts_service_t *)s->ths_service;
-      res = 0;
       if (ms->s_update_pids(ms, &pids) == 0) {
         tvh_mutex_unlock(&global_lock);
-        /* (a mux that could not be had - no tuner is free, or it runs
-         * through the other way than path asks for - is an answer, not a
-         * connection that just ends) */
-        if (http_stream_pcap_run(hc, &prch, s, pc, secs))
-          res = HTTP_STATUS_SERVICE;
+        res = http_stream_pcap_run(hc, &prch, s, pc, secs);
         tvh_mutex_lock(&global_lock);
       }
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
@@ -1855,12 +1812,9 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
     if (s) {
       name = tvh_strdupa(s->ths_title);
       ms = (mpegts_service_t *)s->ths_service;
-      res = 0;
       if (ms->s_update_pids(ms, &pids) == 0) {
         tvh_mutex_unlock(&global_lock);
-        /* (as for a capture: a mux that could not be had is an answer) */
-        if (http_stream_run(hc, &prch, name, s))
-          res = HTTP_STATUS_SERVICE;
+        res = http_stream_run(hc, &prch, name, s);
         tvh_mutex_lock(&global_lock);
       }
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
@@ -1901,12 +1855,12 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
   if((tcp_id = http_stream_preop(hc)) == NULL)
     return HTTP_STATUS_NOT_ALLOWED;
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
   hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
   profile_chain_init(&prch, pro, ch, 1);
-  profile_chain_set_variant(&prch, ch, http_arg_get(&hc->hc_req_args, "variant"));
+  profile_chain_set_variant(&prch, ch, http_stream_arg(hc, STREAM_ARG_VARIANT));
   if (!profile_chain_open(&prch, NULL, hints, 0, qsize)) {
 
     s = subscription_create_from_channel(&prch,
@@ -1919,10 +1873,9 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
     if(s) {
       name = tvh_strdupa(channel_get_name(ch, channel_blank_name));
       tvh_mutex_unlock(&global_lock);
-      http_stream_run(hc, &prch, name, s);
+      res = http_stream_run(hc, &prch, name, s);
       tvh_mutex_lock(&global_lock);
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
-      res = 0;
     }
   }
 
@@ -2001,12 +1954,12 @@ udp_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
     return HTTP_STATUS_NOT_ALLOWED;    
   }
 
-  qsize = http_stream_arg_qsize(hc, http_stream_qsize(pro, 1500000));
+  qsize = http_stream_arg_qsize(hc, http_stream_qsize(1500000));
 
  hints = muxer_hints_create(http_arg_get(&hc->hc_args, "User-Agent"));
 
   profile_chain_init(&ustream->us_prch, pro, ch, 1);
-  profile_chain_set_variant(&ustream->us_prch, ch, http_arg_get(&hc->hc_req_args, "variant"));
+  profile_chain_set_variant(&ustream->us_prch, ch, http_stream_arg(hc, STREAM_ARG_VARIANT));
   if (!profile_chain_open(&ustream->us_prch, NULL, hints, 0, qsize)) {
 
     s = subscription_create_from_channel(&ustream->us_prch, NULL, weight ?: 100, "UDP",
@@ -2183,9 +2136,10 @@ page_playlist_args(http_connection_t *hc, htsbuf_queue_t *hq)
 static int
 page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
 {
-  htsbuf_queue_t *hq = &hc->hc_reply;
+  htsbuf_queue_t *hq = &hc->hc_reply, url;
   char buf[80], hostpath[512];
   const char *title, *ticket, *image, *delim;
+  char *text;
 
   if ((title = http_arg_get(&hc->hc_req_args, "title")) == NULL)
     title = "TVHeadend Stream";
@@ -2197,9 +2151,12 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
      <track>\r\n\
        <title>");
   htsbuf_append_and_escape_xml(hq, title);
-  htsbuf_qprintf(hq, "</title>\r\n\
-       <location>%s/%s", hostpath, remain);
-  delim = page_playlist_args(hc, hq);
+  htsbuf_append_str(hq, "</title>\r\n\
+       <location>");
+  /* The separators of the arguments have to be escaped, too. */
+  htsbuf_queue_init(&url, 0);
+  htsbuf_qprintf(&url, "%s/%s", hostpath, remain);
+  delim = page_playlist_args(hc, &url);
   switch (urlauth) {
   case URLAUTH_TICKET:
     ticket = http_arg_get(&hc->hc_req_args, "ticket");
@@ -2209,8 +2166,8 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
       ticket = access_ticket_create(buf, hc->hc_access);
       tvh_mutex_unlock(&global_lock);
     }
-    htsbuf_qprintf(hq, "%sticket=", delim);
-    htsbuf_append_and_escape_url(hq, ticket);
+    htsbuf_qprintf(&url, "%sticket=", delim);
+    htsbuf_append_and_escape_url(&url, ticket);
     break;
   case URLAUTH_CODE:
     ticket = http_arg_get(&hc->hc_req_args, "auth");
@@ -2218,13 +2175,17 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
       if (hc->hc_access && !strempty(hc->hc_access->aa_auth))
         ticket = hc->hc_access->aa_auth;
     if (!strempty(ticket)) {
-      htsbuf_qprintf(hq, "%sauth=", delim);
-      htsbuf_append_and_escape_url(hq, ticket);
+      htsbuf_qprintf(&url, "%sauth=", delim);
+      htsbuf_append_and_escape_url(&url, ticket);
     }
     break;
   default:
     break;
   }
+  text = htsbuf_to_string(&url);
+  htsbuf_queue_flush(&url);
+  htsbuf_append_and_escape_xml(hq, text);
+  free(text);
   htsbuf_append_str(hq, "</location>\n");
   image = http_arg_get(&hc->hc_req_args, "image");
   if (image) {

@@ -99,7 +99,9 @@ void
 udp_multisend_clean( udp_multisend_t *um );
 void
 udp_multisend_free( udp_multisend_t *um );
+/* Send packets, beginning with the given one. The result is the number of
+ * packets that were sent, which may be less than requested, or -1. */
 int
-udp_multisend_send( udp_multisend_t *um, int fd, int packets );
+udp_multisend_send( udp_multisend_t *um, int fd, int first, int packets );
 
 #endif /* UDP_H_ */
