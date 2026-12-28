@@ -181,6 +181,12 @@ which has the fixes this work needed.
   and the C/N required by the most demanding one, which the mux tree shows
   next to the provider.
 
+- **LNB alignment:** measures how far off one reference carrier per band is
+  received, and corrects the local oscillator frequencies of that LNB for all
+  positions that use it (*LNB alignment* of a network in the mux tree).
+
+The live view also works through Unicable, with a window of up to 45 MHz.
+
 The blindscan and the live view also work with cards whose tuners have no
 selectable RF input (two tuners behind each connector, linked as master and
 slave), such as the TBS 6508. The time allowed for a blind tune and for a
@@ -188,6 +194,21 @@ spectrum can be set per tuner.
 
 Without the driver Tvheadend works as before. A build with its headers also
 runs on other drivers.
+
+Fixed dish and rotor
+--------------------
+
+An orbital position can be received through a fixed dish and through a dish
+with a rotor. Both satellite configurations then use the same network.
+
+- The fixed dish is preferred. Viewers and recordings use the rotor if the
+  fixed dish does not receive a transponder and the rotor is free. Background
+  work never moves the dish for this.
+- The scan result, the C/N and the quality of the data are kept for each dish
+  and shown in the mux tree. If the data through one dish keeps having errors,
+  the running clients move to the other one (*Bad data of a way* in the
+  general configuration).
+- Scans and blindscans can use the fixed dish, the rotor or both.
 
 Instant zapping
 ---------------
@@ -201,6 +222,15 @@ keyframe. An ECM prefetch over camd35 can keep the keys of chosen
 services ready. Keeping a mux warm never moves a dish.
 
 Settings: *Configuration → Stream → Instant Zapping*.
+
+Remote control for TVF
+----------------------
+
+The page `/remote/` turns a phone into a remote control for LG TVs that run
+[TVF](https://github.com/hctlnet/tvfrontend): power, volume, all keys, a
+channel list with the current and next programme, and the recordings. The
+page has its own sign-in with the accounts of Tvheadend. The TVs are set up
+and paired in *Configuration → Remote control*.
 
 Other changes
 -------------
