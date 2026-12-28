@@ -335,6 +335,13 @@ const configCaClientsGuard: RouteGuard = () => {
   return { name: 'config-general' }
 }
 
+/* Config / Remote Control: only with the server's remote module. */
+const configRemoteGuard: RouteGuard = () => {
+  const capabilities = useCapabilitiesStore()
+  if (capabilities.has('remote')) return true
+  return { name: 'config-general' }
+}
+
 /* ---------------------------------------------------------------- */
 /*   Children arrays                                                */
 /* ---------------------------------------------------------------- */
@@ -625,6 +632,8 @@ const routes: RouteRecordRaw[] = [
       },
       // prettier-ignore
       leaf('cas', 'config-cas', () => import('@/views/configuration/ConfigCasView.vue'), N_('CAs'), 'admin', configCaClientsGuard),
+      // prettier-ignore
+      leaf('remote', 'config-remote', () => import('@/views/configuration/ConfigRemoteView.vue'), N_('Remote Control'), 'admin', configRemoteGuard),
       {
         /*
          * Debugging is a layout — sub-tabs mirror ExtJS Classic

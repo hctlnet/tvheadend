@@ -348,7 +348,12 @@ SRCS-2 = \
 	src/api/api_language.c \
 	src/api/api_satip.c \
 	src/api/api_timeshift.c \
-	src/api/api_wizard.c
+	src/api/api_wizard.c \
+	src/remote/remote.c \
+	src/remote/remote_session.c \
+	src/remote/remote_ssap.c \
+	src/remote/remote_tv.c \
+	src/remote/remote_tvf.c
 
 SRCS-2 += \
         src/parsers/message.c \
@@ -718,6 +723,7 @@ ALL-$(CONFIG_VUE_CACHE)   += vue_cache_get
 # down (near make_webui).
 SRCS-${CONFIG_BUNDLE}     += bundle.c
 BUNDLES-yes               += src/webui/static
+BUNDLES-yes               += src/webui/static-remote
 BUNDLES-$(CONFIG_VUE_BUILD) += src/webui/static-vue/dist
 BUNDLES-$(CONFIG_VUE_CACHE) += src/webui/static-vue/dist
 BUNDLES-yes               += data/conf

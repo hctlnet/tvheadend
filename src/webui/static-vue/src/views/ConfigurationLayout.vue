@@ -40,6 +40,7 @@ import {
   Cast,
   HardDrive,
   Key,
+  Smartphone,
   Bug,
   type LucideIcon,
 } from 'lucide-vue-next'
@@ -86,6 +87,12 @@ const allTabs = computed<ConfigTab[]>(() => [
     icon: Key,
     requiredCapability: 'caclient',
     requiredLevel: capabilities.has('caclient_advanced') ? 'advanced' : 'expert',
+  },
+  {
+    to: '/configuration/remote',
+    label: t('Remote Control'),
+    icon: Smartphone,
+    requiredCapability: 'remote',
   },
   {
     to: '/configuration/debugging',
