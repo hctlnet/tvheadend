@@ -20,6 +20,9 @@
 #include "input.h"
 #include "input/mpegts/mpegts_dvb.h"
 #include "input/mpegts/mpegts_pidstats.h"
+#if ENABLE_LINUXDVB
+#include "input/mpegts/linuxdvb.h"
+#endif
 #if ENABLE_DECAP
 #include "input/mpegts/mpegts_decap.h"
 #endif
@@ -73,6 +76,24 @@ mm_cmp_idle ( mpegts_mux_t *a, mpegts_mux_t *b )
     r = l > 0 ? 1 : -1;
   }
   return r;
+}
+
+static int mpegts_network_scan_next_path ( const mpegts_mux_t *mm );
+
+/* a sub-mux whose transponder is tuned (it is scanned through the way that
+ * is tuned through) */
+static int
+mpegts_network_scan_top_tuned ( mpegts_mux_t *mm )
+{
+#if ENABLE_DECAP
+  if (!mpegts_mux_is_submux(mm))
+    return 0;
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  return mm && mm->mm_active != NULL;
+#else
+  return 0;
+#endif
 }
 
 static void
@@ -215,10 +236,58 @@ mpegts_network_scan_may_join ( mpegts_mux_t *mm )
   return join;
 }
 
+/* the ways the network of a mux is received through now (1 << MM_PATH_*) */
+static int
+mpegts_network_scan_ways ( const mpegts_mux_t *mm )
+{
+#if ENABLE_LINUXDVB
+  return linuxdvb_path_of_network(mm->mm_network);
+#else
+  return 0;
+#endif
+}
+
+/* The result of a mux both a fixed dish and a rotor reach, after a scan
+ * with result: the better one of its ways (one it is received through is
+ * enough for it to be there) */
+static int
+mpegts_network_scan_ways_result ( const mpegts_mux_t *mm, int result )
+{
+  static const int8_t ranks[] = { [MM_SCAN_OK] = 3, [MM_SCAN_PARTIAL] = 2, [MM_SCAN_FAIL] = 1,
+                                  [MM_SCAN_IGNORE] = 0 };
+  int ways = mpegts_network_scan_ways(mm), p, r;
+
+  if (ways == ((1 << MM_PATH_FIXED) | (1 << MM_PATH_ROTOR)))
+    for (p = MM_PATH_FIXED; p < MM_PATHS; p++) {
+      r = mm->mm_path[p].result;
+      if (r >= 0 && r < ARRAY_SIZE(ranks) && ranks[r] > ranks[result])
+        result = r;
+    }
+  return result;
+}
+
+/* A user scan of ways, one of which is gone meanwhile (its tuner or its
+ * satconf element was switched off): the other stays; 1: none is left, the
+ * scan has nothing to tell */
+static int
+mpegts_network_scan_drop_ways ( mpegts_mux_t *mm )
+{
+  int gone = mm->mm_scan_paths & ~mpegts_network_scan_ways(mm);
+
+  if (gone == 0)
+    return 0;
+  mm->mm_scan_paths &= ~gone;
+  tvhinfo(LS_MPEGTS, "%s - no tuner has the %s any more: %s", mm->mm_nicename,
+          gone == (1 << MM_PATH_FIXED) ? "fixed dish" :
+          gone == (1 << MM_PATH_ROTOR) ? "rotor" : "ways of the scan",
+          mm->mm_scan_paths ? "the scan takes the other way only" : "its scan ends");
+  return mm->mm_scan_paths == 0;
+}
+
 static int
 mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
 {
-  int r, state = mm->mm_scan_state;
+  int r, state = mm->mm_scan_state, path;
 
   assert(state == MM_SCAN_STATE_PEND ||
          state == MM_SCAN_STATE_IPEND ||
@@ -259,6 +328,33 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   }
 #endif
 
+  /* a scan through one way does not join the mux tuned through the other
+   * one: it takes it over from lighter work (a mux kept warm or recently
+   * used, an EPG grab), else it waits for it to be let go */
+  if (mpegts_network_scan_drop_ways(mm)) {
+    mpegts_network_scan_mux_cancel(mm, 0);
+    return 0;
+  }
+  path = mpegts_network_scan_next_path(mm);
+#if ENABLE_LINUXDVB
+  /* (a scan that asks for no way, at a position both reach: by where the
+   * dish stands - the rotor when it is there, else the fixed dish; a mux
+   * tuned already is joined as it is, a sub-mux whose transponder is tuned
+   * too) */
+  if (path == MM_PATH_NONE && mm->mm_active == NULL && !mpegts_network_scan_top_tuned(mm))
+    path = linuxdvb_path_scan(mm);
+#endif
+  if (mm->mm_active && path != MM_PATH_NONE && mm->mm_active->mmi_input->mi_get_path &&
+      mm->mm_active->mmi_input->mi_get_path(mm->mm_active->mmi_input, mm) != path) {
+    if (!mpegts_network_scan_may_join(mm)) {
+      tvhtrace(LS_MPEGTS, "%s - scan waits, the mux is tuned through the other way", mm->mm_nicename);
+      return 0;
+    }
+    tvhdebug(LS_MPEGTS, "%s - tuned through the other way for lighter work only: the scan "
+             "takes it over", mm->mm_nicename);
+    mm->mm_stop(mm, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
+  }
+
   /* Don't try to subscribe already tuned muxes - but one that only work of
    * less weight than the scan holds (an EPG grab, a keep): the scan joins it
    * at once instead of waiting until it is let go */
@@ -280,6 +376,7 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   if (!mm->mm_active && !mpegts_submux_isi_reachable(mm)) {
     tvhinfo(LS_MPEGTS, "%s - scan failed: no tuner gives BBFrames or picks an input stream",
             mm->mm_nicename);
+    mm->mm_scan_paths = 0;
     goto failed;
   }
 #endif
@@ -287,6 +384,8 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   /* Attempt to tune */
   r = mpegts_mux_subscribe(mm, NULL, "scan", mm->mm_scan_weight,
                            mm->mm_scan_flags |
+                           (path == MM_PATH_FIXED ? SUBSCRIPTION_PATH_FIXED :
+                            path == MM_PATH_ROTOR ? SUBSCRIPTION_PATH_ROTOR : 0) |
                            SUBSCRIPTION_ONESHOT |
                            SUBSCRIPTION_TABLES);
 
@@ -299,10 +398,11 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   assert(state == MM_SCAN_STATE_PEND ||
          state == MM_SCAN_STATE_IPEND);
 
-  /* No tuners at all - stop */
+  /* No tuners at all - stop (none for the way of this mux: the others of
+   * the queue may take another one) */
   if (r == SM_CODE_NO_ADAPTERS) {
     tvhtrace(LS_MPEGTS, "%s - scan waits (%s)", mm->mm_nicename, streaming_code2txt(r));
-    return -1;
+    return path == MM_PATH_NONE ? -1 : 0;
   }
   /* No free tuner for this mux: it waits, the queue goes on - what is free
    * depends on the mux (tuners that share an RF input take only what is of
@@ -322,14 +422,18 @@ mpegts_network_scan_do_mux ( mpegts_mux_queue_t *q, mpegts_mux_t *mm )
   /* (why, at the mux: the input may have told more) */
   tvhinfo(LS_MPEGTS, "%s - scan failed: %s", mm->mm_nicename, streaming_code2txt(r));
 
+  /* (a user scan of ways: it could not start through this one) */
+  mm->mm_scan_paths &= ~(1 << path);
+
   /* Failed */
 #if ENABLE_DECAP
 failed:
 #endif
   /* (out of the queue of its state, which q may not be any more) */
   mpegts_network_scan_queue_del0(mm);
-  if (mm->mm_scan_result != MM_SCAN_FAIL) {
-    mm->mm_scan_result = MM_SCAN_FAIL;
+  r = mpegts_network_scan_ways_result(mm, MM_SCAN_FAIL);
+  if (mm->mm_scan_result != r) {
+    mm->mm_scan_result = r;
     idnode_changed(&mm->mm_id);
   }
 #if ENABLE_MPEGTS_DVB
@@ -341,6 +445,7 @@ failed:
   /* (a blind tune that could not start: it failed - else its flags stayed,
    * a new mux stayed, the next blind tune of the carrier was refused) */
   mpegts_network_scan_blind_end(mm, MM_SCAN_FAIL);
+  mpegts_network_scan_next_way(mm);
   return 0;
 }
 
@@ -433,6 +538,57 @@ mpegts_mux_scan_signal
     mm->mm_scan_rx.snr_sum += snr;
     mm->mm_scan_rx.snr_n++;
   }
+}
+
+#if ENABLE_MPEGTS_DVB
+/* whether this is the scan of a blind tune that moved the mux to another
+ * frequency and has not locked there (dvb_mux_blind_moved) */
+static int
+mpegts_network_scan_blind_moved ( mpegts_mux_t *mm )
+{
+  return idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
+         dvb_mux_blind_moved((dvb_mux_t *)mm);
+}
+#endif
+
+/* The result of a scan (mm_scan_result, mm_scan_snr set) is that of the way
+ * it was received through, too (none: nothing of a way) - and the mux keeps
+ * the better one of its ways */
+void
+mpegts_mux_scan_path_result ( mpegts_mux_t *mm, int result )
+{
+  int p = mm->mm_scan_rx.path;
+
+  if (p <= MM_PATH_NONE || p >= MM_PATHS)
+    return;
+#if ENABLE_MPEGTS_DVB
+  /* (such a scan says nothing about the way to the mux at its old
+   * frequency, so no result is kept; for a user scan of both ways this way
+   * is done all the same) */
+  if (mpegts_network_scan_blind_moved(mm)) {
+    mm->mm_scan_paths &= ~(1 << p);
+    return;
+  }
+  dvb_mux_ways_check(mm);
+#endif
+  mm->mm_path[p].result = result;
+  mm->mm_path[p].snr = mm->mm_scan_snr;
+  mm->mm_path[p].snr_scale = mm->mm_scan_snr_scale;
+  mm->mm_path[p].tried = mm->mm_scan_tried;
+  /* (a user scan of ways: this one is done) */
+  mm->mm_scan_paths &= ~(1 << p);
+  mm->mm_scan_result = mpegts_network_scan_ways_result(mm, result);
+}
+
+/* A user scan of ways goes on through the next one, once the scan through
+ * one ended with a result - its own, or that of the probe it left it to */
+void
+mpegts_network_scan_next_way ( mpegts_mux_t *mm )
+{
+  if (mm->mm_scan_paths == 0 || mm->mm_scan_state != MM_SCAN_STATE_IDLE)
+    return;
+  mm->mm_scan_flags = 0;
+  mpegts_network_scan_queue_add(mm, SUBSCRIPTION_PRIO_SCAN_USER, SUBSCRIPTION_USERSCAN, 10);
 }
 
 /* The scan is over: the means. Nothing was told: nothing is known of how
@@ -711,7 +867,9 @@ mpegts_network_scan_blind_probed ( mpegts_mux_t *mm, int found )
   /* what the probe made of it (probe_result()): a mux without tables in
    * which it found something is readable */
   if (found >= 0)
-    result = mm->mm_scan_result;
+    /* (of the way the carrier was tuned through, not of the better one) */
+    result = mm->mm_scan_rx.path > MM_PATH_NONE && mm->mm_scan_rx.path < MM_PATHS ?
+             mm->mm_path[mm->mm_scan_rx.path].result : mm->mm_scan_result;
   if (result != MM_SCAN_OK && result != MM_SCAN_PARTIAL)
     result = MM_SCAN_FAIL;
   dvb_mux_blindscan_done(lm, result, mpegts_network_scan_pidstats_end(mm, 1), 0);
@@ -735,6 +893,10 @@ void
 mpegts_network_scan_mux_failed ( mpegts_mux_t *mm )
 {
 #if ENABLE_MPEGTS_DVB
+  /* (a blind tune at another frequency than the mux had does not count
+   * against the parameters of the mux) */
+  if (mpegts_network_scan_blind_moved(mm))
+    return;
   if (dvb_mux_own_tune(mm) && idnode_is_instance(&mm->mm_id, &dvb_mux_class) &&
       mm->mm_scan_rx.told && !mm->mm_scan_rx.locked)
     dvb_mux_tuning_failed((dvb_mux_t *)mm);
@@ -748,6 +910,7 @@ mpegts_network_scan_mux_done0
 {
   mpegts_network_t *mn = mm->mm_network;
   mpegts_mux_scan_state_t state = mm->mm_scan_state;
+  int next_path = mpegts_network_scan_next_path(mm);
 
 #if ENABLE_DECAP
   /* what the stages find in it counts too */
@@ -758,6 +921,15 @@ mpegts_network_scan_mux_done0
    * goes on with the mux tuned anew (mpegts_network_scan_parent_first) */
   if (result != MM_SCAN_NONE || mm->mm_probe_scan_fail)
     mm->mm_scan_ended = mclk();
+
+#if ENABLE_MPEGTS_DVB
+  /* a blind tune that moved the mux to another frequency found nothing
+   * there, and the mux returns to its old frequency (dvb_mux_blindscan_done
+   * below). What this scan received does not belong to the mux at that
+   * frequency, so none of it goes to its way or counts against its tuning */
+  if (result == MM_SCAN_FAIL && mpegts_network_scan_blind_moved(mm))
+    memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
+#endif
 
   /* a tune asked for from a blindscan: its result goes back to it */
   mpegts_network_scan_blind_done(mm, result);
@@ -804,7 +976,14 @@ mpegts_network_scan_mux_done0
     mm->mm_scan_tried = gclk();
     if (state == MM_SCAN_STATE_ACTIVE)
       mpegts_mux_scan_signal_done(mm);
-    mm->mm_scan_result = result;
+    mm->mm_scan_result = mpegts_network_scan_ways_result(mm, result);
+    /* ... and of the way it was received through (a scan that did not
+     * start through one tells nothing of a way) */
+    if (state == MM_SCAN_STATE_ACTIVE)
+      mpegts_mux_scan_path_result(mm, result);
+    /* a user scan of ways: the one it could not start through is done too */
+    if (!(state == MM_SCAN_STATE_ACTIVE && mm->mm_scan_rx.path > MM_PATH_NONE))
+      mm->mm_scan_paths &= ~(1 << next_path);
     idnode_changed(&mm->mm_id);
 #if ENABLE_MPEGTS_DVB
     /* (a transponder of a neighbouring satellite?) */
@@ -819,9 +998,19 @@ mpegts_network_scan_mux_done0
 #endif
   }
 
-  /* Re-enable? */
-  if (weight > 0)
+  /* Re-enable? (a user scan of ways goes before an idle scan) */
+  if (weight > 0 && !(weight == SUBSCRIPTION_PRIO_SCAN_IDLE && result != MM_SCAN_NONE &&
+                      mm->mm_scan_paths))
     mpegts_network_scan_queue_add(mm, weight, mm->mm_scan_flags, 10);
+  /* ... or through the next way of a user scan of ways (the rotor after
+   * the fixed dish) */
+  else if (result != MM_SCAN_NONE)
+    mpegts_network_scan_next_way(mm);
+  /* (a scan that ended with a result and has no way left: none; one that
+   * was interrupted keeps its ways for when it is queued again - a tune
+   * anew for the frames of the mux, say) */
+  if (result != MM_SCAN_NONE && mm->mm_scan_state == MM_SCAN_STATE_IDLE)
+    mm->mm_scan_paths = 0;
 
 #if ENABLE_MPEGTS_DVB
   /* a blind tune whose scan was stopped for good - not queued again, no
@@ -902,6 +1091,9 @@ mpegts_network_scan_mux_start ( mpegts_mux_t *mm, int probe )
   mm->mm_scan_state = MM_SCAN_STATE_ACTIVE;
   mm->mm_scan_init  = 0;
   memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
+  /* (the way it is received through: the result is that way's too) */
+  if (mm->mm_active && mm->mm_active->mmi_input->mi_get_path)
+    mm->mm_scan_rx.path = mm->mm_active->mmi_input->mi_get_path(mm->mm_active->mmi_input, mm);
   TAILQ_INSERT_TAIL(&mn->mn_scan_active, mm, mm_scan_link);
   mm->mm_probe_scan_fail = 0;
   mm->mm_probe_fresh = 0;
@@ -918,6 +1110,15 @@ mpegts_network_scan_mux_start ( mpegts_mux_t *mm, int probe )
 #endif
   /* what the PIDs of a blindscan tune carry */
   mpegts_network_scan_pidstats_start(mm);
+}
+
+/* the way a scan of the mux goes through next (a user scan of the ways in
+ * mm_scan_paths: the fixed dish first), MM_PATH_NONE any */
+static int
+mpegts_network_scan_next_path ( const mpegts_mux_t *mm )
+{
+  return (mm->mm_scan_paths & (1 << MM_PATH_FIXED)) ? MM_PATH_FIXED :
+         (mm->mm_scan_paths & (1 << MM_PATH_ROTOR)) ? MM_PATH_ROTOR : MM_PATH_NONE;
 }
 
 /* Mux has been started */

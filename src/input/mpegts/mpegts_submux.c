@@ -57,7 +57,8 @@
  * (those of the client that weighs most) */
 #define SUBMUX_CLIENT_FLAGS \
   (SUBSCRIPTION_STREAMING | SUBSCRIPTION_EPG | SUBSCRIPTION_INITSCAN | \
-   SUBSCRIPTION_IDLESCAN | SUBSCRIPTION_USERSCAN)
+   SUBSCRIPTION_IDLESCAN | SUBSCRIPTION_USERSCAN | \
+   SUBSCRIPTION_PATH_FIXED | SUBSCRIPTION_PATH_ROTOR)
 /* ... and SUBSCRIPTION_NOMOVE while every client has it: a sub-mux is
  * never tuned itself, the tuner of its parent moves the dish. An EPG grab
  * of a sub-mux moves it no more than one of a mux at the top; a viewer of
@@ -1016,15 +1017,13 @@ mpegts_submux_chain_new ( mpegts_mux_t *sub )
  * character set, a SID filter) or to the mux itself (the name the mux it is
  * in gives it). An input stream of a transponder has its stream id in its
  * tuning, for a tuner that picks the stream itself. (All the parent saves
- * is taken but this list: a field a mux gets later goes into new sub-muxes
- * unless it is named here) */
+ * is taken but what was measured of it - PO_STATE - and this list: a
+ * setting a mux gets later goes into new sub-muxes unless it is named here) */
 mpegts_mux_t *
 mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *label )
 {
   static const char *const drop[] = {
-    "parent", "parent_service", "chain", "label", "sub_given", "frames", "scan_result",
-    "scan_first", "scan_last", "scan_tried", "scan_lock", "scan_signal",
-    "scan_signal_scale", "scan_snr", "scan_snr_scale", "uuid", "name", "created",
+    "parent", "parent_service", "chain", "label", "sub_given", "frames", "uuid", "name", "created",
     "network", "network_uuid",
     "pnetwork_name", "num_svc", "num_chn", "onid", "sdt_onid", "tsid", "cridauth",
     "epg_module_id", "charset", "sid_filter", "sdr_window",
@@ -1039,14 +1038,12 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
     "iptv_satip_dvbs_freq", "iptv_buffer_limit", "iptv_send_reports", "iptv_atsc",
     "dvb_satip_dvbc_freq", "dvb_satip_dvbt_freq", "dvb_satip_dvbs_freq",
     /* nor whether the parent is on (a new sub-mux is), the settings of the
-     * TS of the parent, its fast zap settings and the tuning a lock of the
-     * parent confirmed */
+     * TS of the parent and its fast zap settings */
     "enabled", "tsid_zero", "pmt_06_ac3", "eit_tsid_nocheck", "prebuffer",
-    "ecm_prefetch", "tuning_ok", "tuning_ok_key", "tuning_ok_src",
-    "tuning_failed_first", "tuning_failed",
-    /* the MODCODs seen are those of the parent's carrier */
-    "modcods_seen",
+    "ecm_prefetch",
   };
+  const idclass_t *ic;
+  const property_t *p;
   mpegts_network_t *mn = parent->mm_network;
   mpegts_mux_t *sub;
   htsmsg_t *conf;
@@ -1060,6 +1057,10 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
   idnode_save(&parent->mm_id, conf);
   for (i = 0; i < ARRAY_SIZE(drop); i++)
     htsmsg_delete_field(conf, drop[i]);
+  for (ic = parent->mm_id.in_class; ic; ic = ic->ic_super)
+    for (p = ic->ic_properties; p && p->id; p++)
+      if (p->opts & PO_STATE)
+        htsmsg_delete_field(conf, p->id);
   htsmsg_add_str(conf, "parent", idnode_uuid_as_str(&parent->mm_id, ubuf));
   htsmsg_add_str(conf, "chain", chain);
   if (label)
@@ -1202,11 +1203,16 @@ mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int delay 
       if (n++ == 0)
         tvhdebug(LS_DECAP, "%s - no tuner hears it as BBFrames: its input streams are scanned",
                  mm->mm_nicename);
+      /* (a user scan of ways: the streams go through them) */
+      if (mm->mm_scan_paths && sub->mm_scan_state != MM_SCAN_STATE_ACTIVE)
+        sub->mm_scan_paths = mm->mm_scan_paths;
       mpegts_network_scan_queue_add(sub, weight, flags, delay);
     }
-  /* (what they told so far) */
-  if (n > 0)
+  /* (what they told so far; the ways are the streams' now) */
+  if (n > 0) {
+    mm->mm_scan_paths = 0;
     mpegts_submux_streams_result(mm);
+  }
   return n > 0;
 }
 
@@ -1919,6 +1925,23 @@ const idclass_t mpegts_submux_input_class =
   }
 };
 
+/* A sub-mux runs on the tune of its transponder. A subscription that asks
+ * for a way does not join it while the transponder is tuned through the
+ * other one (mi_join_ok: -1), as it would not join the transponder */
+static int
+submux_input_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
+{
+  mpegts_mux_t *top = mm, *parent;
+  mpegts_input_t *ti;
+
+  while (mpegts_mux_is_submux(top) && (parent = mpegts_submux_parent(top)) != NULL)
+    top = parent;
+  if (top == mm || top->mm_active == NULL || (ti = top->mm_active->mmi_input) == NULL ||
+      ti->mi_join_ok == NULL)
+    return 1;
+  return ti->mi_join_ok(ti, top, flags, weight) < 0 ? -1 : 1;
+}
+
 static int
 submux_input_is_enabled ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
@@ -1928,6 +1951,11 @@ submux_input_is_enabled ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int w
     return MI_IS_ENABLED_OK;
   if (!mpegts_mux_is_submux(mm))
     return MI_IS_ENABLED_NEVER;
+  /* (the way asked for is not the one its transponder is tuned through:
+   * not now - but where that tune ends for the subscription) */
+  if (weight >= 0 && submux_input_join_ok(mi, mm, flags, weight) < 0 &&
+      !mpegts_mux_tune_lighter(mm, weight))
+    return MI_IS_ENABLED_RETRY;
   /* an input stream comes out of the BBFrames of its transponder, not out of
    * one tuned for its TS (only a tuner takes the stream then, directly) */
   if (mpegts_submux_isi(mm) >= 0) {
@@ -2220,6 +2248,7 @@ mpegts_submux_init ( void )
     return;
   mi->mi_enabled      = 1;
   mi->mi_is_enabled   = submux_input_is_enabled;
+  mi->mi_join_ok      = submux_input_join_ok;
   mi->mi_get_weight   = submux_input_get_weight;
   mi->mi_get_priority = submux_input_get_priority;
   mi->mi_warm_mux     = submux_input_warm_mux;

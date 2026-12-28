@@ -1272,7 +1272,7 @@ mpegts_service_start(service_t *t, int instance, int weight, int flags)
   mmi->mmi_start_weight = weight;
   if (m->mm_active == NULL)
     mmi->mmi_start_flags = flags;
-  r = mpegts_mux_instance_start(&mmi, t, weight);
+  r = mpegts_mux_instance_start(&mmi, t, weight, flags);
 
   /* Start */
   if (!r) {

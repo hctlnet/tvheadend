@@ -1417,7 +1417,8 @@ plsub_via_on ( plsub_t *ss, mpegts_mux_t *mm, plsub_via_t *pv )
   mm->mm_backlog_off++;
 #endif
   pv->pv_sub = mpegts_decap_subscribe(&pv->pv_prch, &pv->pv_st, mm, svc, NULL, ss->ss_weight,
-                                      ss->ss_flags, "pidlive", ss->ss_name, &error);
+                                      ss->ss_flags | mpegts_mux_path_tuned_flags(mm), "pidlive",
+                                      ss->ss_name, &error);
 #if ENABLE_DVBBUFFER
   mm->mm_backlog_off--;
 #endif
@@ -1581,7 +1582,7 @@ mpegts_pidlive_sub_start ( mpegts_mux_t *mm, int weight, int flags, const char *
   mpegts_pid_init(&pids);
   mpegts_decap_kind_pids(ss->ss_kind, &pids);
   ss->ss_sub = mpegts_decap_subscribe(&ss->ss_prch, &ss->ss_sq.sq_st, mm, NULL, &pids, weight,
-                                      flags, "pidlive", ss->ss_name,
+                                      flags | mpegts_mux_path_tuned_flags(mm), "pidlive", ss->ss_name,
                                       &error);
   mpegts_pid_done(&pids);
   if (ss->ss_sub == NULL) {

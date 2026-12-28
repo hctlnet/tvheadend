@@ -424,6 +424,7 @@ SRCS-MPEGTS = \
 	src/input/mpegts/mpegts_table.c \
 	src/input/mpegts/dvb_support.c \
 	src/input/mpegts/dvb_modcod.c \
+	src/input/mpegts/dvb_path_meter.c \
 	src/input/mpegts/dvb_charset.c \
 	src/input/mpegts/dvb_psi_pmt.c \
 	src/input/mpegts/dvb_psi.c \
@@ -463,6 +464,7 @@ SRCS-LINUXDVB = \
 	src/input/mpegts/linuxdvb/linuxdvb_adapter.c \
 	src/input/mpegts/linuxdvb/linuxdvb_frontend.c \
 	src/input/mpegts/linuxdvb/linuxdvb_satconf.c \
+	src/input/mpegts/linuxdvb/linuxdvb_path.c \
 	src/input/mpegts/linuxdvb/linuxdvb_lnb.c \
 	src/input/mpegts/linuxdvb/linuxdvb_switch.c \
 	src/input/mpegts/linuxdvb/linuxdvb_rotor.c \

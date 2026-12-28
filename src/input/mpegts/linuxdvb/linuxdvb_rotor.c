@@ -813,6 +813,91 @@ linuxdvb_rotor_post
   return 0;
 }
 
+/*
+ * Where the dish stands, by the external command ("<command> where": the
+ * slot of the stored satellite it stands on, -1 none or under way) - asked
+ * without the global lock (the caller let it go; the WLAN of a positioner
+ * may take a few seconds). -2: no answer.
+ */
+#define ROTOR_WHERE_TIMEOUT_MS 10000
+int
+linuxdvb_rotor_ext_where ( const char *cmd )
+{
+  char *argv[] = { NULL, (char *)"where", NULL };
+  struct pollfd pfd;
+  char buf[64];
+  int rd = -1, n = 0, r, pr;
+  pid_t pid = 0;
+  int64_t end = mclk() + ms2mono(ROTOR_WHERE_TIMEOUT_MS);
+
+  if (cmd == NULL || !*cmd ||
+      spawn_and_give_stdout(cmd, argv, NULL, &rd, &pid, 1) < 0)
+    return -2;
+  pfd.fd = rd;
+  pfd.events = POLLIN;
+  while (n < (int)sizeof(buf) - 1 && mclk() < end) {
+    do {
+      pr = poll(&pfd, 1, 200);
+    } while (pr < 0 && errno == EINTR);
+    if (pr == 0)
+      continue;
+    r = pr > 0 ? read(rd, buf + n, sizeof(buf) - 1 - n) : -1;
+    if (r <= 0)
+      break;
+    n += r;
+    if (memchr(buf, '\n', n))
+      break;
+  }
+  close(rd);
+  if (mclk() >= end && pid > 0)
+    spawn_kill(pid, SIGTERM, 5);
+  buf[n] = '\0';
+  if (n == 0 || !(buf[0] == '-' || (buf[0] >= '0' && buf[0] <= '9')))
+    return -2;
+  r = atoi(buf);
+  return r < 0 ? -1 : r;
+}
+
+/* the slot of an external rotor (its stored position), -1 for another kind */
+int
+linuxdvb_rotor_ext_slot ( linuxdvb_diseqc_t *ld )
+{
+  linuxdvb_rotor_t *lr = (linuxdvb_rotor_t *)ld;
+
+  return ld && idnode_is_instance(&lr->ld_id, &linuxdvb_rotor_external_class)
+         ? (int)lr->lr_position : -1;
+}
+
+/* the answer of "where" (slot, -1 none, -2 none came) is where the dish of
+ * the satconf stands: at the position of its external rotor of that slot,
+ * or at none known. Not while a move ng sent is under way (its own record
+ * stands then) */
+void
+linuxdvb_rotor_ext_seen ( linuxdvb_satconf_t *ls, int slot )
+{
+  linuxdvb_satconf_ele_t *lse;
+  linuxdvb_rotor_t *lr;
+
+  if (slot == -2 || ls->ls_ext_rd >= 0 ||
+      (ls->ls_last_queued_pos && ls->ls_rotor_arrival > mclk()))
+    return;
+  ls->ls_last_queued_pos = 0;
+  ls->ls_rotor_arrival = 0;
+  ls->ls_last_orbital_pos = 0;
+  ls->ls_last_rotor_slot = 0;
+  if (slot < 0)
+    return;
+  TAILQ_FOREACH(lse, &ls->ls_elements, lse_link) {
+    lr = (linuxdvb_rotor_t *)lse->lse_rotor;
+    if (lr && idnode_is_instance(&lr->ld_id, &linuxdvb_rotor_external_class) &&
+        (int)lr->lr_position == slot) {
+      ls->ls_last_orbital_pos = pos_to_integer(lr->lr_sat_lon);
+      ls->ls_last_rotor_slot = slot;
+      return;
+    }
+  }
+}
+
 /* **************************************************************************
  * Create / Config
  * *************************************************************************/

@@ -106,10 +106,12 @@ typedef struct linuxdvb_blindscan {
   linuxdvb_frontend_t    *lb_lfe;              /* NULL once given back */
   linuxdvb_satconf_ele_t *lb_lse;
   char                    lb_lse_uuid[UUID_HEX_SIZE]; /* (an address can be another element's later) */
+  char                    lb_lse_name[128];    /* ... its name, for the result */
   int                     lb_unicable;
   char                    lb_pols[3];
   uint32_t                lb_start, lb_end;    /* kHz */
   int                     lb_lock_snr;         /* -1, or lock the new carriers this far above the noise (0.01 dB) */
+  int                     lb_path;             /* the way of its element (MM_PATH_*): the tunes of carriers take it */
   pthread_t               lb_thread;
   int                     lb_joined;
   int                     lb_cancel;           /* atomic */
@@ -733,6 +735,10 @@ lb_thread ( void *aux )
         if (q == 0 || sp.floor_db[q] > fhi) fhi = sp.floor_db[q];
       }
       htsmsg_add_s64(pm, "time", gclk());
+      /* (through which element and way: a run takes one, the result
+       * keeps the polarisations of other runs) */
+      htsmsg_add_str(pm, "element", lb->lb_lse_name);
+      htsmsg_add_str(pm, "path", lb->lb_path == MM_PATH_ROTOR ? "rotor" : "fixed");
       htsmsg_add_msg(pols, (char []){ pol, 0 }, pm);
       tvhinfo(LS_LINUXDVB, "%s - blindscan %c: %d carrier(s), noise floor %.1f to %.1f dB, %zu points",
               lb->lb_name, pol, nc, flo, fhi, sp.count);
@@ -1326,30 +1332,45 @@ lb_in_the_way
  * for it; a really free one is taken first. Without this the blindscan of
  * a tour found the tuners busy with the EPG grab of the very network.
  *
+ * Any way (MM_PATH_NONE) at a position a fixed dish and the rotor both
+ * reach: the rotor first - its dish is the bigger one, a blindscan sees
+ * more through it - and the fixed dish only when no tuner can take the
+ * rotor's way (where a tune prefers the fixed dish: linuxdvb_satconf).
+ *
  * live: for the live view, which takes no element behind Unicable (its
  * second tuner would need a user band of its own) */
 static linuxdvb_frontend_t *
 lb_frontend
-  ( mpegts_network_t *mn, int live, linuxdvb_satconf_ele_t **lsep, const char **err )
+  ( mpegts_network_t *mn, int path, int live, linuxdvb_satconf_ele_t **lsep, const char **err )
 {
   tvh_hardware_t *th, *th2;
   linuxdvb_adapter_t *la, *la2;
   linuxdvb_frontend_t *lfe, *lfe2, *best = NULL;
-  linuxdvb_satconf_ele_t *lse, *best_lse = NULL;
+  linuxdvb_satconf_ele_t *lse, *lse2, *best_lse = NULL;
   int found = 0, unicable = 0, w, w2, best_w = 0;
 
   LINUXDVB_FOREACH_FRONTEND(th, la, lfe) {
     if (lfe->lfe_type != DVB_TYPE_S || !lfe->lfe_neumo_supported || !lfe->mi_enabled ||
         lfe->lfe_satconf == NULL)
       continue;
+    /* (an element of the way asked for: a fixed dish or the rotor; any
+     * way: one with a rotor, else the first) */
+    lse2 = NULL;
     TAILQ_FOREACH(lse, &lfe->lfe_satconf->ls_elements, lse_link)
       if (lse->lse_enabled && idnode_set_exists(lse->lse_networks, &mn->mn_id)) {
+        if (path != MM_PATH_NONE && path != linuxdvb_path_of_ele(lse))
+          continue;
         if (live && lse->lse_en50494) {
           unicable = 1;
           continue;
         }
-        break;
+        if (path != MM_PATH_NONE || lse->lse_rotor)
+          break;
+        if (lse2 == NULL)
+          lse2 = lse;
       }
+    if (lse == NULL)
+      lse = lse2;
     if (lse == NULL)
       continue;
     found = 1;
@@ -1376,7 +1397,10 @@ lb_frontend
              lse->lse_name ?: "", w);
     if (w >= BS_WEIGHT)
       continue;
-    if (best == NULL || w < best_w) {
+    /* (any way: the rotor's before a fixed dish's, then the lighter) */
+    if (best == NULL ||
+        (path == MM_PATH_NONE && (lse->lse_rotor != NULL) != (best_lse->lse_rotor != NULL)
+           ? lse->lse_rotor != NULL : w < best_w)) {
       best = lfe;
       best_lse = lse;
       best_w = w;
@@ -1385,6 +1409,7 @@ lb_frontend
   if (best == NULL) {
     *err = found ? "all tuners for this network are busy (or their RF input is)"
                  : unicable ? "not through Unicable: the second tuner would need a user band of its own"
+                 : path != MM_PATH_NONE ? "no Neumo DVB-S tuner has this network through that way"
                  : "no Neumo DVB-S tuner has this network";
     return NULL;
   }
@@ -1422,7 +1447,9 @@ lb_create ( mpegts_network_t *mn, linuxdvb_frontend_t *lfe, linuxdvb_satconf_ele
   lb->lb_spectrum_wait = MINMAX((int)lfe->lfe_spectrum_wait, 5, 3600);
   lb->lb_lse = lse;
   idnode_uuid_as_str(&lse->lse_id, lb->lb_lse_uuid);
+  strlcpy(lb->lb_lse_name, lse->lse_name ?: "", sizeof(lb->lb_lse_name));
   lb->lb_unicable = lse->lse_en50494 != NULL;
+  lb->lb_path = linuxdvb_path_of_ele(lse);
   tvh_mutex_init(&lb->lb_lock, NULL);
   lb->lb_state = LB_RUNNING;
   return lb;
@@ -1431,7 +1458,7 @@ lb_create ( mpegts_network_t *mn, linuxdvb_frontend_t *lfe, linuxdvb_satconf_ele
 int
 linuxdvb_blindscan_start
   ( mpegts_network_t *mn, const char *pols, uint32_t start, uint32_t end, int lock_snr,
-    const char **err )
+    int path, const char **err )
 {
   linuxdvb_blindscan_t *lb;
   linuxdvb_frontend_t *lfe;
@@ -1459,7 +1486,7 @@ linuxdvb_blindscan_start
     *err = "the range (kHz) must be within 1 to 30 GHz, start below end, 3 GHz at most";
     return EINVAL;
   }
-  if ((lfe = lb_frontend(mn, 0, &lse, err)) == NULL)
+  if ((lfe = lb_frontend(mn, path, 0, &lse, err)) == NULL)
     return EBUSY;
   if (linuxdvb_frontend_blindscan_open(lfe)) {
     *err = "the tuner's device does not open";
@@ -1525,7 +1552,7 @@ lb_lock_frontend ( linuxdvb_blindscan_t *lb, const char **err )
 
 int
 linuxdvb_blindscan_live
-  ( mpegts_network_t *mn, uint32_t freq, uint32_t span, const char *pol,
+  ( mpegts_network_t *mn, uint32_t freq, uint32_t span, const char *pol, int path,
     linuxdvb_live_run_t *run, const char **err )
 {
   linuxdvb_blindscan_t *lb;
@@ -1574,12 +1601,13 @@ linuxdvb_blindscan_live
     tvh_mutex_unlock(&lb->lb_lock);
     if (running) {
       run->id = lb->lb_id;
+      run->path = lb->lb_path;
       return 0;
     }
     /* (ended, its end has not come yet: it is the one waited for here) */
     lb_destroy(lb);
   }
-  if ((lfe = lb_frontend(mn, 1, &lse, err)) == NULL)
+  if ((lfe = lb_frontend(mn, path, 1, &lse, err)) == NULL)
     return EBUSY;
   if (linuxdvb_frontend_blindscan_open(lfe)) {
     *err = "the tuner's device does not open";
@@ -1611,6 +1639,7 @@ linuxdvb_blindscan_live
     return EAGAIN;
   }
   run->id = lb->lb_id;
+  run->path = lb->lb_path;
   return 0;
 }
 
@@ -1765,12 +1794,35 @@ lb_mux_at ( mpegts_network_t *mn, uint32_t freq, uint32_t sr, int pol )
   return best;
 }
 
+/* the transponder of the network a blind tune names by its uuid; NULL
+ * (*err says why): it is none */
+static dvb_mux_t *
+lb_mux_named ( mpegts_network_t *mn, const char *uuid, const char **err )
+{
+  mpegts_mux_t *mm = mpegts_mux_find(uuid);
+
+  if (mm == NULL) {
+    *err = "the mux is not there";
+    return NULL;
+  }
+  if (mm->mm_network != mn || mpegts_mux_is_submux(mm) ||
+      !idnode_is_instance(&mm->mm_id, &dvb_mux_class)) {
+    *err = "the mux is not a transponder of this network";
+    return NULL;
+  }
+  if (((dvb_mux_t *)mm)->lm_tuning.dmc_fe_type != DVB_TYPE_S) {
+    *err = "not a DVB-S mux";
+    return NULL;
+  }
+  return (dvb_mux_t *)mm;
+}
+
 int
 linuxdvb_blindscan_tune
-  ( mpegts_network_t *mn, uint32_t freq, const char *pols, uint32_t sr,
-    uint32_t range, const char **err, char *muxuuid )
+  ( mpegts_network_t *mn, const char *mux, uint32_t freq, const char *pols,
+    uint32_t sr, uint32_t range, int path, const char **err, char *muxuuid )
 {
-  dvb_mux_t *lm;
+  dvb_mux_t *lm = NULL;
   mpegts_mux_t *mm;
   htsmsg_t *conf, *m;
   char ubuf[UUID_HEX_SIZE];
@@ -1781,6 +1833,23 @@ linuxdvb_blindscan_tune
   if (!idnode_is_instance(&mn->mn_id, &dvb_network_dvbs_class)) {
     *err = "not a DVB-S network";
     return EINVAL;
+  }
+  /* the mux that is meant is named: what is not said of the carrier is as
+   * the mux has it. Its polarisation is its own */
+  if (mux != NULL) {
+    if ((lm = lb_mux_named(mn, mux, err)) == NULL)
+      return ENOENT;
+    pol = dvb_polarisation_same_side(lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
+                                     DVB_POLARISATION_VERTICAL);
+    if (pols != NULL && strcmp(pols, pol ? "V" : "H")) {
+      *err = "the mux is of the other polarisation";
+      return EINVAL;
+    }
+    pols = pol ? "V" : "H";
+    if (freq == 0)
+      freq = lm->lm_tuning.dmc_fe_freq;
+    if (sr == 0)
+      sr = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate;
   }
   if (pols == NULL || (pols[0] != 'H' && pols[0] != 'V') || pols[1] ||
       freq < 1000000 || freq > 30000000 || sr < 100000 || sr > 100000000) {
@@ -1793,7 +1862,10 @@ linuxdvb_blindscan_tune
   /* kHz around the frequency (the driver gets it in Hz, 32 bit) */
   if (range > 100000)
     range = 100000;
-  if ((lm = lb_mux_at(mn, freq, sr, pol)) != NULL) {
+  /* (not named: the one at the frequency, of several the nearest) */
+  if (lm == NULL)
+    lm = lb_mux_at(mn, freq, sr, pol);
+  if (lm != NULL) {
     mm = (mpegts_mux_t *)lm;
     if (mm->mm_enabled != MM_ENABLE) {
       *err = mm->mm_enabled == MM_IGNORE ? "the mux there is ignored" : "the mux there is disabled";
@@ -1868,6 +1940,10 @@ linuxdvb_blindscan_tune
   lm->lm_blindscan_tune = flags;
   lm->lm_blindscan_range = range;
   lm->lm_blindscan_wait = 0;
+  /* (through the way asked for - that of the blindscan's element: its
+   * result is that way's, the way the carrier was found through) */
+  if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
+    mm->mm_scan_paths = path > MM_PATH_NONE ? 1 << path : 0;
   mpegts_network_scan_queue_add(mm, SUBSCRIPTION_PRIO_SCAN_USER, SUBSCRIPTION_USERSCAN, 0);
   /* (not queued: nothing would end the tune - a new mux goes again) */
   if (mm->mm_scan_state == MM_SCAN_STATE_IDLE) {
@@ -1923,7 +1999,7 @@ lb_lock_new ( linuxdvb_blindscan_t *lb )
       if (lb_mux_at(mn, freq, sr, pol[0] == 'V' ? DVB_POLARISATION_VERTICAL
                                                 : DVB_POLARISATION_HORIZONTAL))
         continue;
-      if (linuxdvb_blindscan_tune(mn, freq, pol, sr, 0, &err, muxuuid) == 0)
+      if (linuxdvb_blindscan_tune(mn, NULL, freq, pol, sr, 0, lb->lb_path, &err, muxuuid) == 0)
         n++;
     }
   }
@@ -1944,6 +2020,7 @@ lb_display ( htsmsg_t *pol, int points )
   size_t fsz, lsz, n, i, j, step;
   const uint32_t *f;
   const int16_t *l;
+  const char *s;
   int16_t mx;
   int64_t noise;
 
@@ -1967,6 +2044,10 @@ lb_display ( htsmsg_t *pol, int points )
     htsmsg_add_s64(m, "noise", noise);
   if (!htsmsg_get_s64(pol, "time", &noise))
     htsmsg_add_s64(m, "time", noise);
+  if ((s = htsmsg_get_str(pol, "element")) != NULL)
+    htsmsg_add_str(m, "element", s);
+  if ((s = htsmsg_get_str(pol, "path")) != NULL)
+    htsmsg_add_str(m, "path", s);
   if ((c = htsmsg_get_list(pol, "floor_freq")) != NULL)
     htsmsg_add_msg(m, "floor_freq", htsmsg_copy(c));
   if ((c = htsmsg_get_list(pol, "floor")) != NULL)

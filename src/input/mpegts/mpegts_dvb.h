@@ -20,6 +20,8 @@
 #ifndef __TVH_MPEGTS_DVB_H__
 #define __TVH_MPEGTS_DVB_H__
 
+#include "dvb_path_meter.h"
+
 typedef struct dvb_network
 {
   mpegts_network_t;
@@ -168,15 +170,56 @@ typedef struct dvb_mux
   }         lm_modcods[DVB_MUX_MODCODS];
   int       lm_nmodcods;
   time_t    lm_modcods_saved;   /* (when they were last written) */
-  /* the carrier they were seen on (freq 0: not known yet) - a mux tuned to
-   * another one says nothing of it (dvb_mux_modcods_carrier). Not saved:
-   * what is loaded belongs to the tuning it is loaded with */
+
+  /*
+   * DVB-S: the C/N (Es/N0, 0.01 dB) the tuner measured on the transponder
+   * through each way (MM_PATH_FIXED, MM_PATH_ROTOR), of any tune: the mean
+   * of the last tune through it and whether its FEC locked (the
+   * demodulator tells the C/N once it found the carrier, a way too weak
+   * for the MODCOD too), and the best mean of a tune in the last
+   * DVB_MUX_MODCOD_DAYS days; with the times. A sub-mux's go to its
+   * transponder
+   */
+  struct dvb_mux_cn {
+    int16_t  last;
+    uint8_t  last_fec;    /* DVB_MUX_CN_*: the FEC locked, did not, no carrier */
+    time_t   last_t;      /* 0: none */
+    int16_t  best;
+    time_t   best_t;
+  }         lm_cn[MM_PATHS];
+  time_t    lm_cn_saved;
+
+  /*
+   * DVB-S: the data through each way: of the last tune through it, which
+   * of its windows of DVB_MUX_Q_WINDOW seconds had errors (bit 0 the
+   * newest; of the last DVB_MUX_Q_WINDOWS) and how many it measured (up to
+   * that many), with the time; the verdict on the way (DVB_MUX_Q_*) and
+   * since when - bad data keep clients off it until a tune through it is
+   * good again (with about as much data as had the errors), or for
+   * DVB_MUX_Q_BAD_AGE after the last one. A sub-mux's go to its transponder
+   */
+  struct dvb_mux_q {
+    uint8_t  bits;
+    uint8_t  n;
+    uint8_t  verdict;
+    uint32_t data;        /* packets per window when it was made bad */
+    time_t   t;           /* 0: none */
+    time_t   verdict_t;
+  }         lm_q[MM_PATHS];
+  time_t    lm_q_saved;
+
+  /*
+   * DVB-S: the carrier the values of the ways (lm_cn, lm_q, lm_modcods and
+   * mm_path) were measured on (freq 0: not known yet) - those of another
+   * one say nothing of it (dvb_mux_ways_check). Not saved: what is loaded
+   * belongs to the tuning it is loaded with
+   */
   struct dvb_mux_carrier {
     uint32_t freq;
     uint32_t sr;
     int      pol;
     int      pos;
-  }         lm_modcods_carrier;
+  }         lm_way_carrier;
 
   /*
    * Frequencies for Mapping
@@ -194,6 +237,15 @@ typedef struct dvb_mux
  * with all its PIDs, and its end is told */
 static inline int dvb_mux_blind_tune ( const dvb_mux_t *lm )
   { return (lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_TUNE) != 0; }
+
+/* a blind tune moved the mux to another frequency (lm_blindscan_freq0) and
+ * has not locked there. The mux returns to its old frequency when nothing
+ * is found, so what this tune tells says nothing about the carrier the mux
+ * had: none of it is kept for the ways of the mux or counts against its
+ * tuning */
+static inline int dvb_mux_blind_moved ( const dvb_mux_t *lm )
+  { return dvb_mux_blind_tune(lm) && lm->lm_blindscan_freq0 != 0 &&
+           !(lm->lm_blindscan_tune & DVB_MUX_BLINDSCAN_LOCKED); }
 
 /* a new mux its blind tune let go (nothing found, or the carrier is
  * another mux): to be deleted, and not tuned blind any more until then */
@@ -219,6 +271,38 @@ int dvb_mux_blindscan_done ( dvb_mux_t *lm, int result, htsmsg_t *content, int p
 void       dvb_mux_modcods_seen
   ( mpegts_mux_t *mm, const uint8_t *codes, const uint16_t *fracs, int n, int list );
 int        dvb_mux_cn_need ( const dvb_mux_t *lm, int *from_tuning );
+#define DVB_MUX_CN_NOFEC    0   ///< a C/N, the FEC did not lock
+#define DVB_MUX_CN_FEC      1   ///< ... it locked
+#define DVB_MUX_CN_NOCARRIER 2  ///< the tune found no carrier: no C/N
+#define DVB_MUX_CN_NOLOCK   3   ///< a carrier, the demodulator did not lock on it: no C/N
+/* what is known of the ways goes when mm is tuned to another carrier than
+ * it was measured on (another position, polarisation, frequency or symbol
+ * rate, more than the steps a lock corrects them by); at every change of mm
+ * and before something new is kept */
+void       dvb_mux_ways_check ( mpegts_mux_t *mm );
+/* the C/N (0.01 dB) the tuner measured on mm (a sub-mux: on its
+ * transponder) through a way at a tune: the mean of its samples so far
+ * (n of them), fec: DVB_MUX_CN_*; DVB_MUX_CN_NOCARRIER / _NOLOCK with n 0:
+ * a tune long enough found no carrier, or one the demodulator never locked
+ * on (the driver tells no C/N then - its search failed, also when the FEC
+ * alone did not lock) */
+void       dvb_mux_cn_seen ( mpegts_mux_t *mm, int path, int cn, int fec, int n );
+/* a verdict "bad" counts for so many seconds after the last window */
+#define DVB_MUX_Q_BAD_AGE   (24 * 3600)
+/* the windows of a tune of mm (a sub-mux: of its transponder) through a
+ * way so far; 1: they made the verdict on the way bad just now */
+int        dvb_mux_quality_seen ( mpegts_mux_t *mm, int path, const dvb_path_meter_t *m );
+/* the way has bad data for mm (a sub-mux: for its transponder) */
+int        dvb_mux_path_bad_data ( const mpegts_mux_t *mm, int path );
+/* of two ways with bad data the C/N speaks for this one: at the last tune
+ * through each it was DVB_MUX_CN_BETTER (0.01 dB) higher, and that of the
+ * other one is short of what the MODCODs of mm need (or that is not known) */
+#define DVB_MUX_CN_BETTER   100
+int        dvb_mux_path_cn_better ( const mpegts_mux_t *mm, int path, int other );
+/* the last tune of mm (a sub-mux: of its transponder) through the way that
+ * was measured had its FEC locked */
+int        dvb_mux_path_locked ( const mpegts_mux_t *mm, int path );
+
 uint32_t   dvb_mux_tuning_key ( const dvb_mux_conf_t *dmc );
 void       dvb_mux_tuning_confirmed ( dvb_mux_t *lm, int src );
 void       dvb_mux_tuning_failed ( dvb_mux_t *lm );

@@ -91,6 +91,8 @@ typedef struct config {
   uint32_t page_size_ui;
   int blindscan_mode;           /* 0=never, 1=scanning, 2=always */
   int blindscan_update_mux;     /* Update mux parameters from blindscan */
+  int path_bad_windows;         /* data errors in so many of the last windows
+                                 * of a tune mark its way bad (0: never) */
   uint32_t default_tab;
 } config_t;
 

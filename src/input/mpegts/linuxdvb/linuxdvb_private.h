@@ -21,6 +21,7 @@
 #define __TVH_LINUXDVB_PRIVATE_H__
 
 #include "input.h"
+#include "../dvb_path_meter.h"
 
 #if ENABLE_LINUXDVB
 #include <linux/dvb/version.h>
@@ -141,6 +142,9 @@ struct linuxdvb_frontend
   int                       lfe_search_fails;   /* Neumo: searches that ended without the carrier */
   int                       lfe_blind_narrow;   /* Neumo: a blind tune of a narrow carrier */
   int                       lfe_blind;          /* Neumo: a blind tune */
+  int                       lfe_blind_moved;    /* this start of the mux is a blind tune at another
+                                                 * frequency than the mux had: until it locks there,
+                                                 * it says nothing about the ways of the mux */
   int                       lfe_pls_list;       /* Neumo: how many PLS codes the tune gave the driver to try */
   uint32_t                  lfe_pls_gold[64];   /* their gold codes (LINUXDVB_PLS_CANDIDATES) */
   int                       lfe_range_read;     /* FE_GET_INFO was asked for the range below */
@@ -192,6 +196,19 @@ struct linuxdvb_frontend
   int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
   int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
   int64_t                   lfe_modcod_next;        /* mclk: the MODCODs read next (0: not at this tune) */
+  /* the C/N of this tune (DVB-S, a way of a satconf), for dvb_mux_cn_seen:
+   * its samples (0.001 dB) since the demodulator found the carrier and a
+   * moment after, whether the FEC locked in one, when it goes on next */
+  int64_t                   lfe_cn_sum;
+  int                       lfe_cn_n;
+  int                       lfe_cn_fec;
+  int64_t                   lfe_cn_from;            /* mclk: samples count from then (0: no carrier yet) */
+  int64_t                   lfe_cn_next;            /* mclk: told next (0: not at this tune) */
+  int64_t                   lfe_cn_start;           /* mclk: its first tune (0: none yet) */
+  int                       lfe_cn_carrier;         /* the demodulator found a carrier at it */
+  /* the data of this tune through its way (DVB-S, a satconf with ways), for
+   * dvb_mux_quality_seen */
+  dvb_path_meter_t          lfe_q;
   int64_t                   lfe_card_id;            /* card_mac_address: the same for the demods of a card */
 
   /*
@@ -303,6 +320,11 @@ struct linuxdvb_satconf
                                       ///  up a free RF input of a Neumo card,
                                       ///  NULL = ls_frontend
   mpegts_mux_instance_t *ls_mmi;      ///< Used within delay diseqc handler
+  /* the element the LNB was set up through for ls_mmi: the way it was
+   * tuned (it holds after that tune stopped while other tuners still use
+   * the LNB - the mux of ls_mmi may be tuned through another way by then,
+   * or not at all) */
+  linuxdvb_satconf_ele_t *ls_mmi_lse;
 
   /*
    * Tuning
@@ -642,6 +664,9 @@ int linuxdvb_rotor_positioned ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp )
 /* the external rotor command of the satconf started for the position of
  * this rotor has not answered yet */
 int linuxdvb_rotor_extcmd_pending ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
+int linuxdvb_rotor_ext_where ( const char *cmd );
+int linuxdvb_rotor_ext_slot ( linuxdvb_diseqc_t *ld );
+void linuxdvb_rotor_ext_seen ( linuxdvb_satconf_t *ls, int slot );
 /* ... it is not waited for any more: where the dish stops is not known */
 void linuxdvb_rotor_extcmd_cancel ( linuxdvb_satconf_t *lsp );
 void linuxdvb_en50494_destroy ( linuxdvb_diseqc_t *ld );
@@ -691,15 +716,81 @@ linuxdvb_satconf_t *linuxdvb_satconf_create
 
 void linuxdvb_satconf_destroy ( linuxdvb_satconf_t *ls, int delconf );
 
-/* the element a mux is tuned through (the first of its network) */
+/* the (enabled) element a mux is tuned through by a way; MM_PATH_NONE: that
+ * of the way of its tune (mm_path_tune), else the one chosen for it, where
+ * the satconf has both ways */
 linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
-  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mux );
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mux, int path );
+
+/*
+ * The way to a transponder (linuxdvb_path.c)
+ */
+#define LINUXDVB_PATH_NOLOCK  600   /* seconds a way that did not lock counts as failed */
+#define LINUXDVB_FIXED_FIRST  100   /* priority the fixed way has before the rotor */
+/* the rotor is free for standing in: what uses its RF input or its tuner
+ * at another mux weighs less (background work: keep, idle and scheduled
+ * scans, EPG grabs, muxes kept warm) */
+#define LINUXDVB_ROTOR_BUSY   SUBSCRIPTION_PRIO_SCAN_INIT
+
+/* how good a way is for a mux, the lower the better */
+enum {
+  LINUXDVB_PATH_GOOD,       /* nothing against it (it may be untried) */
+  LINUXDVB_PATH_BAD_DATA,   /* its data had errors (dvb_mux_path_bad_data) */
+  LINUXDVB_PATH_NO_SIGNAL,  /* the last scan through it failed, or a tune did not
+                             * lock in the last minutes */
+};
+int linuxdvb_path_rank ( const mpegts_mux_t *mm, int path );
+/* the way chosen for a mux both reach: the better one (of two with bad data
+ * the one with the C/N, dvb_mux_path_cn_better), the fixed dish where they
+ * are alike */
+int linuxdvb_path_default ( const mpegts_mux_t *mm );
+int linuxdvb_path_of_ele ( const linuxdvb_satconf_ele_t *lse );
+/* the way a subscription takes through a tuner: the one it asks for (-1:
+ * the tuner has not that way), that of the mux tuned there already, its only
+ * one, or - a satconf with an element of each way - the fixed dish for
+ * background work and the way chosen for the mux for a client. A client
+ * that cannot have the RF input for that way takes the one the input is set
+ * up through, if that one receives the mux (linuxdvb_frontend_rf_input_path) */
+int linuxdvb_path_intended ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight );
+/* whether a tuner may take the mux by that way (MI_IS_ENABLED_*), and
+ * *fallback: it is the rotor standing in for a fixed dish that is as good -
+ * only while it is free, and for a client only: background work (a scan, a
+ * probe, an EPG grab) stays with the fixed dish, a scan through the rotor
+ * asks for that way. Background work that asks for no way gets the fixed
+ * dish only where that is known to receive the mux, else no tuner. A mux
+ * tuned here through the way is joined; a client that takes the better way
+ * instead (linuxdvb_path_join_ok) gets this tuner only if the tune ends
+ * for it and no other tuner is free for that way. A subscription that asks
+ * for the way the mux is not tuned through has no tuner (retry) until that
+ * tune is let go, or ends for it: background work that weighs less */
+int linuxdvb_path_check
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int path, int *fallback );
+/* whether a subscription joins the tune of mm through its way (mi_join_ok).
+ * A client does not join while the other way is better and free, unless it
+ * asks for the way of the tune or never moves a dish (0). One that asks
+ * for the other way never joins (-1) */
+int linuxdvb_path_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight );
+/* the priority a tuner has for a mux by its way */
+int linuxdvb_path_fixed_first ( mpegts_input_t *mi, mpegts_mux_t *mm );
+/* the data through the way of the tune of mm on lfe are bad just now: its
+ * clients take the other way, where that one is better and free. The tune
+ * ends in it (global_lock alone) */
+void linuxdvb_path_move ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int path );
 
 /* the MODCODs of a carrier (Neumo driver) are read so many seconds after
  * a tune, then every so many while it receives */
 #define LINUXDVB_MODCOD_FIRST 3
 #define LINUXDVB_MODCOD_EVERY 10
-
+/* the C/N of a tune counts from so many seconds after the demodulator found
+ * the carrier (its estimate settles) */
+#define LINUXDVB_CN_SETTLE    1
+/* ... a start of the mux this long without a carrier tells "no carrier" */
+#define LINUXDVB_CN_NOCARRIER 8
+/* the C/N the stid135 tells while its demodulator has no definite lock (a
+ * placeholder, FE_STiD135_CarrierGetQuality: -10 dB): no estimate, 0.001 dB */
+#define LINUXDVB_CN_NONE      (-10000)
+int linuxdvb_satconf_get_path
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
 int linuxdvb_satconf_get_priority
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
 
@@ -707,7 +798,7 @@ int linuxdvb_satconf_get_grace
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm, int nomove );
 
 int linuxdvb_satconf_dish_elsewhere
-  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm, int path );
 
 int linuxdvb_satconf_lnb_freq
   ( linuxdvb_satconf_t *ls, mpegts_mux_instance_t *mmi );
@@ -723,8 +814,11 @@ int linuxdvb_satconf_power_save( linuxdvb_satconf_t *ls );
 int linuxdvb_satconf_start_mux
   ( linuxdvb_satconf_t *ls, mpegts_mux_instance_t *mmi, int skip_diseqc );
 
+/* the LNB setting of ls (its mux running) fits mm, tuned through the way
+ * path (MM_PATH_*: the way the tune of mm takes - MM_PATH_NONE: the way it
+ * is tuned through or chosen for it; < 0: none, no fit) */
 int linuxdvb_satconf_match_mux
-  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm, int path );
 
 int linuxdvb_satconf_start ( linuxdvb_satconf_t *ls, int delay, int vol );
 
@@ -831,10 +925,36 @@ int linuxdvb_frontend_blind_wait ( linuxdvb_frontend_t *lfe );
 void linuxdvb_frontend_rf_input_drop ( linuxdvb_frontend_t *lfe );
 int  linuxdvb_frontend_rf_input_reopen ( linuxdvb_frontend_t *lfe );
 
+/* the satconf a tuner tunes with: a slave has that of its master */
+linuxdvb_satconf_t *linuxdvb_frontend_rf_satconf ( linuxdvb_frontend_t *lfe );
+/* the way the RF input of the tuner is set up through, if a subscription
+ * of this weight cannot take the input (what uses it weighs as much or
+ * more) but can join it for mm as it stands, with the same element, band
+ * and polarisation. MM_PATH_NONE otherwise, and while the input is being
+ * set up */
+int linuxdvb_frontend_rf_input_path
+  ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int flags, int weight );
+/* the way the tuner receives a mux through (MM_PATH_*) */
+int linuxdvb_frontend_get_path ( mpegts_input_t *mi, mpegts_mux_t *mm );
+/* whether the tuner can take the mux at all now (MI_IS_ENABLED_*): it is on,
+ * its device is there and gives what the mux needs, neither a setup nor a
+ * blindscan has it - not what it or its RF input are used for */
+int linuxdvb_frontend_usable
+  ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int flags, int weight );
+/* whether what lfe2 receives keeps mm off the tuner lfe (the same one, its
+ * demodulator, its RF input) through a way: it weighs limit or more, and
+ * the input as it is set up does not suit mm. The tune of mm itself, which
+ * is about to end, does not count */
+int linuxdvb_frontend_blocks
+  ( linuxdvb_frontend_t *lfe2, linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int path, int limit );
+/* an element of the satconf is switched off: what is tuned through it ends */
+void linuxdvb_frontend_ele_gone ( linuxdvb_satconf_t *ls, linuxdvb_satconf_ele_t *lse );
+
 /* a tuner of another demod with this satconf (own: the satconf of the tuner
- * that would join it) can be joined on its RF input for mm */
+ * that would join it) can be joined on its RF input for mm through the way
+ * path (as linuxdvb_satconf_match_mux) */
 int linuxdvb_satconf_rf_input_fits
-  ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm );
+  ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm, int path );
 #if ENABLE_LINUXDVB_NEUMO
 int linuxdvb_frontend_blindscan_open ( linuxdvb_frontend_t *lfe );
 void linuxdvb_frontend_blindscan_close ( linuxdvb_frontend_t *lfe, int rf_input );

@@ -210,11 +210,41 @@ dvb_network_class_orbital_pos_set ( void *o, const void *s )
 
   satpos = dvb_sat_position_from_str(s);
   if (satpos != ln->mn_satpos) {
+    int old = ln->mn_satpos;
+    mpegts_mux_t *mm;
+    dvb_mux_t *lm;
     ln->mn_satpos = satpos;
+    /* its muxes at the old position are at the new one (a network named
+     * for the place between two satellites that becomes the network of
+     * one of them); none yet while the network is loaded */
+    LIST_FOREACH(mm, &ln->mn_muxes, mm_network_link) {
+      if (!idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+        continue;
+      lm = (dvb_mux_t *)mm;
+      if (old == INT_MAX || lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos != old)
+        continue;
+      lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos = satpos;
+      idnode_changed(&mm->mm_id);
+    }
     return 1;
   }
 
   return 0;
+}
+
+/* the ways the network is received through: "fixed", "rotor", "fixed rotor",
+ * "" none */
+static const void *
+dvb_network_class_ways_get ( void *o )
+{
+  static const char *s;
+  int paths = 0;
+#if ENABLE_LINUXDVB
+  paths = linuxdvb_path_of_network((mpegts_network_t *)o);
+#endif
+  s = paths == ((1 << MM_PATH_FIXED) | (1 << MM_PATH_ROTOR)) ? "fixed rotor" :
+      paths == (1 << MM_PATH_FIXED) ? "fixed" : paths == (1 << MM_PATH_ROTOR) ? "rotor" : "";
+  return &s;
 }
 
 static htsmsg_t *
@@ -398,6 +428,17 @@ const idclass_t dvb_network_dvbs_class =
       .set      = dvb_network_class_orbital_pos_set,
       .get      = dvb_network_class_orbital_pos_get,
       .list     = dvb_network_class_orbital_pos_list,
+    },
+    {
+      .type     = PT_STR,
+      .id       = "ways",
+      .name     = N_("Ways"),
+      .desc     = N_("How the network is received, by the satconf "
+                     "elements that have it: \"fixed\" (a fixed dish), "
+                     "\"rotor\" (a dish a rotor turns) or both - the "
+                     "fixed dish first, the rotor stands in for it."),
+      .get      = dvb_network_class_ways_get,
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_ADVANCED,
     },
     {}
   }
@@ -2174,9 +2215,35 @@ dvb_network_twin_mux_in ( mpegts_network_t *mn, mpegts_mux_t *mm )
   return NULL;
 }
 
+/* whether the rule is for the mux: one received only through a rotor (a
+ * big dish that sees the satellite beside the one it is turned to). One a
+ * fixed dish receives stays: its last scan through the fixed dish was good,
+ * or its network has no rotor at all */
+static int
+dvb_network_twin_rotor_only ( mpegts_mux_t *mm )
+{
+#if ENABLE_LINUXDVB
+  int paths = linuxdvb_path_of_network(mm->mm_network);
+  if (!(paths & (1 << MM_PATH_ROTOR)))
+    return 0;
+  if ((paths & (1 << MM_PATH_FIXED)) &&
+      (mm->mm_path[MM_PATH_FIXED].result == MM_SCAN_OK ||
+       mm->mm_path[MM_PATH_FIXED].result == MM_SCAN_PARTIAL))
+    return 0;
+  return 1;
+#else
+  return 0;
+#endif
+}
+
 static void
 dvb_network_twin_ignore ( mpegts_mux_t *mm, const char *why )
 {
+  if (!dvb_network_twin_rotor_only(mm)) {
+    tvhinfo(LS_MPEGTS, "%s - maybe a transponder of a neighbouring satellite (%s): kept, "
+            "a fixed dish receives it", mm->mm_nicename, why);
+    return;
+  }
   tvhwarn(LS_MPEGTS, "%s - a transponder of a neighbouring satellite (%s): ignored",
           mm->mm_nicename, why);
   mpegts_mux_ignore(mm);

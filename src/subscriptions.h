@@ -44,6 +44,8 @@ extern struct th_subscription_list subscriptions;
 #define SUBSCRIPTION_HTSP      0x10000
 #define SUBSCRIPTION_SWSERVICE 0x20000
 #define SUBSCRIPTION_NOMOVE    0x40000 ///< never moves a dish (a mux kept warm, an EPG grab); a scan joins a mux only such hold
+#define SUBSCRIPTION_PATH_FIXED 0x80000 ///< a satellite mux only through a fixed dish (MM_PATH_FIXED; a scan of that way)
+#define SUBSCRIPTION_PATH_ROTOR 0x100000 ///< ... only through a dish a rotor turns (MM_PATH_ROTOR)
 
 /* Some internal priorities */
 #define SUBSCRIPTION_PRIO_KEEP        1 ///< Keep input rolling
@@ -227,6 +229,10 @@ void subscription_set_skip
 void subscription_stop(th_subscription_t *s);
 
 void subscription_unlink_service(th_subscription_t *s, int reason);
+
+/* the clients (viewers, recordings) of a running service start anew, without
+ * a stop told to them; how many (the service stops with its last client) */
+int subscription_move_clients(struct service *t);
 
 void subscription_service_destroyed(struct service *t);
 

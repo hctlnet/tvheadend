@@ -137,14 +137,79 @@ api_mpegts_network_create
   return err;
 }
 
+#if ENABLE_LINUXDVB_NEUMO
+/* the way of argument "path" ("fixed", "rotor"; else none: any) */
+static int
+api_mpegts_path_arg ( htsmsg_t *args )
+{
+  const char *s = htsmsg_get_str(args, "path");
+  return s == NULL ? MM_PATH_NONE : !strcmp(s, "fixed") ? MM_PATH_FIXED :
+         !strcmp(s, "rotor") ? MM_PATH_ROTOR : MM_PATH_NONE;
+}
+#endif
+
+/*
+ * The ways a scan goes through (argument "path": "fixed", "rotor" or
+ * "both"; none: any way, as ever): of those the network is received
+ * through. -1: a way asked for that the network does not have.
+ */
+static int
+api_mpegts_scan_paths ( htsmsg_t *args, mpegts_network_t *mn )
+{
+  const char *s = htsmsg_get_str(args, "path");
+  int want, have = 0;
+
+  if (s == NULL || !*s)
+    return 0;
+  want = !strcmp(s, "fixed") ? 1 << MM_PATH_FIXED :
+         !strcmp(s, "rotor") ? 1 << MM_PATH_ROTOR :
+         !strcmp(s, "both")  ? (1 << MM_PATH_FIXED) | (1 << MM_PATH_ROTOR) : -1;
+  if (want < 0)
+    return -1;
+#if ENABLE_LINUXDVB
+  have = linuxdvb_path_of_network(mn);
+#endif
+  /* (a network with one way only: a scan of it, through that way) */
+  if (have == (1 << MM_PATH_FIXED) || have == (1 << MM_PATH_ROTOR))
+    return (want & have) ? 0 : -1;
+  return (want & have) ?: -1;
+}
+
+static int
+api_mpegts_network_scan0 ( const char *uuid, htsmsg_t *args )
+{
+  mpegts_network_t *mn = mpegts_network_find(uuid);
+  int paths;
+
+  if (mn == NULL || mn->mn_scan == NULL)
+    return ENOENT;
+  if ((paths = api_mpegts_scan_paths(args, mn)) < 0)
+    return EINVAL;
+#if ENABLE_LINUXDVB
+  /* (no way asked for: at a position a fixed dish and the rotor both reach
+   * each mux goes by where the dish stands when its turn comes - asked here
+   * once, the global lock is let go meanwhile) */
+  if (paths == 0) {
+    linuxdvb_path_scan_ask(uuid);
+    if ((mn = mpegts_network_find(uuid)) == NULL || mn->mn_scan == NULL)
+      return ENOENT;
+  }
+#endif
+  if (paths)
+    mpegts_network_scan_paths(mn, paths);
+  else
+    mn->mn_scan(mn);
+  return 0;
+}
+
 static int
 api_mpegts_network_scan
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
 {
   htsmsg_field_t *f;
   htsmsg_t *uuids;
-  mpegts_network_t *mn;
   const char *uuid;
+  int r, n = 0;
 
   if (!(f = htsmsg_field_find(args, "uuid")))
     return EINVAL;
@@ -152,24 +217,75 @@ api_mpegts_network_scan
     HTSMSG_FOREACH(f, uuids) {
       if (!(uuid = htsmsg_field_get_str(f))) continue;
       tvh_mutex_lock(&global_lock);
-      mn = mpegts_network_find(uuid);
-      if (mn && mn->mn_scan)
-        mn->mn_scan(mn);
+      if (api_mpegts_network_scan0(uuid, args) == 0)
+        n++;
       tvh_mutex_unlock(&global_lock);
     }
+    /* (none is scanned: as for one network) */
+    if (n == 0)
+      return EINVAL;
   } else if ((uuid = htsmsg_field_get_str(f))) {
     tvh_mutex_lock(&global_lock);
-    mn = mpegts_network_find(uuid);
-    if (mn && mn->mn_scan)
-      mn->mn_scan(mn);
+    r = api_mpegts_network_scan0(uuid, args);
     tvh_mutex_unlock(&global_lock);
-    if (!mn)
-      return ENOENT;
+    return r;
   } else {
     return EINVAL;
   }
 
   return 0;
+}
+
+/* a user scan of muxes (uuid: one or a list), through the ways asked for
+ * (path, as for a network) */
+static int
+api_mpegts_mux_scan
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *uuids, *one = NULL;
+  mpegts_mux_t *mm;
+  const char *uuid;
+  int paths, n = 0;
+
+  if (!(f = htsmsg_field_find(args, "uuid")))
+    return EINVAL;
+  if ((uuids = htsmsg_field_get_list(f)) == NULL) {
+    if ((uuid = htsmsg_field_get_str(f)) == NULL)
+      return EINVAL;
+    uuids = one = htsmsg_create_list();
+    htsmsg_add_str(one, NULL, uuid);
+  }
+  tvh_mutex_lock(&global_lock);
+#if ENABLE_LINUXDVB
+  /* (no way asked for: each network of the muxes is asked once where its
+   * dish stands - the global lock is let go meanwhile, the muxes are found
+   * again after it) */
+  if (htsmsg_get_str(args, "path") == NULL) {
+    htsmsg_t *nets = htsmsg_create_map();
+    char ubuf[UUID_HEX_SIZE];
+    HTSMSG_FOREACH(f, uuids)
+      if ((uuid = htsmsg_field_get_str(f)) && (mm = mpegts_mux_find(uuid)))
+        htsmsg_set_u32(nets, idnode_uuid_as_str(&mm->mm_network->mn_id, ubuf), 1);
+    HTSMSG_FOREACH(f, nets)
+      linuxdvb_path_scan_ask(htsmsg_field_name(f));
+    htsmsg_destroy(nets);
+  }
+#endif
+  HTSMSG_FOREACH(f, uuids) {
+    if (!(uuid = htsmsg_field_get_str(f)) || !(mm = mpegts_mux_find(uuid)))
+      continue;
+    if ((paths = api_mpegts_scan_paths(args, mm->mm_network)) < 0)
+      continue;
+    if (paths)
+      mpegts_mux_scan_paths(mm, paths);
+    else
+      mpegts_mux_scan_state_set(mm, MM_SCAN_STATE_PEND);
+    n++;
+  }
+  tvh_mutex_unlock(&global_lock);
+  htsmsg_destroy(one);
+  return n ? 0 : EINVAL;
 }
 
 /* the live view of the PIDs of a mux (mpegts_pidlive.c): "check" whether
@@ -301,7 +417,7 @@ api_mpegts_network_blindscan
                                htsmsg_get_u32_or_default(args, "end", 0),
                                /* lock the new carriers: from this SNR (0.01 dB) */
                                htsmsg_get_s32_or_default(args, "lock_snr", -1),
-                               &err);
+                               api_mpegts_path_arg(args), &err);
   tvh_mutex_unlock(&global_lock);
   *resp = htsmsg_create_map();
   htsmsg_add_bool(*resp, "started", r == 0);
@@ -327,10 +443,16 @@ api_mpegts_network_blindscan_tune
     tvh_mutex_unlock(&global_lock);
     return ENOENT;
   }
-  r = linuxdvb_blindscan_tune(mn, htsmsg_get_u32_or_default(args, "freq", 0),
+  /* "mux": the transponder that is meant (two of a network may be at one
+   * frequency: a frequency alone would take the nearest); "freq", "pol"
+   * and "sr" say where the carrier is, without them it is where the mux
+   * has it. Without "mux" the transponder at the frequency, or a new one */
+  r = linuxdvb_blindscan_tune(mn, htsmsg_get_str(args, "mux"),
+                              htsmsg_get_u32_or_default(args, "freq", 0),
                               htsmsg_get_str(args, "pol"),
                               htsmsg_get_u32_or_default(args, "sr", 0),
-                              htsmsg_get_u32_or_default(args, "range", 0), &err, muxuuid);
+                              htsmsg_get_u32_or_default(args, "range", 0),
+                              api_mpegts_path_arg(args), &err, muxuuid);
   tvh_mutex_unlock(&global_lock);
   *resp = htsmsg_create_map();
   htsmsg_add_bool(*resp, "started", r == 0);
@@ -360,9 +482,9 @@ api_mpegts_network_blindscan_stop
 /* the live view of a network: starts it, or takes the window and keeps it
  * on (the page asks every few seconds); with "lock" (a carrier's freq and
  * sr, freq 0 none) the second tuner. The answer: whether it runs
- * ("started") and which run it is (its messages have it), else why not
- * ("error"; "ending": the one before has not ended yet, ask again);
- * "lock_error": it runs, the second tuner does not */
+ * ("started"), which run it is (its messages have it) and the way it takes,
+ * else why not ("error"; "ending": the one before has not ended yet, ask
+ * again); "lock_error": it runs, the second tuner does not */
 static int
 api_mpegts_network_blindscan_live
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
@@ -381,17 +503,19 @@ api_mpegts_network_blindscan_live
   }
   r = linuxdvb_blindscan_live(mn, htsmsg_get_u32_or_default(args, "freq", 0),
                               htsmsg_get_u32_or_default(args, "span", 0),
-                              htsmsg_get_str(args, "pol"), &run, &err);
+                              htsmsg_get_str(args, "pol"), api_mpegts_path_arg(args), &run, &err);
   if (r == 0 && htsmsg_get_str(args, "lock") != NULL)
     linuxdvb_blindscan_live_lock(mn, htsmsg_get_u32_or_default(args, "lock_freq", 0),
                                  htsmsg_get_u32_or_default(args, "lock_sr", 0), &lock_err);
   tvh_mutex_unlock(&global_lock);
   *resp = htsmsg_create_map();
   htsmsg_add_bool(*resp, "started", r == 0);
-  if (r == 0)
+  if (r == 0) {
     htsmsg_add_u32(*resp, "run", run.id);
-  else if (r == EINPROGRESS)
+    htsmsg_add_str(*resp, "path", run.path == MM_PATH_ROTOR ? "rotor" : "fixed");
+  } else if (r == EINPROGRESS) {
     htsmsg_add_bool(*resp, "ending", 1);
+  }
   if (err)
     htsmsg_add_str(*resp, "error", err);
   if (lock_err)
@@ -692,6 +816,7 @@ api_mpegts_init ( void )
     { "mpegts/network/blindscan_live", ACCESS_ADMIN, api_mpegts_network_blindscan_live, NULL },
 #endif
     { "mpegts/mux/grid",           ACCESS_ADMIN, api_idnode_grid,  api_mpegts_mux_grid },
+    { "mpegts/mux/scan",           ACCESS_ADMIN, api_mpegts_mux_scan, NULL },
     { "mpegts/mux/pids",           ACCESS_ADMIN, api_mpegts_mux_pids, NULL },
     { "mpegts/mux/class",          ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_mux_class },
     { "mpegts/service/grid",       ACCESS_ADMIN, api_idnode_grid,  api_mpegts_service_grid },

@@ -958,23 +958,20 @@ linuxdvb_satconf_type_list ( void *p, const char *lang )
  * Frontend callbacks
  */
 
-linuxdvb_satconf_ele_t *
-linuxdvb_satconf_find_ele( linuxdvb_satconf_t *ls, mpegts_mux_t *mux )
+/* the way the satconf receives the mux: through a rotor or a fixed dish */
+int
+linuxdvb_satconf_get_path
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )
 {
-  linuxdvb_satconf_ele_t *lse;
-
-  TAILQ_FOREACH(lse, &ls->ls_elements, lse_link) {
-    if (idnode_set_exists(lse->lse_networks, &mux->mm_network->mn_id))
-      return lse;
-  }
-  return NULL;
+  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mm, MM_PATH_NONE);
+  return lse ? linuxdvb_path_of_ele(lse) : MM_PATH_NONE;
 }
 
 int
 linuxdvb_satconf_get_priority
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )
 {
-  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mm);
+  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mm, MM_PATH_NONE);
   return lse ? lse->lse_priority : 0;
 }
 
@@ -985,6 +982,7 @@ linuxdvb_satconf_post_stop_mux
   linuxdvb_satconf_ele_t *lse = ls->ls_diseqc_lse;
 
   ls->ls_mmi = NULL;
+  ls->ls_mmi_lse = NULL;
   ls->ls_drive = NULL;
   ls->ls_diseqc_orphan = 0;
   /* a DiSEqC wait counts while its timer runs: the tune it went on with
@@ -1083,14 +1081,15 @@ linuxdvb_satconf_power_save
 }
 
 /*
- * Tuning the mux would move the dish: its rotor went somewhere else last,
- * or it was not moved from here yet (where it stands is not known then)
+ * Tuning the mux through the way would move the dish: its rotor went
+ * somewhere else last, or it was not moved from here yet (where it stands
+ * is not known then)
  */
 int
 linuxdvb_satconf_dish_elsewhere
-  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm, int path )
 {
-  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mm);
+  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mm, path);
 
   return lse && lse->lse_rotor && !linuxdvb_rotor_positioned(lse->lse_rotor, ls);
 }
@@ -1104,7 +1103,7 @@ int
 linuxdvb_satconf_get_grace
   ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm, int nomove )
 {
-  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mm);
+  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mm, MM_PATH_NONE);
   if (lse == NULL)
     return 0;
 
@@ -1485,7 +1484,7 @@ linuxdvb_satconf_blindscan_dir ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )
 {
   dvb_mux_t *lm = (dvb_mux_t *)mm;
 
-  return linuxdvb_satconf_blindscan_ele_dir(linuxdvb_satconf_find_ele(ls, mm),
+  return linuxdvb_satconf_blindscan_ele_dir(linuxdvb_satconf_find_ele(ls, mm, MM_PATH_NONE),
            lm->lm_tuning.dmc_fe_freq,
            dvb_polarisation_same_side(lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
                                       DVB_POLARISATION_VERTICAL));
@@ -1521,7 +1520,7 @@ linuxdvb_satconf_blindscan_ref ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )
 {
   dvb_mux_t *lm = (dvb_mux_t *)mm;
 
-  return linuxdvb_satconf_blindscan_ele_ref(linuxdvb_satconf_find_ele(ls, mm),
+  return linuxdvb_satconf_blindscan_ele_ref(linuxdvb_satconf_find_ele(ls, mm, MM_PATH_NONE),
            lm->lm_tuning.dmc_fe_freq,
            dvb_polarisation_same_side(lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
                                       DVB_POLARISATION_VERTICAL));
@@ -1833,7 +1832,7 @@ linuxdvb_satconf_rf_retry_cb ( void *o )
 
   if (ls->ls_mmi == NULL)
     return;
-  lse = linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux);
+  lse = ls->ls_mmi_lse ?: linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux, MM_PATH_NONE);
   if (lse == NULL || linuxdvb_satconf_ele_tune(lse))
     linuxdvb_satconf_tune_failed(ls, 1);
 }
@@ -1844,10 +1843,10 @@ linuxdvb_satconf_lnb_freq
   ( linuxdvb_satconf_t *ls, mpegts_mux_instance_t *mmi )
 {
   int f;
-  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mmi->mmi_mux);
+  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mmi->mmi_mux, MM_PATH_NONE);
   dvb_mux_t              *lm  = (dvb_mux_t*)mmi->mmi_mux;
 
-  if (!lse->lse_lnb)
+  if (!lse || !lse->lse_lnb)
     return -1;
 
   f = lse->lse_lnb->lnb_freq(lse->lse_lnb, lm);
@@ -1870,7 +1869,7 @@ linuxdvb_satconf_start_mux
   ( linuxdvb_satconf_t *ls, mpegts_mux_instance_t *mmi, int skip_diseqc )
 {
   int r, f;
-  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mmi->mmi_mux);
+  linuxdvb_satconf_ele_t *lse = linuxdvb_satconf_find_ele(ls, mmi->mmi_mux, MM_PATH_NONE);
   linuxdvb_frontend_t    *lfe;
 
   /* skip_diseqc: the frontend of the satconf joins an RF input in use (its
@@ -1917,6 +1916,7 @@ linuxdvb_satconf_start_mux
    * linuxdvb_rotor_tune()) */
   linuxdvb_satconf_end_wait(ls, lfe);
   ls->ls_mmi        = mmi;
+  ls->ls_mmi_lse    = lse;
   ls->ls_diseqc_idx = 0;
   ls->ls_rf_retries = 0;
   mtimer_disarm(&ls->ls_rf_timer);
@@ -1951,32 +1951,39 @@ linuxdvb_satconf_reset
  */
 int
 linuxdvb_satconf_rf_input_fits
-  ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm )
+  ( linuxdvb_satconf_t *ls, linuxdvb_satconf_t *own, mpegts_mux_t *mm, int path )
 {
   linuxdvb_satconf_ele_t *lse;
 
   if (ls->ls_mmi == NULL || ls->ls_mmi->mmi_mux == NULL)
     return 0;
-  lse = linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux);
+  lse = ls->ls_mmi_lse ?: linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux, MM_PATH_NONE);
   if (lse && lse->lse_en50494)
     return 1;
-  lse = own ? linuxdvb_satconf_find_ele(own, mm) : NULL;
+  lse = own ? linuxdvb_satconf_find_ele(own, mm, path) : NULL;
   if (lse && lse->lse_en50494)
     return 1;
-  return linuxdvb_satconf_match_mux(ls, mm);
+  return linuxdvb_satconf_match_mux(ls, mm, path);
 }
 
 int
 linuxdvb_satconf_match_mux
-  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm )
+  ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm, int path )
 {
   mpegts_mux_instance_t *mmi = ls->ls_mmi;
 
   if (mmi == NULL || mmi->mmi_mux == NULL)
     return 1;
+  if (path < MM_PATH_NONE)
+    return 0;
 
-  linuxdvb_satconf_ele_t *lse1 = linuxdvb_satconf_find_ele(ls, mm);
-  linuxdvb_satconf_ele_t *lse2 = linuxdvb_satconf_find_ele(ls, mmi->mmi_mux);
+  /* (the element of mm: that of the way its tune takes - a position both
+   * a fixed dish and the rotor reach has one of each, the same position
+   * through the other way is another LNB) */
+  linuxdvb_satconf_ele_t *lse1 = linuxdvb_satconf_find_ele(ls, mm, path);
+  /* (the element the LNB is set up through: the mux it was set up for may be
+   * stopped, its way of then unknown now) */
+  linuxdvb_satconf_ele_t *lse2 = ls->ls_mmi_lse ?: linuxdvb_satconf_find_ele(ls, mmi->mmi_mux, MM_PATH_NONE);
   dvb_mux_t *lm1 = (dvb_mux_t*)mmi->mmi_mux;
   dvb_mux_t *lm2 = (dvb_mux_t*)mm;
 
@@ -2149,6 +2156,37 @@ linuxdvb_satconf_ele_class_network_get( void *o )
   return idnode_set_as_htsmsg(ls->lse_networks);
 }
 
+/* the networks of the input (frontend): those of the enabled elements */
+static void
+linuxdvb_satconf_networks_apply ( linuxdvb_satconf_t *ls )
+{
+  linuxdvb_satconf_ele_t *lse;
+  htsmsg_t *l = htsmsg_create_list();
+  char ubuf[UUID_HEX_SIZE];
+  int i;
+
+  TAILQ_FOREACH(lse, &ls->ls_elements, lse_link)
+    if (lse->lse_enabled)
+      for (i = 0; i < lse->lse_networks->is_count; i++)
+        htsmsg_add_str(l, NULL, idnode_uuid_as_str(lse->lse_networks->is_array[i], ubuf));
+  mpegts_input_class_network_set(ls->ls_frontend, l);
+  htsmsg_destroy(l);
+}
+
+/* an element is switched on or off: its networks come to the input or go,
+ * and what is tuned through one switched off ends (its clients take
+ * another element or tuner) */
+static void
+linuxdvb_satconf_ele_class_enabled_notify ( void *o, const char *lang )
+{
+  linuxdvb_satconf_ele_t *lse = o;
+  linuxdvb_satconf_t *ls = lse->lse_parent;
+
+  linuxdvb_satconf_networks_apply(ls);
+  if (!lse->lse_enabled)
+    linuxdvb_frontend_ele_gone(ls, lse);
+}
+
 static int
 linuxdvb_satconf_ele_class_network_set( void *o, const void *p )
 {
@@ -2159,7 +2197,6 @@ linuxdvb_satconf_ele_class_network_set( void *o, const void *p )
   htsmsg_field_t *f;
   const char *str;
   int i, save;
-  char ubuf[UUID_HEX_SIZE];
 
   HTSMSG_FOREACH(f, msg) {
     if (!(str = htsmsg_field_get_str(f))) continue;
@@ -2179,19 +2216,7 @@ linuxdvb_satconf_ele_class_network_set( void *o, const void *p )
     /* update the local (antenna satconf) network list */
     idnode_set_free(ls->lse_networks);
     ls->lse_networks = n;
-    /* update the input (frontend) network list */
-    htsmsg_t *l = htsmsg_create_list();
-    linuxdvb_satconf_t *sc = ls->lse_parent;
-    linuxdvb_satconf_ele_t *lse;
-    TAILQ_FOREACH(lse, &sc->ls_elements, lse_link) {
-      for (i = 0; i < lse->lse_networks->is_count; i++) {
-        if (!lse->lse_enabled) continue;
-        htsmsg_add_str(l, NULL,
-                       idnode_uuid_as_str(lse->lse_networks->is_array[i], ubuf));
-      }
-    }
-    mpegts_input_class_network_set(ls->lse_parent->ls_frontend, l);
-    htsmsg_destroy(l);
+    linuxdvb_satconf_networks_apply(ls->lse_parent);
   } else {
     idnode_set_free(n);
   }
@@ -2208,6 +2233,7 @@ linuxdvb_satconf_network_delete1
     if (idnode_set_remove(lse->lse_networks, &mn->mn_id) && delconf)
       idnode_changed(&lse->lse_id);
 }
+
 
 /*
  * A network is deleted: out of the network lists of all satconf elements,
@@ -2392,6 +2418,7 @@ const idclass_t linuxdvb_satconf_ele_class =
       .id       = "enabled",
       .name     = N_("Enabled"),
       .off      = offsetof(linuxdvb_satconf_ele_t, lse_enabled),
+      .notify   = linuxdvb_satconf_ele_class_enabled_notify,
     },
     {
       .type     = PT_STR,
@@ -2491,6 +2518,9 @@ linuxdvb_satconf_ele_destroy ( linuxdvb_satconf_ele_t *ls )
    * would count as "switch already set" */
   if (lsp->ls_last_switch == ls)
     lsp->ls_last_switch = NULL;
+  /* ... and the one the LNB is set up through (it is then not known) */
+  if (lsp->ls_mmi_lse == ls)
+    lsp->ls_mmi_lse = NULL;
   TAILQ_REMOVE(&ls->lse_parent->ls_elements, ls, lse_link);
   idnode_save_check(&ls->lse_id, 1);
   idnode_unlink(&ls->lse_id);

@@ -660,7 +660,10 @@ pidlive_top ( mpegts_mux_t *mm )
 
 /* The paths a view may use to reach top, in the order they are tried, as
  * subscription flags; returns their number (at most PIDLIVE_PATHS). The
- * first entry is the default path of all background work.
+ * first entry is the default path of all background work. Where a fixed
+ * dish and a rotor both reach the position, background work never uses the
+ * rotor, so the view asks for the rotor explicitly as a second path: for a
+ * mux that only the rotor receives, and while the fixed dish is busy.
  * SUBSCRIPTION_NOMOVE keeps the dish in place on either path */
 #define PIDLIVE_PATHS 2
 
@@ -670,6 +673,11 @@ pidlive_paths ( mpegts_mux_t *top, int *paths )
   int n = 0;
 
   paths[n++] = 0;
+#if ENABLE_LINUXDVB
+  if (linuxdvb_path_of_network(top->mm_network) ==
+      ((1 << MM_PATH_FIXED) | (1 << MM_PATH_ROTOR)))
+    paths[n++] = SUBSCRIPTION_PATH_ROTOR;
+#endif
   return n;
 }
 
@@ -920,7 +928,7 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_
   htsmsg_t *rcs = NULL, *l = NULL, *uuids, *carried;
   pidlive_sec_t *s;
   char *hex;
-  int still, turn;
+  int still, turn, path;
 
   if (mm == NULL)
     return NULL;
@@ -970,6 +978,15 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_
     mi->mi_display_name(mi, buf, sizeof(buf));
     htsmsg_add_str(m, "tuner", buf);
   }
+  /* the way the mux is tuned through now (a satellite mux a fixed dish and
+   * a rotor both reach; of a sub-mux the way of its transponder): a capture
+   * of the view takes the same way, so it joins this tune and no dish is
+   * turned for it */
+  path = mpegts_mux_path_tuned(mm);
+  if (path == MM_PATH_FIXED)
+    htsmsg_add_str(m, "way", "fixed");
+  else if (path == MM_PATH_ROTOR)
+    htsmsg_add_str(m, "way", "rotor");
   if (pl->pl_code != 0) {
     htsmsg_add_str(m, "error", streaming_code2txt(pl->pl_code));
     /* (it holds every dish still: whether a tuner would take the mux by

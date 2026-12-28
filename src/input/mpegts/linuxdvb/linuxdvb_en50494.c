@@ -111,7 +111,7 @@ linuxdvb_unicable_master_on_group ( linuxdvb_satconf_t *ls, uint16_t group_id )
   const linuxdvb_en50494_t *le;
 
   if (ls->ls_mmi)
-    lse = linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux);
+    lse = ls->ls_mmi_lse ?: linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux, MM_PATH_NONE);
   if (lse == NULL)
     lse = ls->ls_last_switch;
   if (lse == NULL)
