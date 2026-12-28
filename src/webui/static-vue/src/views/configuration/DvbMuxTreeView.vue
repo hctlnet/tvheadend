@@ -36,7 +36,8 @@
  *
  * Live: Comet notifications of muxes and services (collected for a
  * second) reload the networks they belong to when these are open; a
- * closed network is marked and loads when it opens.
+ * closed network is marked and loads when it opens. The server is asked
+ * for the network of a new mux or service (`idnode/load`).
  * The "On" box of a row enables a mux or service at once.
  *
  * The networks come from `mpegts/network/grid` (all of them: the muxes
@@ -58,7 +59,7 @@
  * both reach, such a scan goes through the rotor when the dish stands
  * there, else through the fixed dish; Scan of the toolbar can take one way
  * for the selection, or both. The network is then reloaded every 2 s until
- * these scans are over.
+ * these scans are over (or until no mux has ended for ten minutes).
  *
  * Services: expanding a mux shows what it holds on one level below it -
  * its sub-muxes, groups and finds, then its services (type, SID, CA
@@ -184,10 +185,12 @@ import { serialized } from '@/utils/serialized'
 import { formatMuxFrequency } from './muxFrequency'
 import { allBothWays, hasBothWays, scanWayActions, type ScanWay } from './scanWays'
 import { offersBissKey } from './bissKey'
+import { subMuxesOf } from './blindscan'
 import {
   columnLabel,
   COLUMN_PRESETS,
   COLUMN_WIDTH,
+  ACTION_WIDTH,
   FIXED_WIDTH,
   NAME_MIN_WIDTH,
   CUSTOM_VIEW,
@@ -258,6 +261,7 @@ import {
   tuningLabel,
   type DecapStage,
   type IdFormat,
+  type LoadedServices,
   type MuxHead,
   type MuxRow,
   type MuxTreeNode,
@@ -315,6 +319,8 @@ interface FlatRow {
   hasChildren: boolean
   open: boolean
   loading?: boolean
+  /* stands for the services of a mux that the Hide mode leaves out: their number */
+  hidden?: number
   /* a network or transponder row: its name uses the address column too (a
    * transponder: its tuning there) */
   wide?: boolean
@@ -453,7 +459,7 @@ const serviceList = computed(() => listOf(SERVICE_FIELDS, 'service'))
 /* a field chosen that the rows loaded do not have yet: they load again */
 watch(muxList, (now, before) => {
   if (!listAddsField(now, before)) return
-  for (const net of networks.value) if (trees.value[net.uuid]) void loadMuxes(net, false)
+  for (const net of networks.value) if (hasMuxes(net.uuid)) void loadMuxes(net, false)
 })
 watch(serviceList, (now, before) => {
   if (!listAddsField(now, before)) return
@@ -491,7 +497,7 @@ function fieldCellText(r: FlatRow, fc: FieldColumn): string {
 const tableMinWidth = computed(() => {
   const columns = TREE_COLUMNS.reduce((n, c) => n + (col.value[c] ? COLUMN_WIDTH[c] : 0), 0)
   const fields = fieldCols.value.reduce((n, c) => n + c.width, 0)
-  return `${NAME_MIN_WIDTH + FIXED_WIDTH.select + FIXED_WIDTH.on + FIXED_WIDTH.action + columns + fields}px`
+  return `calc(${NAME_MIN_WIDTH + FIXED_WIDTH.select + FIXED_WIDTH.on + columns + fields}px + ${ACTION_WIDTH})`
 })
 const px = (n: number) => ({ width: `${n}px` })
 
@@ -550,6 +556,7 @@ function setLoadError(what: string, e?: unknown) {
 const loadNetworks = serialized<void>(fetchNetworks, () => 'networks')
 
 async function fetchNetworks() {
+  const namesBefore = new Map(networks.value.map((n) => [n.uuid, n.serverName]))
   try {
     const grid = await apiCall<GridResponse<Record<string, unknown>>>('mpegts/network/grid', {
       start: 0,
@@ -575,6 +582,13 @@ async function fetchNetworks() {
     dropGoneNetworks()
   } catch (e) {
     setLoadError('networks', e)
+    return
+  }
+  /* Services are requested by the name of their network. After the network has
+   * been renamed, a request with the old name may have returned nothing. */
+  for (const n of networks.value) {
+    const before = namesBefore.get(n.uuid)
+    if (before !== undefined && before !== n.serverName) refreshServices(n)
   }
 }
 
@@ -598,6 +612,17 @@ function dropGoneNetworks() {
 /* a network that is gone by the time its muxes or services come: they
  * are not put back */
 const isKnown = (net: NetworkEntry) => networks.value.some((n) => n.uuid === net.uuid)
+/* The current entry of a network. The entries are created anew whenever the
+ * networks are loaded, while a scan that is followed or the editor of a mux may
+ * still refer to an old one. */
+const currentNet = (net: NetworkEntry) => networks.value.find((n) => n.uuid === net.uuid) ?? net
+
+/* The networks whose services are being loaded (for the muxes: loadingNets) */
+const loadingServices = new Set<string>()
+/* Loaded, or being loaded for the first time. A change makes both load again,
+ * because an answer that is on its way may be older than the change. */
+const hasMuxes = (uuid: string) => !!trees.value[uuid] || loadingNets.value.has(uuid)
+const hasServices = (uuid: string) => !!services.value[uuid] || loadingServices.has(uuid)
 
 /* The stages of the server: what the sub-mux dialog offers, the titles of
  * the group rows. A server without them (or a failed load: "Reload" asks
@@ -710,7 +735,9 @@ function loadServices(net: NetworkEntry): Promise<void> {
   return loadServicesOf(net)
 }
 
-async function fetchServices(net: NetworkEntry) {
+async function fetchServices(asked: NetworkEntry) {
+  const net = currentNet(asked)
+  loadingServices.add(net.uuid)
   try {
     const grid = await apiCall<GridResponse<ServiceRow>>('mpegts/service/grid', {
       start: 0,
@@ -728,12 +755,14 @@ async function fetchServices(net: NetworkEntry) {
     setLoadError(`services:${net.uuid}`)
   } catch (e) {
     if (isKnown(net)) setLoadError(`services:${net.uuid}`, e)
+  } finally {
+    loadingServices.delete(net.uuid)
   }
 }
 
-/* once loaded, the services follow scans and edits */
+/* once requested, the services follow scans and edits */
 function refreshServices(net: NetworkEntry) {
-  if (services.value[net.uuid]) void loadServices(net)
+  if (hasServices(net.uuid)) void loadServices(net)
 }
 
 function serviceTitle(s: ServiceRow): string {
@@ -817,7 +846,12 @@ function onHelp() {
 const noMuxes = computed(() => networksLoaded.value && networks.value.every((n) => muxCount(n) === 0))
 /* a filter is on and no row is left, with all loaded that it looks at */
 const nothingFound = computed(
-  () => filterOn.value && networksLoaded.value && visible.value.length === 0 && loadingNets.value.size === 0,
+  () =>
+    filterOn.value &&
+    networksLoaded.value &&
+    visible.value.length === 0 &&
+    loadingNets.value.size === 0 &&
+    !searching.value,
 )
 
 /* Play: a mux or a service in the external player, as the Play column of
@@ -848,9 +882,9 @@ async function reload() {
   if (!stagesLoaded) void loadStages()
   await loadNetworks()
   const svcNets = new Map(servicesWanted.value)
-  for (const n of networks.value) if (services.value[n.uuid]) svcNets.set(n.uuid, n)
+  for (const n of networks.value) if (hasServices(n.uuid)) svcNets.set(n.uuid, n)
   const wanted = (n: NetworkEntry) =>
-    !!trees.value[n.uuid] || (muxCount(n) > 0 && (expanded.value.has(n.uuid) || filterOn.value))
+    hasMuxes(n.uuid) || (muxCount(n) > 0 && (expanded.value.has(n.uuid) || filterOn.value))
   for (const n of networks.value) {
     if (!wanted(n)) setLoadError(`muxes:${n.uuid}`)
     if (!svcNets.has(n.uuid)) setLoadError(`services:${n.uuid}`)
@@ -870,13 +904,16 @@ function topNodes(tree: MuxTreeNode[]): MuxTreeNode[] {
   return tree.filter((n) => n.children.length > 0 || n.orphan || !!n.radio)
 }
 
-/* Filter: text (muxes, optionally service names), state */
+/* Filter: text (muxes, optionally service names), state. The text is sent to the
+ * server as it was typed, because it depends on the locale of the server whether
+ * the case of an umlaut is ignored. */
 const filterText = ref('')
 const filterQuery = ref('')
+const filterLower = computed(() => filterQuery.value.toLowerCase())
 let filterTimer: number | undefined
 watch(filterText, (v) => {
   window.clearTimeout(filterTimer)
-  filterTimer = window.setTimeout(() => (filterQuery.value = v.trim().toLowerCase()), 250)
+  filterTimer = window.setTimeout(() => (filterQuery.value = v.trim()), 250)
 })
 const stateFilter = ref<'all' | 'failed' | 'disabled'>('all')
 const searchServices = ref(false)
@@ -945,13 +982,17 @@ onBeforeUnmount(() => window.clearTimeout(filterTimer))
 /* another filter: what it opens is open again */
 watch([filterQuery, stateFilter, searchServices, onlyWithSubMuxes, ageFilter, ageSince], () => (filterClosed.value = new Set()))
 
-/* a row with no mux behind it matches by its text only */
-function muxMatches(n: MuxTreeNode): boolean {
-  if (ageOn.value) return false
-  if (filterQuery.value && !muxSearchText(n).includes(filterQuery.value)) return false
+/* Is the mux in the selected state? A row without a mux has none. */
+function stateMatches(n: MuxTreeNode): boolean {
   if (stateFilter.value === 'all') return true
   if (n.virtual) return false
   return stateFilter.value === 'failed' ? n.row.scan_result === SCAN_RESULT_FAIL : n.row.enabled !== 1
+}
+
+function muxMatches(n: MuxTreeNode): boolean {
+  if (ageOn.value) return false
+  if (filterLower.value && !muxSearchText(n).includes(filterLower.value)) return false
+  return stateMatches(n)
 }
 
 /* Services: a search on the server for the text (anywhere in the name or
@@ -966,16 +1007,30 @@ const hitsOn = computed(() => (searchServices.value && filterQuery.value !== '')
 const serviceHits = shallowRef(new Map<string, ServiceRow[]>())
 const serviceHitsShown = ref(0)
 const serviceHitsTotal = ref(0)
+/* The current search, and the one that the results belong to. The results of
+ * another search are not shown while a new one is running. */
+const searchWanted = computed(() =>
+  JSON.stringify([filterQuery.value, ageFilter.value, agePicksTime.value ? ageSince.value : '', searchHide.value]),
+)
+const searchDone = ref('')
+const searching = computed(() => hitsOn.value && searchDone.value !== searchWanted.value)
 
 const searchServiceNames = serialized<void>(fetchServiceHits, () => 'search')
 
+function setServiceHits(found: ServiceRow[], total: number) {
+  serviceHits.value = servicesByMux(found)
+  serviceHitsShown.value = found.length
+  serviceHitsTotal.value = total
+}
+
 async function fetchServiceHits() {
   if (!hitsOn.value) {
-    serviceHits.value = new Map()
-    serviceHitsShown.value = serviceHitsTotal.value = 0
+    setServiceHits([], 0)
+    searchDone.value = ''
     setLoadError('search')
     return
   }
+  const wanted = searchWanted.value
   /* The text is looked for in the name of a service and in its provider:
    * the server takes all the filters of a request together, so one request
    * for each of the two, and what both find once */
@@ -998,13 +1053,14 @@ async function fetchServiceHits() {
       for (const r of rows) found.set(r.uuid, r)
       more += Math.max((grid.total ?? 0) - rows.length, 0)
     }
-    serviceHits.value = servicesByMux([...found.values()])
-    serviceHitsShown.value = found.size
-    serviceHitsTotal.value = found.size + more
+    setServiceHits([...found.values()], found.size + more)
     setLoadError('search')
   } catch (e) {
+    /* (previous results for the same text are kept) */
+    if (searchDone.value !== wanted) setServiceHits([], 0)
     setLoadError('search', e)
   }
+  searchDone.value = wanted
 }
 
 /* what the search asks the server for: the text in this field, the age */
@@ -1020,28 +1076,28 @@ function serviceSearchFilter(field?: 'svcname' | 'provider'): Record<string, unk
 const filterResults = computed<Record<string, TreeFilterResult>>(() => {
   const out: Record<string, TreeFilterResult> = {}
   if (!filterOn.value) return out
-  const hits = hitsOn.value ? serviceHits.value : null
   for (const net of networks.value) {
-    out[net.uuid] = filterTree(
-      topNodes(trees.value[net.uuid] ?? []),
-      muxMatches,
-      (n) => !!hits && !n.virtual && hitsOf(n).length > 0,
-    )
+    out[net.uuid] = filterTree(topNodes(trees.value[net.uuid] ?? []), muxMatches, (n) => hitsOf(n).length > 0)
   }
   return out
 })
 
-/* the services of a mux the name search found, not those that carry its
- * sub-muxes (they belong to the sub-muxes) */
+/* The services of a mux that the search found, not those that carry its
+ * sub-muxes (they belong to the sub-muxes). The selected state applies
+ * to their mux: "Scan failed" shows no services of a mux whose scan succeeded. */
 function hitsOf(node: MuxTreeNode): ServiceRow[] {
+  if (!hitsOn.value || searching.value || node.virtual || !stateMatches(node)) return []
   return (serviceHits.value.get(node.row.uuid) ?? []).filter((s) => !isCarrier(node, s.sid))
 }
 
-/* the filter needs all networks (the services found hang below their
- * muxes) */
-watch(filterOn, (on) => {
-  if (!on) return
-  for (const n of networks.value) if (muxCount(n) > 0 && !trees.value[n.uuid]) void loadMuxes(n, false)
+/* The filter needs the muxes of all networks, as the services found are shown
+ * below their muxes. This includes a network that is added or gets its first
+ * mux while the filter is set. One that failed to load is not tried again
+ * before "Reload". */
+watch([filterOn, networks], () => {
+  if (!filterOn.value) return
+  for (const n of networks.value)
+    if (muxCount(n) > 0 && !hasMuxes(n.uuid) && !loadErrors.value.has(`muxes:${n.uuid}`)) void loadMuxes(n, false)
 })
 watch([searchServices, filterQuery, ageFilter, ageSince], () => void searchServiceNames())
 /* another Hide mode: the trees are built again of the muxes it leaves, the
@@ -1051,6 +1107,13 @@ watch(hideMode, () => {
   for (const net of networks.value) refreshServices(net)
   void searchServiceNames()
 })
+
+/* The services of the muxes of a network if all of them are loaded (with a Hide
+ * mode, the server leaves some out) */
+function allServicesOf(net: NetworkEntry | undefined): LoadedServices {
+  const byMux = net && serverHide.value === 'none' ? services.value[net.uuid] : undefined
+  return (node) => byMux && (byMux.get(node.row.uuid) ?? [])
+}
 
 /* the depth of the muxes of a network: below its group and its row */
 const MUX_DEPTH = 2
@@ -1083,10 +1146,21 @@ function flatRows(all: boolean): FlatRow[] {
       })
       return
     }
-    for (const svc of list.get(row.uuid) ?? [])
-      if (!isCarrier(node, svc.sid)) out.push({ key: svc.uuid, depth, service: svc, net, hasChildren: false, open: false })
+    const own = (list.get(row.uuid) ?? []).filter((svc) => !isCarrier(node, svc.sid))
+    for (const svc of own) out.push({ key: svc.uuid, depth, service: svc, net, hasChildren: false, open: false })
+    /* (otherwise the mux would open to nothing although its count shows some) */
+    if (!own.length && serverHide.value !== 'none')
+      out.push({
+        key: `${row.uuid}:services:hidden`,
+        depth,
+        net,
+        hasChildren: false,
+        open: false,
+        hidden: ownServiceCount(node),
+      })
   }
   const walk = (net: NetworkEntry, nodes: MuxTreeNode[], depth: number, f: TreeFilterResult | null, inMatch: boolean) => {
+    const loaded = allServicesOf(net)
     for (const node of nodes) {
       if (f && !inMatch && !f.show.has(node.key)) continue
       const forced = !!f && !inMatch && f.open.has(node.key) && !filterClosed.value.has(node.key)
@@ -1099,7 +1173,7 @@ function flatRows(all: boolean): FlatRow[] {
       }
       const wide = depth === MUX_DEPTH && !isSubMux(node.row)
       /* (a station is one row with its service: that is not listed below it) */
-      const svc = ownServiceCount(node) > 0 && !isOneRow(node)
+      const svc = ownServiceCount(node, loaded) > 0 && !isOneRow(node)
       const way = !!f && !inMatch && !self
       out.push({ key: node.key, depth, node, net, hasChildren: node.children.length > 0 || svc, open, wide, way })
       if (!open) continue
@@ -1333,15 +1407,9 @@ function onKeydown(ev: KeyboardEvent) {
             break
           }
       break
-    case ' ': {
-      const u = r ? selectableUuid(r) : null
-      if (u) {
-        toggleSelected(u)
-        anchor = u
-      }
-      if (r) focusNet.value = r.network ?? r.net ?? null
+    case ' ':
+      if (r) toggleRow(r)
       break
-    }
     case 'Enter':
       if (r) onRowDblclick(r)
       break
@@ -1398,14 +1466,15 @@ const selectable = computed(() => new Set(flatRows(true).map(selectableUuid)))
  * mode, because it was deleted or because its scan no longer fails, is
  * deselected, as in the lists. Otherwise it would be deleted unnoticed along
  * with whatever is selected next. A row that is only hidden inside a closed one
- * stays selected, see selectionClosed. */
+ * stays selected, see selectionClosed. While a search is running, a
+ * service that it may find again is not part of the selection, but it is kept. */
 const selection = computed(() =>
   [...selected.value]
     .filter((u) => index.value.has(u) && selectable.value.has(u))
     .map((u) => ({ uuid: u, ...(index.value.get(u) as RowEntry) })),
 )
-watch(selection, (now) => {
-  if (now.length < selected.value.size) setSelected(new Set(now.map((x) => x.uuid)))
+watch([selection, searching], ([now, busy]) => {
+  if (!busy && now.length < selected.value.size) setSelected(new Set(now.map((x) => x.uuid)))
 })
 
 /* how many of the selected rows are inside closed ones and thus not visible */
@@ -1459,6 +1528,17 @@ function onRowClick(r: FlatRow, ev: MouseEvent) {
   anchor = uuid
   if (ev.ctrlKey || ev.metaKey) toggleSelected(uuid)
   else setSelected(new Set([uuid]))
+}
+
+/* The checkbox of a row, or Space on the active one. As with a click on the
+ * row, the next Shift click selects from here, and "Add" uses its network. */
+function toggleRow(r: FlatRow) {
+  const uuid = selectableUuid(r)
+  if (uuid) {
+    toggleSelected(uuid)
+    anchor = uuid
+  }
+  focusNet.value = r.network ?? r.net ?? null
 }
 
 function toggleSelected(uuid: string) {
@@ -1616,6 +1696,20 @@ function onEditorClose() {
   editingNets = []
 }
 
+/* The number of muxes that are deleted together with the selected ones because
+ * they are unpacked from them, including those that the tree hides, but without
+ * those that are selected themselves. (nets: the networks that are deleted as a
+ * whole) */
+function selectedSubMuxes(nets: Set<string>): number {
+  const muxes = selection.value.filter((x) => x.kind === 'mux' && !nets.has(x.net.uuid))
+  const chosen = new Set(muxes.map((x) => x.uuid))
+  const below = new Set<string>()
+  for (const x of muxes)
+    for (const { row } of subMuxesOf(muxRows.get(x.net.uuid) ?? [], x.uuid))
+      if (!chosen.has(row.uuid)) below.add(row.uuid)
+  return below.size
+}
+
 async function onDelete() {
   const sel = selection.value
   if (!sel.length) return
@@ -1636,16 +1730,26 @@ async function onDelete() {
       ? t('Do you really want to delete {0}? A network is deleted with all its muxes and services.', what)
       : t('Do you really want to delete {0}?', what),
   ]
+  const below = selectedSubMuxes(new Set(sel.filter((x) => x.kind === 'network').map((x) => x.uuid)))
+  if (below)
+    question.push(
+      tn(
+        'The {0} sub-mux unpacked from the selection is deleted as well, with its services.',
+        'The {0} sub-muxes unpacked from the selection are deleted as well, with their services.',
+        below,
+      ),
+    )
   const closed = selectionClosed.value
   if (closed) question.push(tn('{0} of them is in a closed row.', '{0} of them are in closed rows.', closed))
   const ok = await confirmDialog.ask(question.join(' '), { severity: 'danger' })
   if (!ok) return
   try {
     await apiCall('idnode/delete', { uuid: JSON.stringify(sel.map((x) => x.uuid)) })
+    setSelected(new Set())
   } catch (e) {
+    /* (whatever still exists stays selected) */
     toast.error(`${t('Failed to delete')}: ${apiErrorMessage(e)}`)
   }
-  setSelected(new Set())
   if (nets) {
     void reload()
     return
@@ -1666,10 +1770,13 @@ const selectedNets = computed(() =>
   selection.value.filter((x) => x.kind === 'network' && x.net.enabled && !scanningNets.value.has(x.net.uuid)),
 )
 
-/* the networks of the selection to scan all have both ways: a scan of them
- * can take one */
-const selectionBothWays = computed(() =>
-  allBothWays([...selectedMuxes.value, ...selectedNets.value].map((x) => x.net.row)),
+/* The networks of the selection all have a fixed dish and a rotor, so one of
+ * them can be chosen for the scan. This does not work for sub-muxes alone,
+ * because they are received the same way as their transponder. */
+const selectionBothWays = computed(
+  () =>
+    (selectedNets.value.length > 0 || selectedMuxes.value.some((x) => !!x.row && !isSubMux(x.row))) &&
+    allBothWays([...selectedMuxes.value, ...selectedNets.value].map((x) => x.net.row)),
 )
 
 function onScanSelection(path?: ScanWay) {
@@ -1704,9 +1811,12 @@ const scanActions = computed<ActionDef[]>(() => {
 const SCAN_POLL_MS = 2000
 /* a closed network shows of its scan only "scanning… · N" and its end */
 const SCAN_POLL_CLOSED_MS = 10000
-const SCAN_POLL_MAX_MS = 600000 /* 10 min */
+/* a scan is no longer followed if no mux has ended for this long */
+const SCAN_STALL_MS = 600000 /* 10 min */
 const scanning = new Map<string, Set<string>>()
 const scanPolls = new Map<string, number>()
+/* the time at which this happens, by network */
+const scanUntil = new Map<string, number>()
 /* the networks scanned as a whole: all their muxes count */
 const scanningNets = shallowRef(new Set<string>())
 
@@ -1723,22 +1833,36 @@ function networkScanLeft(net: NetworkEntry): number {
  * after the requests that started it) */
 let disposed = false
 
-/* the next reload is timed when one is done: no pile-up on a slow server */
+/* The muxes of a network that are still queued or being scanned in the scans
+ * that are followed. The idle queue does not count, because muxes stay in it
+ * for good. */
+function scansLeft(net: NetworkEntry): Set<string> {
+  const all = scanningNets.value.has(net.uuid)
+  const uuids = scanning.get(net.uuid)
+  const left = (muxRows.get(net.uuid) ?? []).filter((r) => (all || uuids?.has(r.uuid)) && scanQueued(r))
+  return new Set(left.map((r) => r.uuid))
+}
+
+/* The next reload is scheduled when the previous one is done, so that requests
+ * do not pile up on a slow server. A scan of a satellite can take long. It is
+ * followed as long as muxes keep ending, and another scan restarts the time. */
 function pollScans(net: NetworkEntry) {
-  if (disposed || scanPolls.has(net.uuid)) return
-  const until = Date.now() + SCAN_POLL_MAX_MS
+  if (disposed) return
+  const goOn = () => scanUntil.set(net.uuid, Date.now() + SCAN_STALL_MS)
+  goOn()
+  if (scanPolls.has(net.uuid)) return
   const period = () => (openNets.value.has(net.uuid) ? SCAN_POLL_MS : SCAN_POLL_CLOSED_MS)
+  let before = new Set<string>()
   const tick = async () => {
     await loadMuxes(net, false)
     /* stopped meanwhile: the view is gone */
     if (!scanPolls.has(net.uuid)) return
-    const uuids = scanning.get(net.uuid) ?? new Set<string>()
-    const all = scanningNets.value.has(net.uuid)
-    /* the idle queue does not count: a mux rotates there for good */
-    const busy = (nodes: MuxTreeNode[]): boolean =>
-      nodes.some((n) => (!n.virtual && (all || uuids.has(n.row.uuid)) && scanQueued(n.row)) || busy(n.children))
-    if (Date.now() >= until || !busy(trees.value[net.uuid] ?? [])) {
+    const left = scansLeft(net)
+    if ([...before].some((u) => !left.has(u))) goOn()
+    before = left
+    if (!left.size || Date.now() >= (scanUntil.get(net.uuid) ?? 0)) {
       scanPolls.delete(net.uuid)
+      scanUntil.delete(net.uuid)
       scanning.delete(net.uuid)
       setNetScanning(net, false)
       refreshServices(net)
@@ -1868,74 +1992,110 @@ function redeemStale() {
   }
 }
 watch([openNets, staleMuxes, staleServices, filterOn], redeemStale)
+/* the muxes and services that were changed or deleted, and the new ones */
 const pendingMux = new Set<string>()
 const pendingSvc = new Set<string>()
-let pendingMuxCreate = false
-let pendingSvcCreate = false
+const pendingNewMux = new Set<string>()
+const pendingNewSvc = new Set<string>()
 let pendingNetworks = false
 let cometTimer: number | undefined
 
 function onNotification(kind: 'mux' | 'service' | 'network', msg: IdnodeNotification) {
   const uuids = [...(msg.change ?? []), ...(msg.delete ?? [])]
-  const created = (msg.create ?? []).length > 0
-  if (!uuids.length && !created) return
+  const created = msg.create ?? []
+  if (!uuids.length && !created.length) return
   if (kind === 'network') pendingNetworks = true
-  else if (kind === 'mux') {
-    for (const u of uuids) pendingMux.add(u)
-    if (created) pendingMuxCreate = true
-  } else {
-    for (const u of uuids) pendingSvc.add(u)
-    if (created) pendingSvcCreate = true
+  else {
+    const [known, fresh] = kind === 'mux' ? [pendingMux, pendingNewMux] : [pendingSvc, pendingNewSvc]
+    for (const u of uuids) known.add(u)
+    for (const u of created) fresh.add(u)
+    /* The number of muxes of the network has changed. The server reports a
+     * change of the network only if the new mux is scanned. */
+    if (kind === 'mux' && (created.length || msg.delete?.length)) pendingNetworks = true
   }
   if (cometTimer === undefined) cometTimer = window.setTimeout(applyNotifications, 1000)
 }
 
+/* What is requested for a row that is not known yet. A mux has the uuid of its
+ * network; a service has its mux and the name of its network. */
+interface NewRow {
+  network_uuid?: string
+  multiplex_uuid?: string
+  network?: string
+}
+
+/* The networks of these muxes or services, by uuid. A message only names the
+ * row, so the server is asked. If it does not answer, it may be any of the
+ * networks. */
+async function networksOfNew(uuids: Set<string>, netOfMux: Map<string, string>): Promise<string[]> {
+  if (!uuids.size) return []
+  let rows: NewRow[] | undefined
+  try {
+    const grid = await apiCall<GridResponse<NewRow>>('idnode/load', {
+      uuid: JSON.stringify([...uuids]),
+      grid: 1,
+      list: 'network_uuid,multiplex_uuid,network',
+    })
+    rows = grid.entries
+  } catch {
+    /* (rows stays undefined) */
+  }
+  if (!rows) return networks.value.map((n) => n.uuid)
+  const out = new Set<string>()
+  for (const r of rows) {
+    const uuid = r.network_uuid ?? netOfMux.get(r.multiplex_uuid ?? '')
+    if (uuid) out.add(uuid)
+    else for (const n of networks.value) if (n.serverName === r.network) out.add(n.uuid)
+  }
+  return [...out]
+}
+
 async function applyNotifications() {
   cometTimer = undefined
-  const muxNets = new Set<NetworkEntry>()
-  const svcNets = new Set<NetworkEntry>()
+  /* the networks whose muxes or services are loaded again, by uuid */
+  const muxNets = new Set<string>()
+  const svcNets = new Set<string>()
   /* the network of a mux by the rows loaded, not by the trees: a tree
    * leaves out what Hide leaves out, and a mux enabled again elsewhere is
    * to come back */
-  if (pendingMux.size) {
-    const netOfMux = new Map<string, NetworkEntry>()
-    for (const net of networks.value)
-      for (const r of muxRows.get(net.uuid) ?? []) netOfMux.set(r.uuid, net)
-    for (const u of pendingMux) {
-      const net = netOfMux.get(u)
-      if (net) muxNets.add(net)
-    }
+  const netOfMux = new Map<string, string>()
+  for (const [net, rows] of muxRows) for (const r of rows) netOfMux.set(r.uuid, net)
+  for (const u of pendingMux) {
+    const net = netOfMux.get(u)
+    if (net) muxNets.add(net)
   }
   /* a service found by name only: the search runs again */
   const hit = new Set([...serviceHits.value.values()].flat().map((x) => x.uuid))
-  let search = pendingSvcCreate
-  let unknownSvc = false
-  for (const u of pendingSvc) {
-    const e = index.value.get(u)
-    if (e?.kind === 'service' && services.value[e.net.uuid]) svcNets.add(e.net)
-    else if (!e) unknownSvc = true
-    if (hit.has(u)) search = true
-  }
+  let search = pendingNewSvc.size > 0
+  const newMux = new Set(pendingNewMux)
+  const newSvc = new Set(pendingNewSvc)
   /* With a Hide mode the server leaves services out, and no list here
    * knows them: a mux that changed may be enabled again - its services
    * come with it, no message of theirs says so -, and a service that is
    * not known here may be one that shows now (enabled elsewhere, verified
    * by a scan): as a new one */
   const hide = serverHide.value !== 'none'
-  if (hide) for (const n of muxNets) if (services.value[n.uuid]) svcNets.add(n)
-  /* a new one: its network is not known here, the loaded ones reload */
-  if (pendingMuxCreate) for (const n of networks.value) if (trees.value[n.uuid]) muxNets.add(n)
-  if (pendingSvcCreate || (hide && unknownSvc))
-    for (const n of networks.value) if (services.value[n.uuid]) svcNets.add(n)
+  if (hide) for (const n of muxNets) svcNets.add(n)
+  for (const u of pendingSvc) {
+    const e = index.value.get(u)
+    if (e?.kind === 'service') svcNets.add(e.net.uuid)
+    else if (!e && hide) newSvc.add(u)
+    if (hit.has(u)) search = true
+  }
   const nets = pendingNetworks
-  pendingMux.clear()
-  pendingSvc.clear()
-  pendingMuxCreate = pendingSvcCreate = pendingNetworks = false
+  for (const set of [pendingMux, pendingSvc, pendingNewMux, pendingNewSvc]) set.clear()
+  pendingNetworks = false
   if (nets) await loadNetworks()
+  const [newMuxNets, newSvcNets] = await Promise.all([
+    networksOfNew(newMux, netOfMux),
+    networksOfNew(newSvc, netOfMux),
+  ])
+  for (const n of newMuxNets) muxNets.add(n)
+  for (const n of newSvcNets) svcNets.add(n)
   /* (the muxes of a network whose scan is followed come with its poll,
    * pollScans: one follower of a scan) */
-  for (const n of muxNets) if (!scanPolls.has(n.uuid)) markStale(staleMuxes, n.uuid, true)
-  for (const n of svcNets) markStale(staleServices, n.uuid, true)
+  for (const n of muxNets) if (hasMuxes(n) && !scanPolls.has(n)) markStale(staleMuxes, n, true)
+  for (const n of svcNets) if (hasServices(n)) markStale(staleServices, n, true)
   redeemStale()
   if (search && hitsOn.value) void searchServiceNames()
 }
@@ -2408,19 +2568,21 @@ function tsidTitle(row: MuxRow): string | undefined {
 
 /* Services and Channels: a mux with sub-muxes, and a group, count all
  * levels below */
-function countLabel(node: MuxTreeNode, what: 'svc' | 'chn'): string {
+function countLabel(node: MuxTreeNode, what: 'svc' | 'chn', net?: NetworkEntry): string {
+  const loaded = allServicesOf(net)
   if (!node.virtual && !countMuxes(node.children)) {
     const own = what === 'svc' ? node.row.num_svc : node.row.num_chn
-    return own === undefined ? '' : String(what === 'svc' ? ownServiceCount(node) : own)
+    return own === undefined ? '' : String(what === 'svc' ? ownServiceCount(node, loaded) : own)
   }
-  return String(subtreeCounts(node)[what])
+  return String(subtreeCounts(node, loaded)[what])
 }
 
 /* the services that carry its sub-muxes are not its own */
-function countTitle(node: MuxTreeNode, what: 'svc' | 'chn'): string | undefined {
+function countTitle(node: MuxTreeNode, what: 'svc' | 'chn', net?: NetworkEntry): string | undefined {
   if (node.virtual || !countMuxes(node.children)) return undefined
-  const own = what === 'svc' ? ownServiceCount(node) : (node.row.num_chn ?? 0)
-  const rest = subtreeCounts(node)[what] - own
+  const loaded = allServicesOf(net)
+  const own = what === 'svc' ? ownServiceCount(node, loaded) : (node.row.num_chn ?? 0)
+  const rest = subtreeCounts(node, loaded)[what] - own
   return tn('{0} own + {1} in sub-muxes', '{0} own + {1} in sub-muxes', rest, own, rest)
 }
 
@@ -2626,7 +2788,8 @@ onMounted(() => {
         <input v-model="onlyWithSubMuxes" type="checkbox" />
         {{ t('Only transponders with sub-muxes') }}
       </label>
-      <span v-if="hitsOn && serviceHitsTotal > serviceHitsShown" class="mux-tree__hits" role="status">
+      <span v-if="searching" class="mux-tree__searching" role="status">{{ t('Searching…') }}</span>
+      <span v-else-if="hitsOn && serviceHitsTotal > serviceHitsShown" class="mux-tree__hits" role="status">
         {{
           tn(
             'The first {0} of {1} service found: refine the filter',
@@ -2662,7 +2825,7 @@ onMounted(() => {
           </template>
           <col v-for="fc in fieldCols" :key="fc.field" :style="px(fc.width)" />
           <col :style="px(FIXED_WIDTH.on)" />
-          <col :style="px(FIXED_WIDTH.action)" />
+          <col :style="{ width: `calc(${ACTION_WIDTH})` }" />
         </colgroup>
         <thead>
           <tr aria-rowindex="1">
@@ -2670,6 +2833,7 @@ onMounted(() => {
               <input
                 type="checkbox"
                 :checked="allSelected"
+                :disabled="!visibleSelectable.length"
                 :aria-label="t('Select all shown')"
                 @change="toggleAll"
               />
@@ -2738,7 +2902,7 @@ onMounted(() => {
                 type="checkbox"
                 :checked="selected.has(selectableUuid(r) as string)"
                 :aria-label="t('Select')"
-                @click.stop="toggleSelected(selectableUuid(r) as string)"
+                @click.stop="toggleRow(r)"
                 @dblclick.stop
               />
             </td>
@@ -2773,6 +2937,9 @@ onMounted(() => {
               </template>
               <template v-else-if="r.loading">
                 <span class="mux-tree__muted">{{ t('Loading…') }}</span>
+              </template>
+              <template v-else-if="r.hidden">
+                <span class="mux-tree__muted">{{ tn('{0} service hidden', '{0} services hidden', r.hidden) }}</span>
               </template>
               <template v-else-if="r.service">
                 <template v-if="r.service.svcname">{{ r.service.svcname }}</template>
@@ -2855,11 +3022,11 @@ onMounted(() => {
                   · {{ t('idle queue') }}
                 </span>
               </td>
-              <td v-if="col.svc" class="mux-tree__num" :title="countTitle(r.node, 'svc')">
-                {{ countLabel(r.node, 'svc') }}
+              <td v-if="col.svc" class="mux-tree__num" :title="countTitle(r.node, 'svc', r.net)">
+                {{ countLabel(r.node, 'svc', r.net) }}
               </td>
-              <td v-if="col.chn" class="mux-tree__num" :title="countTitle(r.node, 'chn')">
-                {{ countLabel(r.node, 'chn') }}
+              <td v-if="col.chn" class="mux-tree__num" :title="countTitle(r.node, 'chn', r.net)">
+                {{ countLabel(r.node, 'chn', r.net) }}
               </td>
             </template>
             <!-- a group or a find: no mux, the sums of the sub-muxes below it -->
@@ -2881,10 +3048,10 @@ onMounted(() => {
               </td>
               <td v-if="col.scan" />
               <td v-if="col.svc" class="mux-tree__num">
-                {{ r.virtual.children.length ? countLabel(r.virtual, 'svc') : '' }}
+                {{ r.virtual.children.length ? countLabel(r.virtual, 'svc', r.net) : '' }}
               </td>
               <td v-if="col.chn" class="mux-tree__num">
-                {{ r.virtual.children.length ? countLabel(r.virtual, 'chn') : '' }}
+                {{ r.virtual.children.length ? countLabel(r.virtual, 'chn', r.net) : '' }}
               </td>
             </template>
             <template v-else-if="r.service">
@@ -2926,7 +3093,7 @@ onMounted(() => {
             </template>
             <td v-else-if="spanColumns" :colspan="spanColumns" />
             <!-- the fields of the grids: a row shows those its kind has, as its grid does -->
-            <template v-if="!r.loading && !r.group">
+            <template v-if="!r.loading && !r.hidden && !r.group">
               <td v-for="fc in fieldCols" :key="fc.field" class="mux-tree__field" :data-field="fc.field">
                 <component
                   :is="fieldCell(r, fc)?.def.cellComponent"
@@ -3173,6 +3340,11 @@ onMounted(() => {
   font-size: var(--tvh-text-sm);
 }
 
+.mux-tree__searching {
+  color: var(--tvh-text-muted);
+  font-size: var(--tvh-text-sm);
+}
+
 .mux-tree__count {
   margin-left: auto;
   color: var(--tvh-text-muted);
@@ -3321,7 +3493,6 @@ onMounted(() => {
   text-align: center;
 }
 
-.mux-tree__scan,
 /* (the buttons of the action menu: as small as the others of the toolbar) */
 .mux-tree__service-actions :deep(.action-menu__btn) {
   height: 29px;
@@ -3329,6 +3500,7 @@ onMounted(() => {
   font-size: var(--tvh-text-sm);
 }
 
+.mux-tree__scan,
 .mux-tree__play,
 .mux-tree__info-btn,
 .mux-tree__key,

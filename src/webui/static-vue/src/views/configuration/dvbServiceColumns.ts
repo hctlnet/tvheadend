@@ -24,6 +24,10 @@ import PlayCell from '@/components/PlayCell.vue'
  * integer (`prop_read_value` in `prop.c:318` for PT_INT) — only
  * the editor's `prop.enum` metadata carries the resolved labels.
  *
+ * These are functions because the language can change while the page
+ * is open (the setup wizard does that): the labels are translated
+ * whenever the columns are built, not once when the file is loaded.
+ *
  * Keep these in sync with the C strtabs:
  *   - `service_class_auto_list`           (`service.c:131-140`)
  *   - `service_type_auto_list`            (`service.c:142-156`)
@@ -31,12 +35,12 @@ import PlayCell from '@/components/PlayCell.vue'
  *   - `mpegts_service_eit_processing_list` (`mpegts_service.c:97-109`)
  *   - `mpegts_service_pref_capid_lock_list` (`mpegts_service.c:74-83`)
  */
-const AUTO_OPTIONS = [
+const autoOptions = () => [
   { key: 0, val: t('Auto check enabled') },
   { key: 1, val: t('Auto check disabled') },
   { key: 2, val: t('Missing In PAT/SDT') },
 ]
-const SERVICE_TYPE_OPTIONS = [
+const serviceTypeOptions = () => [
   { key: -1, val: t('Override disabled') },
   { key: 0, val: t('None') },
   { key: 6, val: t('Radio') },
@@ -45,13 +49,13 @@ const SERVICE_TYPE_OPTIONS = [
   { key: 4, val: t('FHD TV') },
   { key: 5, val: t('UHD TV') },
 ]
-const SUBTITLE_PROCESSING_OPTIONS = [
+const subtitleProcessingOptions = () => [
   { key: 0, val: t('None') },
   { key: 1, val: t('Save in Description') },
   { key: 2, val: t('Append to Description') },
   { key: 3, val: t('Prepend to Description') },
 ]
-const EIT_PROCESSING_OPTIONS = [
+const eitProcessingOptions = () => [
   { key: 0, val: t('Default (use global setting)') },
   { key: 1, val: t('None') },
   { key: 2, val: t('Actual transport stream only') },
@@ -59,7 +63,7 @@ const EIT_PROCESSING_OPTIONS = [
   { key: 4, val: t('Either') },
   { key: 5, val: t('Adaptive') },
 ]
-const PREFCAPID_LOCK_OPTIONS = [
+const prefcapidLockOptions = () => [
   { key: 0, val: t('Off') },
   { key: 1, val: t('On') },
   { key: 2, val: t('Only preferred CA PID') },
@@ -186,7 +190,7 @@ export function dvbServiceColumns(onInfo: (row: BaseRow) => void): ColumnDef[] {
       filterType: 'enum',
       width: 170,
       cellComponent: EnumNameCell,
-      enumSource: AUTO_OPTIONS,
+      enumSource: autoOptions(),
       editable: true,
     },
     { field: 'priority', sortable: true, filterType: 'numeric', width: 110, editable: true },
@@ -207,7 +211,7 @@ export function dvbServiceColumns(onInfo: (row: BaseRow) => void): ColumnDef[] {
       filterType: 'enum',
       width: 150,
       cellComponent: EnumNameCell,
-      enumSource: SERVICE_TYPE_OPTIONS,
+      enumSource: serviceTypeOptions(),
       editable: true,
     },
 
@@ -253,7 +257,7 @@ export function dvbServiceColumns(onInfo: (row: BaseRow) => void): ColumnDef[] {
       filterType: 'enum',
       width: 200,
       cellComponent: EnumNameCell,
-      enumSource: EIT_PROCESSING_OPTIONS,
+      enumSource: eitProcessingOptions(),
       editable: true,
     },
     {
@@ -262,7 +266,7 @@ export function dvbServiceColumns(onInfo: (row: BaseRow) => void): ColumnDef[] {
       filterType: 'enum',
       width: 200,
       cellComponent: EnumNameCell,
-      enumSource: SUBTITLE_PROCESSING_OPTIONS,
+      enumSource: subtitleProcessingOptions(),
       editable: true,
     },
     {
@@ -281,7 +285,7 @@ export function dvbServiceColumns(onInfo: (row: BaseRow) => void): ColumnDef[] {
       filterType: 'enum',
       width: 180,
       cellComponent: EnumNameCell,
-      enumSource: PREFCAPID_LOCK_OPTIONS,
+      enumSource: prefcapidLockOptions(),
       editable: true,
     },
     { field: 'force_caid', sortable: true, filterType: 'string', width: 140, editable: true },

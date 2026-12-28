@@ -44,6 +44,11 @@ its variant like the others; with the name of a variant the group has
 already, it is another source of that one. Once applied, the group shows it
 with the proposed services.
 
+Channels that have their variants already are listed if *Channels with
+variants too* is selected. They are shown as they are now: a service without
+a tick is not in the channel. To take a service out of the channel again,
+remove its tick and apply the group.
+
 * The **default variant** (field of the channel) is played when the client
 asks for none, and the EPG of the channel is that of this variant.
 * If no service of the wanted variant can be started, the default variant is

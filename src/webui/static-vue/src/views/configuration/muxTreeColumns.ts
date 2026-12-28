@@ -39,11 +39,16 @@ export const COLUMN_WIDTH: Record<TreeColumn, number> = {
 }
 
 /* ... of what every row has beside its name: the box that selects it, its
- * "On" box and its buttons (four of them at most: add a sub-mux, info, play,
- * scan); and of the name at least - a table narrower than all of this
+ * "On" box; and of the name at least - a table narrower than all of this
  * scrolls sideways, the name is not what gives way */
-export const FIXED_WIDTH = { select: 30, on: 34, action: 124 }
+export const FIXED_WIDTH = { select: 30, on: 34 }
 export const NAME_MIN_WIDTH = 240
+
+/* The width of the column with the buttons. They grow with the font size of the
+ * theme, 1.6rem each (`.mux-tree__scan`), and there are at most six of them:
+ * add a sub-mux, info, key, play, PIDs, scan. The pixels are the padding of the
+ * cell. */
+export const ACTION_WIDTH = '9.6rem + 18px'
 
 const LABELS: Record<TreeColumn, () => string> = {
   address: () => t('Address'),

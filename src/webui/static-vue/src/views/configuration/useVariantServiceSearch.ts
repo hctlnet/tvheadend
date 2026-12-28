@@ -19,6 +19,8 @@ export function useVariantServiceSearch(o: {
   name: () => string | undefined
   /* called when a search request fails */
   onError: (e: unknown) => void
+  /* called when a search request has been answered */
+  onFound: () => void
 }) {
   const text = ref('')
   const found = ref<ProposalService[]>([])
@@ -55,6 +57,7 @@ export function useVariantServiceSearch(o: {
       found.value = (r.entries ?? []).map((s) => ({ ...s, channels: s.channels ?? [] }))
       more.value = !!r.more
       searched.value = part
+      o.onFound()
     } catch (e) {
       if (mine === searches) o.onError(e)
     } finally {

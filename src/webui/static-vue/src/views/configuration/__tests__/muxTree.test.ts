@@ -66,6 +66,7 @@ import {
   type DecapStage,
   type MuxRow,
   type MuxTreeNode,
+  type ServiceRow,
 } from '../muxTree'
 
 function labels(nodes: MuxTreeNode[]): string[] {
@@ -1318,6 +1319,25 @@ describe('shortName', () => {
     expect(shortName('12226V', '12226V')).toBe('12226V')
     expect(shortName('12226V ISI 14', undefined)).toBe('12226V ISI 14')
     expect(shortName('11727V ISI 1', '12226V')).toBe('11727V ISI 1')
+  })
+})
+
+describe('ownServiceCount with the services loaded', () => {
+  it('subtracts only the carriers that are among the services of the mux', () => {
+    const rows: MuxRow[] = [
+      { uuid: 'p', name: '12285V', num_svc: 2 },
+      { uuid: 'a', name: '12285V A', parent: 'p', chain: 't2mi pid=4096 / bbf-ts', parent_service: 800, num_svc: 19 },
+      { uuid: 'b', name: '12285V B', parent: 'p', chain: 't2mi pid=4097 / bbf-ts', parent_service: 801, num_svc: 7 },
+    ]
+    const p = buildMuxTree(rows)[0]
+    /* the service of the second sub-mux was deleted; that of the first and another one are left */
+    const loaded = [
+      { uuid: 's8', sid: 800 },
+      { uuid: 's10', sid: 10 },
+    ] as ServiceRow[]
+    expect(ownServiceCount(p)).toBe(0)
+    expect(ownServiceCount(p, (n) => (n === p ? loaded : undefined))).toBe(1)
+    expect(subtreeCounts(p, (n) => (n === p ? loaded : undefined)).svc).toBe(27)
   })
 })
 

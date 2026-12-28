@@ -324,19 +324,39 @@ epg_variant_event_match
   return best;
 }
 
+static void
+epg_variant_dvr_conf_text(htsmsg_t *conf, const char *name, lang_str_t *text)
+{
+  if (text && !htsmsg_field_find(conf, name))
+    lang_str_serialize(text, conf, name);
+}
+
 void
 epg_variant_dvr_conf(channel_t *ch, htsmsg_t *conf)
 {
   const char *variant = htsmsg_get_str(conf, "variant");
   const epg_variant_event_t *ev;
   int64_t start, stop;
+  uint32_t eid;
 
-  if (ch == NULL || strempty(variant) || htsmsg_field_find(conf, "dvb_eid") ||
+  if (ch == NULL || strempty(variant) ||
       htsmsg_get_s64(conf, "start", &start) || htsmsg_get_s64(conf, "stop", &stop))
     return;
   ev = epg_variant_event_find(ch, variant, start);
-  if (ev && ev->stop == stop)
+  if (ev == NULL || ev->stop != stop)
+    return;
+  if (!htsmsg_field_find(conf, "dvb_eid"))
     htsmsg_add_u32(conf, "dvb_eid", ev->eid);
+  else if (htsmsg_get_u32(conf, "dvb_eid", &eid) || eid != ev->eid)
+    return;                     /* (the client means another event) */
+  epg_variant_dvr_conf_text(conf, "title", ev->title);
+  epg_variant_dvr_conf_text(conf, "subtitle", ev->subtitle);
+  epg_variant_dvr_conf_text(conf, "summary", ev->summary);
+  epg_variant_dvr_conf_text(conf, "description", ev->description ?: ev->summary);
+  if (ev->genre && !htsmsg_field_find(conf, "content_type"))
+    htsmsg_add_u32(conf, "content_type", ev->genre / 16);
+  if (ev->age_rating && !htsmsg_field_find(conf, "age_rating"))
+    htsmsg_add_u32(conf, "age_rating", ev->age_rating);
 }
 
 /* **************************************************************************

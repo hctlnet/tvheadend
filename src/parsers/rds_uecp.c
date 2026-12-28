@@ -348,7 +348,7 @@ rds_uecp_text ( rds_uecp_t *r, const uint8_t *s, int n, uint8_t *out )
   uint8_t msg[256];
   char rt[256], one[2];
   const char *c;
-  int i, rl, cut, dl, o;
+  int i, rl, cut, dl, o, fresh;
 
   while (n > 0 && s[n - 1] == ' ')
     n--;
@@ -356,10 +356,10 @@ rds_uecp_text ( rds_uecp_t *r, const uint8_t *s, int n, uint8_t *out )
     s++, n--;
   if (n == 0 || n > 255 || !utf8_text(s, n))
     return 0;
-  if ((int)strlen(r->text) != n || memcmp(r->text, s, n)) {
+  fresh = (int)strlen(r->text) != n || memcmp(r->text, s, n);
+  if (fresh) {
     memcpy(r->text, s, n);
     r->text[n] = 0;
-    r->ab ^= 1;
   }
 
   /* RadioText: 64 characters of the RDS set at most, cut at the last space
@@ -376,11 +376,13 @@ rds_uecp_text ( rds_uecp_t *r, const uint8_t *s, int n, uint8_t *out )
   while (rl > 0 && rt[rl - 1] == ' ')
     rl--;
   /* MEC 0x0A, data set, programme service, length, the configuration
-   * (buffer 00: this text alone; the A/B flag), the text */
+   * (buffer 00: this text alone; bit 0: change the A/B flag, which makes
+   * receivers start a new text, so it is not set when the same text is
+   * repeated), the text */
   msg[0] = MEC_RT;
   msg[1] = msg[2] = 0;
   msg[3] = 1 + rl;
-  msg[4] = r->ab;
+  msg[4] = fresh;
   memcpy(msg + 5, rt, rl);
   o = uecp_put(out, msg, 5 + rl);
 

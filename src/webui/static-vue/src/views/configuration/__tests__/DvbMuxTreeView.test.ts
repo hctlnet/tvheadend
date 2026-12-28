@@ -227,6 +227,10 @@ function serve(s: FakeServer) {
     if (ep === 'decap/stage/list') return { entries: s.stages }
     if (ep === 'idnode/class') return s.classes?.[String(params.name)] ?? {}
     if (ep === 'decap/submux/create') return s.create?.shift() ?? {}
+    if (ep === 'idnode/load') {
+      const uuids = JSON.parse(String(params.uuid)) as string[]
+      return { entries: [...s.muxes, ...s.services].filter((r) => uuids.includes(String(r.uuid))) }
+    }
     return {}
   })
 }
@@ -560,6 +564,19 @@ describe('DvbMuxTreeView T2-MI and carrier services', () => {
     /* service rows: the name first (a dash without one) */
     expect(rowTexts(w).some((r) => r.startsWith('MX'))).toBe(false)
     expect(rowTexts(w).some((r) => /^–\s*SID 801/.test(r))).toBe(false)
+  })
+
+  it('shows the other services of the parent after a service that carried a sub-mux was deleted', async () => {
+    const s = server()
+    t2mi(s)
+    s.services = s.services.filter((x) => x.uuid !== 's81')
+    muxOf(s, 'p1').num_svc = 2
+    const w = await mountTree(s)
+    await expand(w, 'Astra (4)')
+    const cells = rowOf(w, '12285V').findAll('td.mux-tree__num')
+    expect(cells[0].text()).toBe('27')
+    expect(cells[0].attributes('title')).toBe('1 own + 26 in sub-muxes')
+    expect(shows(w, 'Info')).toBe(true)
   })
 
   it('does not open the parent for a carrier service the name search finds', async () => {
@@ -1361,6 +1378,26 @@ describe('DvbMuxTreeView Hide', () => {
     expect(asked[asked.length - 1].hidemode).toBe('none')
     await hide(w, 'none')
     expect(shows(w, '10717V')).toBe(true)
+  })
+
+  it('shows the number of services if the Hide mode leaves out all of them', async () => {
+    const s = server()
+    s.services[0].enabled = false
+    const w = await mountTree(s)
+    await hide(w, 'all')
+    /* (the server leaves the disabled service out) */
+    const services = s.services
+    s.services = []
+    await expand(w, 'Astra (1)')
+    await expand(w, '11494H')
+    expect(rowTexts(w)).toContain('1 service hidden')
+    /* the row offers no actions */
+    const row = rowOf(w, '1 service hidden')
+    expect(row.findAll('input, button')).toHaveLength(0)
+    s.services = services
+    await hide(w, 'none')
+    expect(shows(w, 'service hidden')).toBe(false)
+    expect(shows(w, 'Das Erste HD')).toBe(true)
   })
 
   it('asks the search in the service names by the Hide mode too', async () => {
@@ -2166,6 +2203,46 @@ describe('DvbMuxTreeView filter', () => {
     expect(shows(w, 'ISI 3')).toBe(false)
   })
 
+  it('searches the networks that load after the filter was set', async () => {
+    const s = server()
+    let answer = () => {}
+    s.gate = (ep) => (ep === 'mpegts/network/grid' ? new Promise<void>((r) => (answer = r)) : undefined)
+    const w = await mountTree(s)
+    await typeFilter(w, '11494')
+    s.gate = undefined
+    answer()
+    await flushPromises()
+    expect(shows(w, '11494H')).toBe(true)
+    expect(w.find('.mux-tree__nothing').exists()).toBe(false)
+  })
+
+  it('also searches a network that gets its first mux while the filter is set', async () => {
+    const s = server()
+    const first = s.muxes.shift() as Row
+    s.networks[0].num_mux = 0
+    const w = await mountTree(s)
+    await typeFilter(w, '11494')
+    expect(w.find('.mux-tree__nothing').exists()).toBe(true)
+    s.muxes.push(first)
+    s.networks[0].num_mux = 1
+    await notify('mpegts_network', { change: ['n1'] })
+    expect(shows(w, '11494H')).toBe(true)
+  })
+
+  it('does not try a network that failed to load again before Reload', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    s.gate = (ep) => (ep === 'mpegts/mux/grid' ? Promise.reject(new Error('timeout')) : undefined)
+    await typeFilter(w, '11494')
+    const before = calls('mpegts/mux/grid').length
+    await notify('mpegts_network', { change: ['n1'] })
+    expect(calls('mpegts/mux/grid')).toHaveLength(before)
+    s.gate = undefined
+    await button(w, 'Reload').trigger('click')
+    await flushPromises()
+    expect(shows(w, '11494H')).toBe(true)
+  })
+
   it('shows only the transponders with sub-muxes', async () => {
     const s = server()
     multistream(s)
@@ -2230,6 +2307,89 @@ describe('DvbMuxTreeView search in the service names', () => {
     expect(rowTexts(w).filter((r) => r.includes('ARD alpha'))).toHaveLength(1)
     expect(shows(w, 'ZDF HD')).toBe(false)
     expect(w.find('.mux-tree__hits').exists()).toBe(false)
+  })
+
+  it('sends the text as it was typed and compares it in lower case locally', async () => {
+    const s = server()
+    s.muxes[0].pnetwork_name = 'ÖRF-Netz'
+    s.services.push({ uuid: 's9', svcname: 'Österreich 1', sid: 9, network: 'Astra', multiplex_uuid: 'm1' })
+    s.muxes[0].num_svc = 2
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'Österr')
+    expect(calls('mpegts/service/grid').map((c) => (c.filter as Array<{ value: string }>)[0].value)).toEqual([
+      'Österr',
+      'Österr',
+    ])
+    expect(shows(w, 'Österreich 1')).toBe(true)
+    await typeFilter(w, 'öRF')
+    expect(shows(w, '11494H')).toBe(true)
+  })
+
+  /* the requests for services wait until release() */
+  function holdServices(s: FakeServer) {
+    const held: Array<() => void> = []
+    s.gate = (ep) => (ep === 'mpegts/service/grid' ? new Promise<void>((r) => held.push(r)) : undefined)
+    return async () => {
+      s.gate = undefined
+      while (held.length) held.shift()?.()
+      await flushPromises()
+    }
+  }
+
+  it('hides the services of the previous search while another one is running', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio 1')
+    expect(shows(w, 'Radio 1')).toBe(true)
+    expect(w.find('.mux-tree__searching').exists()).toBe(false)
+    const release = holdServices(s)
+    await typeFilter(w, 'radio 2')
+    expect(shows(w, 'Radio 1')).toBe(false)
+    /* it does not claim that nothing matches before this is known */
+    expect(w.find('.mux-tree__searching').text()).toBe('Searching…')
+    expect(w.find('.mux-tree__nothing').exists()).toBe(false)
+    await release()
+    expect(shows(w, 'Radio 2')).toBe(true)
+    expect(w.find('.mux-tree__searching').exists()).toBe(false)
+  })
+
+  it('hides the services of the previous search after a failed one', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio 1')
+    s.gate = (ep) => (ep === 'mpegts/service/grid' ? Promise.reject(new Error('timeout')) : undefined)
+    await typeFilter(w, 'radio 2')
+    expect(shows(w, 'Radio 1')).toBe(false)
+    expect(w.find('.mux-tree__searching').exists()).toBe(false)
+    expect(w.find('.mux-tree__error').text()).toContain('timeout')
+  })
+
+  it('keeps found services selected while they are searched for again', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio')
+    await rowOf(w, 'Radio 1').find('td.mux-tree__select-cell input').trigger('click')
+    const release = holdServices(s)
+    await typeFilter(w, 'radi')
+    await release()
+    expect(shows(w, 'Radio 1')).toBe(true)
+    expect(w.find('.mux-tree__count').text()).toContain('1 selected')
+  })
+
+  it('finds only services of muxes in the selected state', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    muxOf(s, 'x1').scan_result = 2
+    const w = await mountTree(s)
+    await searchServiceNames(w, 'radio')
+    await w.find('select.mux-tree__select').setValue('failed')
+    await flushPromises()
+    expect(shows(w, 'Radio 1')).toBe(true)
+    expect(shows(w, 'Radio 0')).toBe(false)
+    expect(shows(w, 'Radio 2')).toBe(false)
   })
 
   it('escapes the search text for the server', async () => {
@@ -2372,6 +2532,31 @@ describe('DvbMuxTreeView selection', () => {
     expect(sel.some((r) => r.includes('11494H'))).toBe(true)
   })
 
+  it('uses the row whose checkbox was clicked for a Shift range and for Add', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    await expand(w, 'IPTV Automatic Network')
+    await expand(w, 'Astra (4)')
+    await pick(w, 'Channel One')
+    await rowOf(w, '10700V').find('td.mux-tree__select-cell input').trigger('click')
+    await pick(w, '10702V', { shiftKey: true })
+    expect(selectedTexts(w).map((x) => x.slice(0, 6))).toEqual(['10700V', '10701V', '10702V'])
+    await pick(w, 'Channel One')
+    await rowOf(w, '10700V').find('td.mux-tree__select-cell input').trigger('click')
+    await button(w, 'Add').trigger('click')
+    await flushPromises()
+    expect(editor(w).attrs['parent-scoped']).toMatchObject({ params: { uuid: 'n1' } })
+  })
+
+  it('disables "select all" while no selectable row is shown', async () => {
+    const w = await mountTree()
+    const all = () => w.find('thead input[type="checkbox"]')
+    expect(all().attributes('disabled')).toBeDefined()
+    await expand(w, 'Astra (1)')
+    expect(all().attributes('disabled')).toBeUndefined()
+  })
+
   it('edits several of a kind at once, not a mux and a service together', async () => {
     const w = await mountBothOpen()
     await expand(w, '11494H')
@@ -2402,6 +2587,39 @@ describe('DvbMuxTreeView selection', () => {
     await button(w, 'Delete').trigger('click')
     await flushPromises()
     expect(stubs.toast.error).toHaveBeenCalledWith('Failed to delete: in use')
+    /* it can be tried again */
+    expect(selectedTexts(w)).toHaveLength(1)
+    s.gate = undefined
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(calls('idnode/delete')).toHaveLength(2)
+    expect(selectedTexts(w)).toHaveLength(0)
+  })
+
+  it('shows how many sub-muxes are deleted together with the muxes', async () => {
+    const s = server()
+    multistream(s)
+    const w = await mountTree(s)
+    const asked = () => spies.confirm.mock.calls[spies.confirm.mock.calls.length - 1][0]
+    await expand(w, 'Astra (4)')
+    await pick(w, '12226V')
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(asked()).toContain('The 2 sub-muxes unpacked from the selection are deleted as well')
+    /* one of them is selected itself, the other one is ignored and hidden */
+    muxOf(s, 't1a').enabled = -1
+    await button(w, 'Reload').trigger('click')
+    await flushPromises()
+    await pick(w, '12226V')
+    await pick(w, 'ISI 14', { ctrlKey: true })
+    expect(shows(w, 'ISI 3')).toBe(false)
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(asked()).toContain('The 1 sub-mux unpacked from the selection is deleted as well')
+    await pick(w, '11494H')
+    await button(w, 'Delete').trigger('click')
+    await flushPromises()
+    expect(asked()).not.toContain('sub-mux')
   })
 })
 
@@ -2692,6 +2910,37 @@ describe('DvbMuxTreeView scan button', () => {
     }
   })
 
+  it('restarts the time for another scan in the same network', async () => {
+    const s = server()
+    manyMuxes(s, 1)
+    const w = await mountTree(s)
+    await expand(w, 'Astra (2)')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60000)
+      const polled = async () => {
+        const before = calls('mpegts/mux/grid').length
+        await vi.advanceTimersByTimeAsync(10000)
+        return calls('mpegts/mux/grid').length > before
+      }
+      muxOf(s, 'm1').scan_state = 1
+      await scanButton(w, '11494H').trigger('click')
+      await flushPromises()
+      await minutes(8)
+      muxOf(s, 'x0').scan_state = 1
+      await scanButton(w, '10700V').trigger('click')
+      await flushPromises()
+      /* (closed: it is asked for less often) */
+      await expand(w, 'Astra (2)')
+      await minutes(8)
+      expect(await polled()).toBe(true)
+      await minutes(3)
+      expect(await polled()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('follows no scan once the view is gone, though it was left while the scan started', async () => {
     const s = server()
     const w = await mountTree(s)
@@ -2765,6 +3014,19 @@ describe('DvbMuxTreeView Scan of the selection', () => {
     await scanEntry('scan-any').onClick?.()
     await flushPromises()
     expect(JSON.parse(String(calls('mpegts/mux/scan')[0].uuid))).toEqual(['m1'])
+  })
+
+  it('does not offer the choice of a dish for sub-muxes alone', async () => {
+    const s = server()
+    multistream(s)
+    s.networks[0].ways = 'fixed rotor'
+    const w = await mountTree(s)
+    await expand(w, 'Astra (4)')
+    await select(w, 'ISI 14')
+    expect(scanEntry('scan-any').disabled).toBeFalsy()
+    expect(scanEntry('scan-both').disabled).toBe(true)
+    await select(w, '12226V')
+    expect(scanEntry('scan-both').disabled).toBe(false)
   })
 
   it('takes a way only when all the networks of the selection have both', async () => {
@@ -2844,16 +3106,102 @@ describe('DvbMuxTreeView live updates', () => {
     expect(calls('mpegts/mux/grid')).toHaveLength(before + 1)
   })
 
-  it('a new mux reloads the open networks at once, the closed ones when they open', async () => {
+  it('reloads all networks if the one of a new mux is unknown, closed ones when they open', async () => {
     const s = server()
     const w = await mountTree(s)
     await expand(w, 'Astra (1)')
     await expand(w, 'IPTV Automatic Network')
     await expand(w, 'IPTV Automatic Network')
-    const before = calls('mpegts/mux/grid')
+    s.gate = (ep) => (ep === 'idnode/load' ? Promise.reject(new Error('timeout')) : undefined)
+    const asked = (from: number) =>
+      calls('mpegts/mux/grid').slice(from).map((c) => (c.filter as Array<{ value: string }>)[0].value)
+    const before = calls('mpegts/mux/grid').length
     await notify('mpegts_mux', { create: ['new'] })
-    const after = calls('mpegts/mux/grid').slice(before.length)
-    expect(after.map((c) => (c.filter as Array<{ value: string }>)[0].value)).toEqual(['^n1$'])
+    expect(asked(before)).toEqual(['^n1$'])
+    await expand(w, 'IPTV Automatic Network')
+    expect(asked(before)).toEqual(['^n1$', '^n2$'])
+  })
+
+  it('reloads only the network of a new mux or service', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    await expand(w, 'Astra (1)')
+    await expand(w, '11494H')
+    await expand(w, 'IPTV Automatic Network')
+    const muxCalls = calls('mpegts/mux/grid').length
+    const svcCalls = calls('mpegts/service/grid').length
+    const asked = (ep: string, from: number) =>
+      calls(ep).slice(from).map((c) => (c.filter as Array<{ value: string }>)[0].value)
+    s.muxes.push({ ...s.muxes[1], uuid: 'i2', name: 'Channel Two' })
+    s.networks[1].num_mux = 2
+    await notify('mpegts_mux', { create: ['i2'] })
+    expect(asked('mpegts/mux/grid', muxCalls)).toEqual(['^n2$'])
+    expect(shows(w, 'Channel Two')).toBe(true)
+    s.services.push({ uuid: 's2', svcname: 'arte HD', sid: 10302, network: 'Astra', multiplex_uuid: 'm1', enabled: true })
+    muxOf(s, 'm1').num_svc = 2
+    await notify('service', { create: ['s2'] })
+    expect(asked('mpegts/service/grid', svcCalls)).toEqual(['^Astra$'])
+    expect(shows(w, 'arte HD')).toBe(true)
+    /* two requests, because the server expects entries of one kind in each */
+    expect(calls('idnode/load').map((c) => c.uuid)).toEqual(['["i2"]', '["s2"]'])
+  })
+
+  it('updates the mux count of a closed network when a mux is added or deleted', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    s.muxes.push({ ...s.muxes[0], uuid: 'm2', name: '11523H' })
+    s.networks[0].num_mux = 2
+    await notify('mpegts_mux', { create: ['m2'] })
+    expect(shows(w, 'Astra (2)')).toBe(true)
+    s.muxes.pop()
+    s.networks[0].num_mux = 1
+    await notify('mpegts_mux', { delete: ['m2'] })
+    expect(shows(w, 'Astra (1)')).toBe(true)
+  })
+
+  it('reloads a network that changed while it was loading for the first time', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    const gate = holdMuxGrid(s)
+    await expand(w, 'Astra (1)')
+    s.muxes.push({ ...s.muxes[0], uuid: 'm2', name: '11523H' })
+    s.networks[0].num_mux = 2
+    await notify('mpegts_mux', { create: ['m2'] })
+    expect(calls('mpegts/mux/grid')).toHaveLength(1)
+    gate.stop()
+    await flushPromises()
+    /* (the answer that was on its way may be older than the new mux) */
+    expect(calls('mpegts/mux/grid')).toHaveLength(2)
+    expect(shows(w, '11523H')).toBe(true)
+  })
+
+  it('requests the services of a renamed network by its new name', async () => {
+    const s = server()
+    const w = await mountTree(s)
+    await expand(w, 'Astra (1)')
+    await expand(w, '11494H')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      /* a scan is running that was started before the rename */
+      muxOf(s, 'm1').scan_state = 1
+      await rowOf(w, '11494H').find('button.mux-tree__scan').trigger('click')
+      await flushPromises()
+      s.networks[0].networkname = 'Astra 19.2E'
+      muxOf(s, 'm1').network = s.services[0].network = 'Astra 19.2E'
+      fireComet('mpegts_network', { change: ['n1'] })
+      await vi.advanceTimersByTimeAsync(1500)
+      const asked = () => (calls('mpegts/service/grid').pop()?.filter as Array<{ value: string }>)[0].value
+      expect(asked()).toBe('^Astra 19\\.2E$')
+      expect(shows(w, 'Das Erste HD')).toBe(true)
+      muxOf(s, 'm1').scan_state = 0
+      const before = calls('mpegts/service/grid').length
+      await vi.advanceTimersByTimeAsync(4000)
+      expect(calls('mpegts/service/grid').length).toBeGreaterThan(before)
+      expect(asked()).toBe('^Astra 19\\.2E$')
+      expect(shows(w, 'Das Erste HD')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('loads the services of a closed network that changed when it opens', async () => {
@@ -2962,6 +3310,7 @@ describe('DvbMuxTreeView live updates', () => {
     expect(calls('mpegts/service/grid')).toHaveLength(before)
     await hide(w, 'default')
     before = calls('mpegts/service/grid').length
+    s.services.push({ uuid: 'elsewhere', svcname: 'New', sid: 7, network: 'Astra', multiplex_uuid: 'm1', enabled: true })
     await notify('service', { change: ['elsewhere'] })
     expect(calls('mpegts/service/grid')).toHaveLength(before + 1)
     await notify('mpegts_mux', { change: ['m1'] })
@@ -3194,6 +3543,37 @@ describe('DvbMuxTreeView scan of a whole network', () => {
       const n = calls('mpegts/mux/grid').length
       await vi.advanceTimersByTimeAsync(20000)
       expect(calls('mpegts/mux/grid')).toHaveLength(n)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+describe('DvbMuxTreeView a long scan', () => {
+  it('is followed while muxes keep ending, and given up after ten minutes without one', async () => {
+    const s = server()
+    manyMuxes(s, 3)
+    const w = await mountTree(s)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    try {
+      const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60000)
+      for (const m of s.muxes) if (m.network_uuid === 'n1') m.scan_state = 1
+      await rowOf(w, 'Astra (4)').find('button.mux-tree__scan').trigger('click')
+      await flushPromises()
+      expect(rowOf(w, 'Astra (4)').text()).toContain('scanning… · 4')
+      /* one mux in seven minutes */
+      for (const u of ['m1', 'x0', 'x1']) {
+        await minutes(7)
+        muxOf(s, u).scan_state = 0
+      }
+      await minutes(1)
+      expect(rowOf(w, 'Astra (4)').text()).toContain('scanning… · 1')
+      /* the last one never ends */
+      await minutes(11)
+      expect(rowOf(w, 'Astra (4)').text()).not.toContain('scanning')
+      const polls = calls('mpegts/mux/grid').length
+      await minutes(1)
+      expect(calls('mpegts/mux/grid')).toHaveLength(polls)
     } finally {
       vi.useRealTimers()
     }

@@ -48,7 +48,6 @@ typedef struct rds_uecp {
   int     early_psn;            /* the last programme type before psn was */
   int     early_pty;            /* known (it comes once a minute), and whose */
   /* rds_uecp_text */
-  int     ab;                   /* the A/B flag, turned for a new text */
   char    text[256];            /* the last text */
 } rds_uecp_t;
 

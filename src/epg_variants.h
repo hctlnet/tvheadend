@@ -77,7 +77,8 @@ const epg_variant_event_t *epg_variant_event_match
 
 /* A recording to be made (conf with variant, start and stop): when that is
  * an event of the variant, its ID goes to conf, and the recording follows
- * its changes, see dvr_variant_event_updated() */
+ * its changes, see dvr_variant_event_updated(). The texts, the genre and the
+ * age rating of the event are added as well, unless conf has them already. */
 void epg_variant_dvr_conf(struct channel *ch, htsmsg_t *conf);
 
 /* Does the variant show something else than the default one at this time? */

@@ -44,6 +44,9 @@ export interface PidLive extends TsContent {
   /* it does not run, and a tuner would take the mux by turning a dish: the
    * view does that only when asked with "move" */
   dish_held?: boolean
+  /* the page has the permission to turn a dish for the view: the server
+   * remembers it as long as the page keeps asking */
+  move?: boolean
   /* PID (decimal) -> its uses by the services of the mux */
   services?: Record<string, PidUse[]>
   /* the PIDs of the signalling of a return channel (DVB-RCS): their

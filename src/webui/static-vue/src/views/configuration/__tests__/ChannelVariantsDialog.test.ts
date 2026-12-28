@@ -180,7 +180,46 @@ describe('channelVariants', () => {
         { uuid: 's1', variant: 'O' },
         { uuid: 's2', variant: 'Tirol' },
       ],
+      remove: [],
     })
+  })
+
+  it('keeps the name that a channel was given, and suggests one for the others', () => {
+    /* the channel has the name of one of its services, set by hand or automatically */
+    expect(groupOf(orf()).name).toBe('ORF2 HD')
+    expect(groupOf(orf({ name: 'ORF 2 (S2)', autoname: 1 })).name).toBe('ORF2 HD')
+    /* it was named by hand, or has its variants already */
+    expect(groupOf(orf({ name: 'ORF 2' })).name).toBe('ORF 2')
+    expect(groupOf(orf({ has_variants: 1, done: 1 })).name).toBe('ORF2O HD')
+    /* no channel yet */
+    expect(groupOf(other({ name: 'Shop A', common_name: 'Shop' })).name).toBe('Shop')
+  })
+
+  it('shows a channel that has variants as it is, and takes out what is unticked', () => {
+    const g = groupOf(
+      orf({
+        name: 'ORF 2',
+        has_variants: 1,
+        services: [
+          service('s1', 'ORF2O HD', 'O', 'c1'),
+          service('s2', 'ORF2T HD', 'T', 'c1'),
+          service('s3', 'ORF2W HD', 'W', 'c1'),
+          service('s4', 'ORF2St HD', 'St', 'c4'),
+        ],
+      })
+    )
+    expect(g.services.map((s) => s.use)).toEqual([true, true, true, false])
+    expect(isEdited(g)).toBe(false)
+    g.services[1].use = false
+    expect(isEdited(g)).toBe(true)
+    const conf = applyConf(g, true, false)
+    expect(conf.services.map((s) => s.uuid)).toEqual(['s1', 's3'])
+    /* (the one that is in another channel has nothing to leave) */
+    expect(conf.remove).toEqual(['s2'])
+    g.channel = 'c4'
+    expect(applyConf(g, true, false).remove).toEqual(['s4'])
+    g.channel = ''
+    expect(applyConf(g, true, false).remove).toEqual([])
   })
 
   it('adds a service by hand, with its channel to choose, and takes it out again', () => {
@@ -219,6 +258,51 @@ describe('channelVariants', () => {
     expect(a.services).toHaveLength(3)
   })
 
+  it('keeps what was edited in a group that has got another service, or lost one', () => {
+    const old = groupOf(orf())
+    old.name = 'ORF zwei'
+    old.services[1].variant = 'Tirol'
+    const more = orf({ services: [...orf().services, service('s9', 'ORF2N HD', 'N')] })
+    const less = orf({ services: orf().services.slice(0, 2) })
+    for (const p of [more, less]) {
+      const lost: string[] = []
+      const [, g] = keepEdits([groupOf(other()), groupOf(p)], [old], new Set(), lost)
+      expect(g.name).toBe('ORF zwei')
+      expect(g.services.map((s) => s.variant).slice(0, 2)).toEqual(['O', 'Tirol'])
+      expect(g.services).toHaveLength(p.services.length)
+      expect(lost).toEqual([])
+    }
+  })
+
+  it('reports an edited group that no longer exists', () => {
+    const old = groupOf(orf())
+    old.name = 'ORF zwei'
+    /* (one of three services is not enough to be the same group) */
+    const rest = orf({ services: [orf().services[0], service('s8', 'ORF1 HD', '1')] })
+    const lost: string[] = []
+    const fresh = [groupOf(rest)]
+    expect(keepEdits(fresh, [old], new Set(), lost)[0]).toBe(fresh[0])
+    expect(lost).toEqual(['ORF zwei'])
+  })
+
+  it('distinguishes two groups that were put into the same channel', () => {
+    const hd = orf()
+    const sd = orf({
+      services: [service('d1', 'ORF2O', 'O'), service('d2', 'ORF2T', 'T'), service('d3', 'ORF2W', 'W')],
+    })
+    const old = [groupOf(hd), groupOf(sd)]
+    old[1].name = 'ORF zwei'
+    /* the first one was applied, so each also has the services of the other */
+    const fresh = [
+      groupOf(orf({ services: [...hd.services, ...sd.services] })),
+      groupOf(orf({ services: [...sd.services, ...hd.services] })),
+    ]
+    const kept = keepEdits(fresh, old, new Set([old[0].id]))
+    expect(kept.map((g) => g.name)).toEqual(['ORF2 HD', 'ORF zwei'])
+    expect(sameGroup(fresh, old[0])).toBe(fresh[0].id)
+    expect(sameGroup(fresh, old[1])).toBe(fresh[1].id)
+  })
+
   it('finds the group again that has more services after the apply', () => {
     const old = groupOf(orf())
     const more = orf({ services: [...orf().services, service('s9', 'ORF2N HD', 'N', 'c1')] })
@@ -235,6 +319,10 @@ describe('channelVariants', () => {
     expect(shownGroups(all, { ...f, unsure: true, done: true })).toHaveLength(3)
     expect(shownGroups(all, { ...f, unsure: true, text: 'MARKET' })).toEqual([all[1]])
     expect(shownGroups(all, { ...f, done: true, network: '13E' })).toEqual([all[2]])
+    /* a group that was found stays in the list while its name is changed */
+    all[0].name = 'ORF 2'
+    expect(shownGroups(all, { ...f, text: 'orf2 hd' })).toEqual([all[0]])
+    expect(shownGroups(all, { ...f, text: 'orf 2' })).toEqual([all[0]])
   })
 })
 
@@ -336,9 +424,45 @@ describe('ChannelVariantsDialog', () => {
             { uuid: 's2', variant: 'T' },
             { uuid: 's3', variant: 'W' },
           ],
+          remove: [],
         },
       ],
     ])
+  })
+
+  it('shows that an unticked service leaves the channel', async () => {
+    const w = await open()
+    expect(w.find('.cv-unused').exists()).toBe(false)
+    const use = w.findAll('.cv-table input[type=checkbox]')
+    await use[0].setValue(false)
+    await use[1].setValue(false)
+    expect(w.findAll('.cv-unused').map((e) => e.text())).toEqual([
+      'Leaves the channel',
+      'Not in the channel',
+    ])
+  })
+
+  it('clears the error of a search when the next one succeeds', async () => {
+    vi.useFakeTimers()
+    searchAnswer = () => Promise.reject(new Error('server is busy'))
+    const w = await open()
+    await searchFor(w, 'orf')
+    expect(w.find('.cv-search-error').text()).toContain('server is busy')
+    searchAnswer = () => Promise.resolve({ entries: [], more: 0 })
+    await searchFor(w, 'orf2')
+    expect(w.find('.cv-search-error').exists()).toBe(false)
+  })
+
+  it('reports a failed apply in a message if the dialog was closed', async () => {
+    let fail: (e: Error) => void = () => {}
+    applyAnswer = () => new Promise((_, no) => (fail = no))
+    const w = await open()
+    await w.find('.cv-item input').setValue(true)
+    await w.find('.cv-apply').trigger('click')
+    await w.setProps({ visible: false })
+    fail(new Error('no such service'))
+    await flushPromises()
+    expect(stubs.toast.error).toHaveBeenCalledWith(expect.stringContaining('no such service'))
   })
 
   it('does not apply a group with a service without a name, and says why', async () => {

@@ -502,6 +502,34 @@ describe('MuxPidsDialog', () => {
     w.unmount()
   })
 
+  it('asks again before a dish is turned if the server has dropped the page meanwhile', async () => {
+    const held = { us: 0, packets: 0, nulls: 0, tei: 0, pids: 0, list: [], error: 'No free adapter' }
+    serve({ live: false, active: false, tuners: 1, still: 0, moves_dish: true }, [
+      { ...answer(1), move: true },
+      { ...answer(2), move: true },
+      /* (the page was silent for too long: this is a new view) */
+      { ...held, dish_held: true, move: false },
+    ])
+    const w = await mountDialog()
+    await w.find('button').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(w.find('.mux-pids__held').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    /* the permission was sent once, with the first question after the click */
+    expect(viewCalls().map(([, p]) => (p as Row).move)).toEqual([1, undefined, undefined])
+    const again = w.find('.mux-pids__held')
+    expect(again.text()).toContain('without turning a dish')
+    await again.find('button').trigger('click')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    const asked = viewCalls()
+    expect(asked[asked.length - 1][1]).toMatchObject({ move: 1 })
+    w.unmount()
+  })
+
   it('tells when no tuner takes the mux now', async () => {
     serve({ live: false, active: false, tuners: 0, still: 0, moves_dish: false }, [
       { us: 0, packets: 0, nulls: 0, tei: 0, pids: 0, list: [], error: 'No free adapter' },

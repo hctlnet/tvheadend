@@ -23,177 +23,18 @@
 #include "sdr_private.h"
 #include "input/mpegts/mpegts_dvb.h"
 
-#include <math.h>
 #include <tvh_decap_host.h>
 
 /* a read of the radio: 32 ms of samples */
 #define SDR_READ_SIZE 131072
 #define SDR_READ_WAIT  100     /* ms: the thread looks for a new order this often while it reads */
-#define SDR_IDLE_CLOSE 5       /* s: a stick without a mux stays open this long */
-
-/*
- * The level, with the automatic gain (the gain control of the tuner itself
- * overdrives the converter on a strong signal): it starts with the highest
- * gain and is judged four times a second, a period after a change left out.
- * A broadband signal is like noise: with a level (RMS, of full scale) of a
- * third, some thousandths of the samples are at the limits, which costs
- * nothing; with more than a hundredth there the gain goes down, the more
- * the faster. It goes up again below a level of a sixth: the largest step
- * of a tuner is 4 dB, which does not reach the limit from there.
- *
- * The samples do not show all that reaches the converter: a station next to
- * the window passes the filter of the tuner and is cut off behind the
- * converter. With a strong one there, the samples stay clear of the limits
- * while the radio is overdriven - and makes copies of that station at other
- * frequencies of the window, which a receiver takes for stations (seen: a
- * station 1.1 MHz from the middle, received a second and a third time, at
- * 40 dB of gain; gone below 30 dB, where the stations of the window came as
- * before). What tells it: an overdriven radio does not follow its gain -
- * 7 dB less gain made the level 1.5 dB less there. So the control starts
- * with a search: down from the highest gain, in steps of 3.5 dB at least,
- * until a step takes the level down by most of what it took off the gain.
- * The lower gain of that step is where it stays, and it does not go up
- * beyond it again - not the one above, though the step showed the radio
- * to be nearly linear there: "most" lets it compress by a fifth of the
- * step, and copies made by the radio, which fall faster than the stations
- * with the gain, are hardly seen in the level. The step below is the
- * reserve against both; so the automatic gain never takes the highest
- * gain of a tuner.
- */
-#define SDR_LEVEL_PERIOD  (SDR_SAMPLE_RATE / 2)   /* bytes */
-#define SDR_LEVEL_LOW     (65535 / 6)
-#define SDR_SEARCH_PERIOD (SDR_SAMPLE_RATE / 4)   /* bytes: while it searches */
-#define SDR_SEARCH_STEP   35                      /* tenths of a dB, at least */
-#define SDR_SEARCH_FOLLOW 0.8                     /* of the step, in dB */
+#define SDR_IDLE_CLOSE 5       /* s: a radio without a mux stays open this long */
+#define SDR_SILENT     5       /* s: a radio that sends nothing for this long has failed */
+#define SDR_SILENT_END 1       /* s: ... and is not kept for the next mux if it was silent this long */
 
 /* **************************************************************************
  * Reception
  * *************************************************************************/
-
-/* the level of some of the samples and how many of them are at the limits,
- * added to what was counted so far */
-typedef struct sdr_level {
-  double sum;
-  size_t count;
-  size_t clipped;
-  size_t bytes;         /* looked at since the last judgement */
-} sdr_level_t;
-
-static void
-sdr_level_add ( sdr_level_t *l, const uint8_t *iq, size_t n )
-{
-  double sum = 0;
-  size_t i;
-
-  for (i = 0; i + 1 < n; i += 64) {
-    sum += (iq[i] - 127.5) * (iq[i] - 127.5) + (iq[i + 1] - 127.5) * (iq[i + 1] - 127.5);
-    l->clipped += (iq[i] == 0 || iq[i] == 255) + (iq[i + 1] == 0 || iq[i + 1] == 255);
-  }
-  l->sum += sum;
-  l->count += 2 * ((n + 63) / 64);
-  l->bytes += n;
-}
-
-/* the step of the gain the level asks for: down by up to three, up by one */
-static int
-sdr_level_step ( int level, double clip )
-{
-  if (clip > 0.2)
-    return -3;
-  if (clip > 0.05)
-    return -2;
-  if (clip > 0.01)
-    return -1;
-  return level < SDR_LEVEL_LOW ? 1 : 0;
-}
-
-/* the level control: its state between two judgements */
-typedef struct sdr_agc {
-  int    gains;         /* of the tuner, 0: none to control */
-  int    index;         /* the gain it chose, -1 none */
-  int    now;           /* that gain in tenths of a dB, SDR_GAIN_UNKNOWN */
-  int    ceiling;       /* the gain it does not go beyond */
-  int    settle;        /* the period after a change is left out */
-  int    search;        /* it searches the highest gain the radio follows */
-  double search_rms;    /* the level at the gain before the last step ... */
-  int    search_gain;   /* ... and that gain, SDR_GAIN_UNKNOWN before the
-                           first step */
-  /* the gain of an index in tenths of a dB, SDR_GAIN_UNKNOWN */
-  int  (*value)(const void *src, int index);
-  const void *src;
-} sdr_agc_t;
-
-/* it starts at the highest gain (the open set it), with the search where
- * the gains are known in dB - else there is nothing to compare */
-static void
-sdr_agc_init ( sdr_agc_t *a, int gains, int (*value)(const void *, int), const void *src )
-{
-  memset(a, 0, sizeof(*a));
-  a->value = value;
-  a->src = src;
-  a->gains = MAX(gains, 0);
-  a->index = a->ceiling = -1;
-  a->now = a->search_gain = SDR_GAIN_UNKNOWN;
-  a->settle = 1;
-  if (a->gains > 0) {
-    a->index = a->ceiling = a->gains - 1;
-    a->now = value(src, a->index);
-    a->search = a->now != SDR_GAIN_UNKNOWN;
-  }
-}
-
-/* the samples (bytes) of the next judgement */
-static size_t
-sdr_agc_period ( const sdr_agc_t *a )
-{
-  return a->search ? SDR_SEARCH_PERIOD : SDR_LEVEL_PERIOD;
-}
-
-/*
- * A judgement of the samples of a period (rms of the I/Q values, level of
- * full scale 0..65535, clip the share of them at the limits): the index of
- * the gain to set - the one it has when it stays. It knows nothing of the
- * radio but the gains of the indexes (value), so that it can be tried with
- * levels made up.
- */
-static int
-sdr_agc_judge ( sdr_agc_t *a, double rms, int level, double clip )
-{
-  int step = 0, next;
-
-  if (a->gains <= 0)
-    return a->index;
-  if (!a->settle && a->search) {
-    /* did the level follow the last step of the gain? */
-    if (a->search_gain != SDR_GAIN_UNKNOWN && rms > 0 && a->search_rms > 0 &&
-        20 * log10(a->search_rms / rms) >= SDR_SEARCH_FOLLOW * (a->search_gain - a->now) / 10.0)
-      a->search = 0;
-    /* no: on, to the next gain that is a step lower */
-    for (next = a->index - 1; a->search && next >= 0; next--)
-      if (a->value(a->src, next) <= a->now - SDR_SEARCH_STEP)
-        break;
-    if (a->search && next >= 0) {
-      a->search_rms = rms;
-      a->search_gain = a->now;
-      step = next - a->index;
-    } else {
-      a->search = 0;
-      a->ceiling = a->index;
-    }
-  } else if (!a->settle) {
-    step = sdr_level_step(level, clip);
-    if (a->index + step > a->ceiling)
-      step = a->ceiling - a->index;
-  }
-  step = MINMAX(a->index + step, 0, a->gains - 1) - a->index;
-  a->settle = 0;
-  if (step) {
-    a->index += step;
-    a->now = a->value(a->src, a->index);
-    a->settle = 1;
-  }
-  return a->index;
-}
 
 static int
 sdr_frontend_gain_value ( const void *src, int index )
@@ -212,33 +53,31 @@ sdr_frontend_packet ( void *opaque, const uint8_t *ts, size_t len )
 static int
 sdr_frontend_read
   ( sdr_frontend_t *sf, sdr_source_t *src, mpegts_mux_instance_t *mmi,
-    uint32_t centre, int gain, int order )
+    uint32_t centre, int gain, int order, const char *name )
 {
   const decap_iq_t iq = { .centre_hz = centre, .rate = SDR_SAMPLE_RATE,
                           .format = DECAP_IQ_CU8 };
   decap_iq_packer_t *packer;
-  sdr_level_t lv = { 0, 0, 0, 0 };
   uint8_t *buf = malloc(SDR_READ_SIZE + 1);
   sbuf_t sb;
   size_t have = 0;
   size_t n;
   uint64_t bytes = 0;
   uint64_t lost;
+  int64_t last = getfastmonoclock();
   int odd = 0;
-  double clip = 0;
   ssize_t r;
-  int level = 0;
   sdr_agc_t agc;
-  double rms;
-  int index;
+  char tried[1024];
+  int index, search;
   int failed = 0;
 
   sbuf_init(&sb);
   packer = decap_iq_packer_create(&iq, sdr_frontend_packet, &sb);
   /* (the open or the retune set the highest gain; a gain set by hand is
    * not controlled) */
-  sdr_agc_init(&agc, gain > 0 ? 0 : sdr_source_gain_count(src),
-               sdr_frontend_gain_value, src);
+  sdr_agc_init(&agc, gain == SDR_GAIN_AUTO ? sdr_source_gain_count(src) : 0,
+               sdr_source_delay(src), sdr_frontend_gain_value, src);
 
   /* (out of memory: it delivers nothing, the monitor says so) */
   while (buf != NULL && packer != NULL && atomic_get(&sf->sf_order) == order) {
@@ -263,7 +102,12 @@ sdr_frontend_read
       r--;
       odd = 0;
     }
-    if (r < 0) {
+    /* A radio can also fall silent without an error, for example if the
+     * computer with the rtl_tcp server is switched off or if all USB transfers
+     * of a stick have failed. */
+    if (r > 0)
+      last = getfastmonoclock();
+    if (r < 0 || getfastmonoclock() - last > sec2mono(SDR_SILENT)) {
       failed = 1;
       break;
     }
@@ -272,18 +116,19 @@ sdr_frontend_read
     if (n == 0)
       continue;
 
-    sdr_level_add(&lv, buf, n);
-    if (lv.bytes >= sdr_agc_period(&agc)) {
-      rms = sqrt(lv.sum / (double)lv.count);
-      level = (int)MIN(65535.0, rms / 127.5 * 65535.0);
-      clip = (double)lv.clipped / (double)lv.count;
-      index = agc.index;
-      if (sdr_agc_judge(&agc, rms, level, clip) != index)
+    index  = agc.index;
+    search = agc.search;
+    if (sdr_agc_samples(&agc, buf, n)) {
+      if (agc.index != index)
         sdr_source_gain_set(src, agc.index);
-      memset(&lv, 0, sizeof(lv));
+      if (search && !agc.search) {
+        sdr_agc_describe(&agc, tried, sizeof(tried));
+        tvhdebug(LS_SDR, "%s - %u Hz: the automatic gain starts with %.1f dB (%s)",
+                 name, centre, agc.now / 10.0, tried);
+      }
       tvh_mutex_lock(&sf->sf_stats_lock);
-      sf->sf_level = level;
-      sf->sf_clipped = (int)(clip * 10000);
+      sf->sf_level = agc.level;
+      sf->sf_clipped = (int)(agc.clip * 10000);
       sf->sf_gain_index = agc.index;
       sf->sf_gain_now = agc.now;
       tvh_mutex_unlock(&sf->sf_stats_lock);
@@ -302,7 +147,10 @@ sdr_frontend_read
     have -= n;
   }
 
-  if (buf == NULL || packer == NULL)
+  /* If the radio was silent at the end, it is opened again for the next mux,
+   * which shows at once whether it is still there. Otherwise a scan would try
+   * one mux after the other over a dead connection. */
+  if (buf == NULL || packer == NULL || getfastmonoclock() - last > sec2mono(SDR_SILENT_END))
     failed = 1;
   if (packer)
     decap_iq_packer_destroy(packer);
@@ -325,10 +173,11 @@ sdr_frontend_set_failed ( sdr_frontend_t *sf, int order )
 /*
  * The thread of a frontend. It waits for an order (sf_work_lock) and then
  * works with no lock held: for a mux it retunes the radio that is open or
- * opens it, and reads until the next order; without a mux a stick stays
+ * opens it, and reads until the next order; without a mux the radio stays
  * open for SDR_IDLE_CLOSE seconds, for the mux that may follow at once (a
- * scan: to open it takes most of a second), and is closed then. What fails
- * is told by sf_failed; the monitor ends the tune.
+ * scan: opening a stick takes most of a second, and an rtl_tcp server can
+ * take five seconds to release its last client), and is closed then. Failures
+ * are reported in sf_failed; the monitor ends the tune.
  */
 static void *
 sdr_frontend_thread ( void *aux )
@@ -347,9 +196,15 @@ sdr_frontend_thread ( void *aux )
     while (!sf->sf_quit && atomic_get(&sf->sf_order) == order) {
       if (src == NULL) {
         tvh_cond_wait(&sf->sf_work_cond, &sf->sf_work_lock);
-      } else if (tvh_cond_timedwait(&sf->sf_work_cond, &sf->sf_work_lock, close_at) == ETIMEDOUT &&
-                 !sf->sf_quit && atomic_get(&sf->sf_order) == order) {
-        /* no mux followed the last: the radio is closed */
+        continue;
+      }
+      tvh_mutex_unlock(&sf->sf_work_lock);
+      r = sdr_source_drop(src, SDR_READ_WAIT);
+      tvh_mutex_lock(&sf->sf_work_lock);
+      if (r == 0 && !sf->sf_quit && atomic_get(&sf->sf_order) == order)
+        tvh_cond_timedwait(&sf->sf_work_cond, &sf->sf_work_lock, close_at);
+      if (r < 0 || (getmonoclock() >= close_at && !sf->sf_quit && atomic_get(&sf->sf_order) == order)) {
+        /* no mux has followed, or the radio is gone: close it */
         tvh_mutex_unlock(&sf->sf_work_lock);
         sdr_source_close(src);
         src = NULL;
@@ -368,11 +223,9 @@ sdr_frontend_thread ( void *aux )
     tvh_mutex_unlock(&sf->sf_work_lock);
 
     if (mmi == NULL) {
-      /* stopped: an rtl_tcp radio is connected anew for every mux */
-      if (src && sdr_source_idle(src)) {
-        sdr_source_close(src);
-        src = NULL;
-      }
+      /* stopped */
+      if (src)
+        sdr_source_idle(src);
       close_at = mclk() + sec2mono(SDR_IDLE_CLOSE);
       tvh_mutex_lock(&sf->sf_work_lock);
       continue;
@@ -402,8 +255,11 @@ sdr_frontend_thread ( void *aux )
     if (sf->sf_quit || atomic_get(&sf->sf_order) != order)
       continue;
     sf->sf_reading = 1;
+    tvh_mutex_lock(&sf->sf_stats_lock);
+    sf->sf_open = 1;
+    tvh_mutex_unlock(&sf->sf_stats_lock);
     tvh_mutex_unlock(&sf->sf_work_lock);
-    r = sdr_frontend_read(sf, src, mmi, freq, gain, order);
+    r = sdr_frontend_read(sf, src, mmi, freq, gain, order, name);
     if (r) {
       /* the radio delivers no more: closed, the next mux opens it anew */
       sdr_frontend_set_failed(sf, order);
@@ -429,6 +285,7 @@ sdr_frontend_monitor_cb ( void *aux )
   uint64_t bytes;
   int level;
   int clipped;
+  int opened;
   int failed;
   int gain_index;
   int gain_now;
@@ -447,6 +304,7 @@ sdr_frontend_monitor_cb ( void *aux )
   clipped = sf->sf_clipped;
   gain_index = sf->sf_gain_index;
   gain_now = sf->sf_gain_now;
+  opened = sf->sf_open;
   failed = sf->sf_failed;
   sf->sf_failed = failed ? 2 : 0;
   tvh_mutex_unlock(&sf->sf_stats_lock);
@@ -480,7 +338,8 @@ sdr_frontend_monitor_cb ( void *aux )
   /* A window has no tables of its own. Its scan says whether the radio
    * delivers it: yes once the level of the first half second is there, no
    * when nothing came in three seconds - counted from the start of the scan
-   * (the window may have been tuned long before, for a station of it). Not
+   * (the window may have been tuned long before, for a station of it), and
+   * not while the radio is still being opened, which can take longer. Not
    * before the probe that looks alongside has started: it finds the
    * carriers in the window, and does not start after the scan. It stops
    * the mux, so nothing after it. */
@@ -488,13 +347,15 @@ sdr_frontend_monitor_cb ( void *aux )
     sf->sf_scan_looks = 0;
     return;
   }
+  if (!opened && !failed)
+    return;
   if (sf->sf_scan_looks++ == 0)
     sf->sf_scan_bytes = bytes;
   if (failed)
     mpegts_mux_scan_done(mm, mm->mm_nicename, 0);
   else if (mm->mm_probe_scan_pending)
     return;
-  else if (bytes - sf->sf_scan_bytes >= 2 * SDR_LEVEL_PERIOD)
+  else if (bytes - sf->sf_scan_bytes >= SDR_SAMPLE_RATE)
     mpegts_mux_scan_done(mm, mm->mm_nicename, 1);
   else if (sf->sf_scan_looks > 12)
     mpegts_mux_scan_done(mm, mm->mm_nicename, 0);
@@ -507,8 +368,10 @@ sdr_frontend_monitor_cb ( void *aux )
 static int
 sdr_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
 {
-  /* to open a stick takes most of a second */
-  return 5;
+  /* Opening a stick takes most of a second. The connection to an rtl_tcp server
+   * may take five seconds and its first answer another seven. If either fails,
+   * the monitor reports it at once. */
+  return ((sdr_frontend_t *)mi)->sf_device->sd_tcp ? 15 : 5;
 }
 
 /* a radio is tuned to a window of the spectrum; a carrier is received in
@@ -596,7 +459,7 @@ sdr_frontend_start_mux
   tvh_mutex_lock(&sf->sf_work_lock);
   tvh_mutex_lock(&sf->sf_stats_lock);
   sf->sf_bytes = 0;
-  sf->sf_level = sf->sf_clipped = sf->sf_failed = 0;
+  sf->sf_level = sf->sf_clipped = sf->sf_open = sf->sf_failed = 0;
   sf->sf_gain_index = -1;
   sf->sf_gain_now = SDR_GAIN_UNKNOWN;
   atomic_add(&sf->sf_order, 1);
@@ -604,11 +467,12 @@ sdr_frontend_start_mux
   sf->sf_scan_looks = 0;
   sf->sf_mmi      = mmi;
   sf->sf_centre   = freq;
-  sf->sf_o_gain   = sf->sf_gain;
+  sf->sf_o_gain   = sf->sf_auto_gain ? SDR_GAIN_AUTO : sf->sf_gain;
   sf->sf_o_ppm    = sf->sf_ppm;
   strlcpy(sf->sf_o_name, buf, sizeof(sf->sf_o_name));
-  /* below what the tuner reaches the converter samples the antenna itself */
-  sf->sf_o_direct = freq < SDR_DIRECT_BELOW ? (sf->sf_hf_input == 1 ? 1 : 2) : 0;
+  /* Below the range of the tuner, the converter samples the antenna directly,
+   * unless the stick shifts these frequencies up into that range. */
+  sf->sf_o_direct = freq < SDR_DIRECT_BELOW ? sf->sf_hf_input : 0;
   tvh_cond_signal(&sf->sf_work_cond, 0);
   tvh_mutex_unlock(&sf->sf_work_lock);
 
@@ -632,6 +496,7 @@ sdr_frontend_class_hf_input_list ( void *o, const char *lang )
   static const struct strtab tab[] = {
     { N_("Q"),  2 },
     { N_("I"),  1 },
+    { N_("Tuner (stick with an upconverter)"), 0 },
   };
   return strtab2htsmsg(tab, 1, lang);
 }
@@ -644,13 +509,23 @@ const idclass_t sdr_frontend_class =
   .ic_changed    = sdr_frontend_class_changed,
   .ic_properties = (const property_t[]) {
     {
+      .type     = PT_BOOL,
+      .id       = "auto_gain",
+      .name     = N_("Automatic gain"),
+      .desc     = N_("Adjust the gain of the tuner to the reception: as "
+                     "high as possible without overdriving the radio. "
+                     "Applied when a mux is tuned."),
+      .off      = offsetof(sdr_frontend_t, sf_auto_gain),
+      .def.i    = 1,
+    },
+    {
       .type     = PT_INT,
       .id       = "gain",
       .name     = N_("Tuner gain (0.1 dB)"),
-      .desc     = N_("The gain of the tuner in tenths of a dB (the nearest "
-                     "one the tuner has is used), 0 for an automatic one: "
-                     "the highest gain that does not overdrive the radio. "
-                     "Applied when a mux is tuned."),
+      .desc     = N_("The gain of the tuner in tenths of a dB if it is not "
+                     "automatic. The nearest one that the tuner supports is "
+                     "used; some tuners have gains below 0 dB. Applied when "
+                     "a mux is tuned."),
       .off      = offsetof(sdr_frontend_t, sf_gain),
     },
     {
@@ -669,7 +544,9 @@ const idclass_t sdr_frontend_class =
       .desc     = N_("Long, medium and short wave are below what the tuner "
                      "of a stick reaches: the converter samples the antenna "
                      "directly, at one of its two inputs. Which one the "
-                     "antenna is at depends on the stick (most: Q)."),
+                     "antenna is at depends on the stick (most: Q). A stick "
+                     "with an upconverter, such as the RTL-SDR Blog V4, "
+                     "receives them through its tuner instead."),
       .off      = offsetof(sdr_frontend_t, sf_hf_input),
       .list     = sdr_frontend_class_hf_input_list,
       .def.i    = 2,
@@ -729,10 +606,16 @@ sdr_frontend_create ( sdr_device_t *sd, htsmsg_t *conf )
 
   sf = calloc(1, sizeof(*sf));
   sf->sf_device = sd;
-  sf->sf_hf_input = 2;
+  sf->sf_auto_gain = 1;
+  /* (librtlsdr gives this name to the sticks with an upconverter) */
+  sf->sf_hf_input = !sd->sd_tcp && strstr(sd->sd_name, "RTLSDRBlog Blog V4") ? 0 : 2;
   /* (a failed create frees sf; it does not take the lock) */
   if (!mpegts_input_create0((mpegts_input_t *)sf, &sdr_frontend_class, uuid, conf))
     return NULL;
+  /* In a configuration from before the switch existed, a gain of 0 or less
+   * stood for the automatic one. */
+  if (conf && htsmsg_field_find(conf, "gain") && !htsmsg_field_find(conf, "auto_gain"))
+    sf->sf_auto_gain = sf->sf_gain <= 0;
   tvh_mutex_init(&sf->sf_stats_lock, NULL);
   tvh_mutex_init(&sf->sf_work_lock, NULL);
   tvh_cond_init(&sf->sf_work_cond, 1);

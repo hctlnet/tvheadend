@@ -277,13 +277,29 @@ const current = (g: number) => g === gen && !disposed
 
 let pollTimer: number | undefined
 
-async function load(g: number, uuid: string, points: number): Promise<BlindscanResult | null> {
+/* A request that fails is sent once more after a moment, because often the
+ * connection was only interrupted for a short time */
+const RETRY_MS = 1500
+
+async function load(
+  g: number,
+  uuid: string,
+  points: number,
+  retry = true
+): Promise<BlindscanResult | null> {
   try {
     return await apiCall<BlindscanResult>('mpegts/network/blindscan_result', { uuid, points })
   } catch (e) {
-    if (current(g)) toast.error(`${t('Failed to load the blindscan')}: ${apiErrorMessage(e)}`)
-    return null
+    if (!current(g)) return null
+    if (!retry) {
+      toast.error(`${t('Failed to load the blindscan')}: ${apiErrorMessage(e)}`)
+      return null
+    }
   }
+  await new Promise<void>((next) => {
+    window.setTimeout(next, RETRY_MS)
+  })
+  return current(g) ? load(g, uuid, points, false) : null
 }
 
 /* the whole result; of loads that overlap, the answer to the last one (the
@@ -380,6 +396,8 @@ const cometOff = cometClient.on('blindscan', (m) => {
   if (msg.state === 'running') {
     progress.value = { ...(progress.value ?? {}), ...(msg as BlindscanResult) }
   } else if (typeof msg.state === 'string') {
+    /* (the scan has ended, even if its result cannot be loaded) */
+    progress.value = { ...(progress.value ?? {}), ...(msg as BlindscanResult) }
     window.clearTimeout(pollTimer)
     void loadFull()
   }
@@ -493,7 +511,7 @@ const statusText = computed(() => {
         String(newCount.value)
       )
     )
-  } else if (p.state !== 'failed') {
+  } else if (!p.state || p.state === 'none') {
     parts.push(t('No blindscan of this network yet'))
   }
   return parts.join(' · ')
@@ -846,14 +864,17 @@ const pickMux = computed<GraphMux | null>(() => {
     c && c.freqMhz === p.freqMhz && c.pol === p.pol && muxes.value.find((m) => m.uuid === c.uuid)
   return chosen || (pickMuxes.value[0] ?? null)
 })
-/* A mux selected in the panel where several overlap. The pick moves to the
- * frequency of that mux, as it does for a click on the mux in its lane. */
+/* A mux selected in the panel where several overlap. If a carrier was found
+ * at the pick, the pick stays there and the mux is tuned to that carrier, even
+ * if its own frequency is outdated. Without a carrier the pick moves to the
+ * mux, as it does for a click on the mux in its lane, because the symbol rate
+ * has to be that of the mux as well. */
 function chooseMux(uuid: string) {
   const p = pick.value
   const m = muxes.value.find((x) => x.uuid === uuid)
   if (!p || !m) return
-  p.freqMhz = Math.round(m.freq) / 1000
-  p.mux = { uuid, freqMhz: p.freqMhz, pol: p.pol }
+  if (pickFound.value) p.mux = { uuid, freqMhz: p.freqMhz, pol: p.pol }
+  else setPick(m.freq, m.pol, carrierAt(m.pol, m.freq), m)
 }
 
 /* why there is no tune with what the panel has, '' there is: a frequency

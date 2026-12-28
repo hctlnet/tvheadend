@@ -6,11 +6,12 @@
  * to IdnodeGrid. The grid itself (fetching, rendering) is out of
  * scope, so it is stubbed and its props are captured.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
 import DvbServicesView from '../DvbServicesView.vue'
 import EnumNameCell from '@/components/EnumNameCell.vue'
+import { clearLocale, switchLocale } from '@/test/__helpers__/switchLocale'
 
 /* The grid stub renders the toolbar slot with `captured.selection`,
  * ActionMenu captures the actions built for it, IdnodeEditor the rows
@@ -30,7 +31,19 @@ stubs.resetEachTest()
 
 const { captured } = stubs
 
+afterEach(clearLocale)
+
 describe('DvbServicesView columns', () => {
+  it('translates the values of its lists after a change of the language', async () => {
+    const first = () =>
+      (stubs.gridColumn('auto')?.enumSource as Array<{ val: string }> | undefined)?.[0].val
+    mount(DvbServicesView)
+    expect(first()).toBe('Auto check enabled')
+    await switchLocale({ 'Auto check enabled': 'Automatische Prüfung ein' })
+    mount(DvbServicesView)
+    expect(first()).toBe('Automatische Prüfung ein')
+  })
+
   it('shows EIT processing, not the removed dvb_ignore_eit field', () => {
     mount(DvbServicesView)
     const fields = stubs.gridColumns().map((c) => c.field)

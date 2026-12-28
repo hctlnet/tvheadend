@@ -762,7 +762,7 @@ variant_group_msg(const variant_group_t *g)
   const char *def = NULL, *v;
   channel_t *ch;
   char ubuf[UUID_HEX_SIZE];
-  int i, n, named = 0;
+  int i, n, named = 0, mapped = 0;
 
   ch = variant_group_channel(g, &n);
   for (i = 0; i < g->count; i++) {
@@ -771,8 +771,12 @@ variant_group_msg(const variant_group_t *g)
       named++;
     v = strempty(s->s_variant) ? g->variants[i] : s->s_variant;
     htsmsg_add_msg(l, NULL, variant_service_msg(s, g->svc[i]->name, v));
-    if (def == NULL && ch && variant_service_in((service_t *)s, ch))
+    if (ch == NULL || !variant_service_in((service_t *)s, ch))
+      continue;
+    if (def == NULL)
       def = v;
+    if (!strempty(s->s_variant))
+      mapped++;
   }
   /* (a channel that has but one or two of them is not theirs yet) */
   if (ch && n * 2 > g->count)
@@ -780,6 +784,10 @@ variant_group_msg(const variant_group_t *g)
   if (ch && channel_variant_default(ch))
     def = channel_variant_default(ch);
   htsmsg_add_str(m, "name", ch ? channel_get_name(ch, g->name) : g->name);
+  htsmsg_add_bool(m, "autoname", ch && ch->ch_autoname);
+  /* (some of the services are variants of the channel already; the others may
+   * have been left out on purpose) */
+  htsmsg_add_bool(m, "has_variants", mapped > 1);
   htsmsg_add_str(m, "common_name", g->name);
   htsmsg_add_str(m, "network", g->mn->mn_network_name ?: "");
   htsmsg_add_bool(m, "sure", g->sure);
@@ -916,6 +924,33 @@ variant_take_out(variant_apply_t *a, int svc, channel_t *ch)
     a->left[a->left_count].ch = (channel_t *)ilm->ilm_in2;
     a->left[a->left_count++].svc = svc;
     idnode_list_unlink(ilm, s);
+  }
+}
+
+/* Remove the services that are no longer wanted from the channel. One that no
+ * longer exists has left it already. */
+static void
+variant_apply_remove(const variant_apply_t *a, channel_t *ch, htsmsg_t *list)
+{
+  idnode_list_mapping_t *ilm;
+  htsmsg_field_t *f;
+  service_t *s;
+  int i;
+
+  if (list == NULL)
+    return;
+  HTSMSG_FOREACH(f, list) {
+    if ((s = service_find_by_uuid(htsmsg_field_get_str(f) ?: "")) == NULL)
+      continue;
+    for (i = 0; i < a->count && a->svc[i].s != s; i++);
+    if (i < a->count)             /* (it is one of the variants) */
+      continue;
+    LIST_FOREACH(ilm, &s->s_channels, ilm_in1_link)
+      if ((channel_t *)ilm->ilm_in2 == ch) {
+        idnode_list_unlink(ilm, s);
+        idnode_changed(&s->s_id);
+        break;
+      }
   }
 }
 
@@ -1149,6 +1184,9 @@ channel_variant_apply(htsmsg_t *conf)
     channel_set_name(ch, name);
     ch->ch_autoname = 0;
   }
+  /* (they leave before the others are renamed, because the name of a variant
+   * that is gone must not keep another one from getting it) */
+  variant_apply_remove(&a, ch, htsmsg_get_list(conf, "remove"));
   for (i = 0; i < a.count; i++) {
     s = a.svc[i].s;
     if (move)
