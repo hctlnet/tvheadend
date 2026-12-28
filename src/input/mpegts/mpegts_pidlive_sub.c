@@ -77,9 +77,11 @@
 /* seconds a stream stays unpacked after the last question for it */
 #define PLSUB_IDLE        10
 /* the tables of a stream that are read: its PAT, its SDT and the maps of
- * this many programmes; the sections kept, bytes of all streams */
+ * this many programmes; the sections kept, bytes and number of all streams
+ * (every incoming section is compared with the stored ones of its stream) */
 #define PLSUB_PSI_MAX     66
 #define PLSUB_SEC_BYTES   (512 * 1024)
+#define PLSUB_SEC_MAX     4096
 /* the queue of the subscription: a whole transponder for some seconds */
 #define PLSUB_QUEUE_SIZE  (16 * 1024 * 1024)
 /* services of the mux that are subscribed for scrambled streams of theirs,
@@ -191,6 +193,8 @@ struct plsub_pass {
   uint16_t             sp_pids[PLSUB_PASS_PIDS];
   int                  sp_npids;
   int                  sp_carried;    /* (global_lock) the service carries its PIDs for it */
+  int                  sp_in_use;     /* (global_lock) not carried: the service is in use
+                                       * and would have to restart */
   /* the thread */
   plsub_node_t        *sp_node;       /* the probe of its stage, NULL: not open */
   uint32_t             sp_run;        /* ... of this subscription of the service (pv_run) */
@@ -257,6 +261,7 @@ struct mpegts_pidlive_sub {
   int                  ss_nfinds;     /* (the thread adds: it reads without the lock) */
   plsub_find_t        *ss_finds[PLSUB_FINDS_MAX];
   size_t               ss_sec_bytes;
+  int                  ss_sec_count;
   uint32_t             ss_gen;        /* one more each time a section came or changed */
   uint64_t             ss_packets;
   int                  ss_failed;     /* the mux did not start */
@@ -287,6 +292,7 @@ plsub_sec_free ( plsub_find_t *sf, plsub_sec_t *s )
 {
   TAILQ_REMOVE(&sf->sf_secs, s, link);
   sf->sf_top->ss_sec_bytes -= s->len;
+  sf->sf_top->ss_sec_count--;
   free(s);
 }
 
@@ -316,7 +322,8 @@ plsub_sec_store ( plsub_find_t *sf, const uint8_t *buf, int len )
     return;
   if (old)
     plsub_sec_free(sf, old);
-  if (ss->ss_sec_bytes + len > PLSUB_SEC_BYTES || (s = malloc(sizeof(*s) + len)) == NULL)
+  if (ss->ss_sec_count >= PLSUB_SEC_MAX || ss->ss_sec_bytes + len > PLSUB_SEC_BYTES ||
+      (s = malloc(sizeof(*s) + len)) == NULL)
     return;
   s->key = key;
   s->gen = ++ss->ss_gen;
@@ -324,6 +331,7 @@ plsub_sec_store ( plsub_find_t *sf, const uint8_t *buf, int len )
   memcpy(s->data, buf, len);
   TAILQ_INSERT_TAIL(&sf->sf_secs, s, link);
   ss->ss_sec_bytes += len;
+  ss->ss_sec_count++;
 }
 
 /* the sections of the table in this PID of the stream are read from now on */
@@ -1130,6 +1138,59 @@ plsub_via_info ( void *opaque, htsmsg_t *list )
   return list;
 }
 
+/* Whether carrying these PIDs would restart the service while someone else
+ * uses it. mpegts_service_carry() restarts a running service for a PID of
+ * its PMT that is not one of its streams yet. That is fine while the view
+ * is the only subscriber (own; NULL if it is not subscribed), but the view
+ * must not interrupt a viewer or a recording */
+static int
+plsub_carry_disturbs
+  ( mpegts_service_t *svc, const th_subscription_t *own, const uint16_t *pids, int n )
+{
+  const th_subscription_t *ths;
+  const elementary_stream_t *st;
+  int i, r = 0;
+
+  if (svc->s_status != SERVICE_RUNNING)
+    return 0;
+  LIST_FOREACH(ths, &svc->s_subscriptions, ths_service_link)
+    if (ths != own)
+      break;
+  if (ths == NULL)
+    return 0;
+  tvh_mutex_lock(&svc->s_stream_mutex);
+  for (i = 0; i < n && !r; i++) {
+    if (!mpegts_service_pmt_lists(svc, pids[i]))
+      continue;
+    st = elementary_stream_find(&svc->s_components, pids[i]);
+    r = st == NULL || st->es_type != SCT_PRIVATE;
+  }
+  tvh_mutex_unlock(&svc->s_stream_mutex);
+  return r;
+}
+
+/* Lets the service carry the PIDs of the pass, so that they arrive
+ * descrambled as streams of the service. If that would disturb another
+ * user of the service, the pass is skipped and reported to the page; it is
+ * tried again the next time the service is subscribed for the view.
+ * Returns 1 if the pass is carried */
+static int
+plsub_pass_carry ( plsub_t *ss, mpegts_service_t *svc, plsub_via_t *pv, plsub_pass_t *sp )
+{
+  if (plsub_carry_disturbs(svc, pv->pv_sub, sp->sp_pids, sp->sp_npids)) {
+    if (!sp->sp_in_use)
+      tvhinfo(LS_DECAP, "%s - live view: not reading %s %s through service %d, because the "
+              "service is in use and would have to restart", ss->ss_name,
+              sp->sp_stage->name, sp->sp_address, pv->pv_sid);
+    sp->sp_in_use = 1;
+    return 0;
+  }
+  mpegts_service_carry(svc, sp->sp_pids, sp->sp_npids);
+  sp->sp_carried = 1;
+  sp->sp_in_use = 0;
+  return 1;
+}
+
 /* a stream of the service svc of the mux, of the stage st at address: a
  * pass, unless there is one of it (a stream two services announce, or a
  * service and a sub-mux: once, through the first) */
@@ -1197,10 +1258,8 @@ plsub_pass_add
   memcpy(sp->sp_pids, pids, n * sizeof(pids[0]));
   sp->sp_npids = n;
   /* (the service is subscribed already: it carries these too) */
-  if (pv->pv_sub) {
-    mpegts_service_carry(svc, pids, n);
-    sp->sp_carried = 1;
-  }
+  if (pv->pv_sub)
+    plsub_pass_carry(ss, svc, pv, sp);
   tvh_mutex_lock(&ss->ss_lock);
   sp->sp_index = ss->ss_npass;
   pv->pv_mask |= 1u << sp->sp_index;
@@ -1323,19 +1382,23 @@ plsub_via_on ( plsub_t *ss, mpegts_mux_t *mm, plsub_via_t *pv )
   service_t *t = service_find_by_uuid0(&pv->pv_svc);
   mpegts_service_t *svc = (mpegts_service_t *)t;
   plsub_pass_t *sp;
-  int i, error = 0;
+  int i, n = 0, error = 0;
 
   if (t == NULL || !t->s_enabled || svc->s_dvb_mux != mm) {
     plsub_via_off(ss, pv, PLSUB_VIA_FAILED, SM_CODE_SVC_NOT_ENABLED);
     return;
   }
-  /* the service carries the PIDs from now on: streams of it, descrambled */
+  /* the service carries the PIDs from now on: streams of it, descrambled.
+   * If it can carry none of them (plsub_pass_carry()) there is nothing to
+   * read through it, and it is tried again after the usual rest */
   for (i = 0; i < ss->ss_npass; i++) {
     sp = ss->ss_pass[i];
-    if (sp->sp_via != pv || sp->sp_carried)
-      continue;
-    mpegts_service_carry(svc, sp->sp_pids, sp->sp_npids);
-    sp->sp_carried = 1;
+    if (sp->sp_via == pv && (sp->sp_carried || plsub_pass_carry(ss, svc, pv, sp)))
+      n++;
+  }
+  if (n == 0) {
+    plsub_via_off(ss, pv, PLSUB_VIA_FAILED, 0);
+    return;
   }
   tvh_mutex_lock(&ss->ss_lock);
   /* (after a rest the probes of before go on) */
@@ -1697,9 +1760,18 @@ mpegts_pidlive_sub_msg ( mpegts_pidlive_sub_t *ss, mpegts_mux_t *mm, const char 
     htsmsg_add_str(e, "stage", sp->sp_stage->name);
     htsmsg_add_str(e, "title", sp->sp_stage->title);
     htsmsg_add_str(e, "address", sp->sp_address);
-    htsmsg_add_str(e, "state", states[pv->pv_state]);
-    if (pv->pv_code && pv->pv_state != PLSUB_VIA_OPEN && pv->pv_state != PLSUB_VIA_WAIT)
-      htsmsg_add_str(e, "why", streaming_code2txt(pv->pv_code));
+    if (sp->sp_in_use) {
+      /* (not carried, whatever the other streams of the service do: for
+       * the page this is a look that did not start, with the reason;
+       * "in_use" lets it tell the case apart) */
+      htsmsg_add_str(e, "state", states[PLSUB_VIA_FAILED]);
+      htsmsg_add_str(e, "why", "the service is in use and would have to restart");
+      htsmsg_add_bool(e, "in_use", 1);
+    } else {
+      htsmsg_add_str(e, "state", states[pv->pv_state]);
+      if (pv->pv_code && pv->pv_state != PLSUB_VIA_OPEN && pv->pv_state != PLSUB_VIA_WAIT)
+        htsmsg_add_str(e, "why", streaming_code2txt(pv->pv_code));
+    }
     htsmsg_add_u32(e, "finds", n);
     htsmsg_add_u32(e, "looks", sp->sp_looks);
     if (through == NULL)

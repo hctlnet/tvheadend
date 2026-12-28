@@ -615,7 +615,7 @@ describe('MuxPidsDialog', () => {
 
   /* a mux whose PID 101 carries MPE with a DAB ensemble (find 1): the
    * server unpacks the ensemble while the page asks for it */
-  function serveInside() {
+  function serveInside(names = ENS_SDT) {
     const asked: Row[] = []
     stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
       if (ep !== 'mpegts/mux/pids') return {}
@@ -628,7 +628,7 @@ describe('MuxPidsDialog', () => {
         .includes('1')
       const first = open && Number(params.igen) < 4
       return {
-        ...mux(n, { inside: { ...inside(n, open, first ? [ENS_PAT, PMT1, PMT2, ENS_SDT] : undefined), gen: open ? 4 : 0 } }),
+        ...mux(n, { inside: { ...inside(n, open, first ? [ENS_PAT, PMT1, PMT2, names] : undefined), gen: open ? 4 : 0 } }),
         view: 1,
         gen: 0,
       }
@@ -860,6 +860,21 @@ describe('MuxPidsDialog', () => {
     w.unmount()
   })
 
+  it('shows no null packets of a transponder read as BBFrames in the tree: the driver puts them between the frames', async () => {
+    const cur = carrier(10)
+    cur.nulls = 80000
+    cur.packets += cur.nulls
+    serve({ live: false, active: true }, [{ ...cur, view: 1, gen: 0 }])
+    const w = await mountDialog()
+    expect(treeLines(w)).toEqual(['0 TS ISI 12', '0 TS ISI 13', '0 ISI 20'])
+    expect(w.find('.mux-pids__usage-bar').exists()).toBe(false)
+    /* (the list of the PIDs has them, as it has the PID of the frames) */
+    const pids = w.findAll('.mux-pids__view').find((b) => b.text() === 'PIDs')
+    await pids?.trigger('click')
+    expect(w.text()).toContain('null packets')
+    w.unmount()
+  })
+
   it('unpacks an input stream of BBFrames when its row is opened', async () => {
     const asked: Row[] = []
     stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
@@ -876,6 +891,329 @@ describe('MuxPidsDialog', () => {
     await flushPromises()
     expect(asked[asked.length - 1]).toMatchObject({ open: '1' })
     expect(w.find('[data-find="1"]').text()).toContain('unpacking…')
+    w.unmount()
+  })
+
+  /* the calls of the view in order: "check", "poll", "stop" */
+  const course = () =>
+    stubs.apiMock.mock.calls
+      .filter(([ep]) => ep === 'mpegts/mux/pids')
+      .map(([, p]) => String((p as Row).op ?? 'poll'))
+
+  it('shows nothing of the mux before while it asks whether a dish may turn for the next one', async () => {
+    /* the first mux runs: its NIT, PAT and SDT come; the second only comes by turning a dish */
+    const tables = [ASTRA_NIT, pat([[0, 16]]), sdt(0x42, 1101, 1, [{ sid: 1, name: 'x' }])]
+    stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return {}
+      if (params.op === 'check')
+        return params.uuid === 'm2'
+          ? { live: false, active: false, tuners: 1, still: 0, moves_dish: true }
+          : { live: false, active: true }
+      if (params.op === 'stop') return {}
+      return { ...answer(1), view: 3, gen: 3, sections: tables }
+    })
+    const w = mount(MuxPidsDialog, {
+      props: {
+        visible: true,
+        uuid: 'm1',
+        name: '11273H',
+        head: {
+          carrier: ['19.2°E', '11273H', 'SR 22000'],
+          network: 'Kept',
+          ids: { onid: 5, tsid: 7 },
+          way: [],
+        },
+      },
+      global: { plugins: [PrimeVue], stubs: { Dialog: DIALOG_PASSTHROUGH_STUB } },
+    })
+    await flushPromises()
+    const header = () => w.find('.dialog-stub').attributes('header')
+    expect(header()).toBe(
+      '19.2°E · 11273H · SR 22000 · ASTRA · ONID 1 (0x0001) · TSID 1101 (0x044D)'
+    )
+    await w.setProps({ visible: false })
+    await flushPromises()
+    await w.setProps({
+      visible: true,
+      uuid: 'm2',
+      name: '10727H',
+      head: {
+        carrier: ['13°E', '10727H', 'SR 30000'],
+        network: 'Other',
+        ids: { onid: 318, tsid: 5000 },
+        way: [],
+      },
+    })
+    await flushPromises()
+    /* it waits for the click, headed by what the tree knows of the second mux */
+    expect(w.text()).toContain('rotor')
+    expect(header()).toBe(
+      '13°E · 10727H · SR 30000 · Other · ONID 318 (0x013E) · TSID 5000 (0x1388)'
+    )
+    expect(course()).toEqual(['check', 'poll', 'stop', 'check'])
+    w.unmount()
+  })
+
+  it('stops a view after the answer to the question on its way, and opens the next one after that stop', async () => {
+    let release: (a: Row) => void = () => undefined
+    let polls = 0
+    stubs.apiMock.mockImplementation((ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return Promise.resolve({})
+      if (params.op === 'check') return Promise.resolve({ live: false, active: true })
+      if (params.op === 'stop') return Promise.resolve({})
+      polls++
+      /* (the second question stays on its way) */
+      if (polls === 2)
+        return new Promise<Row>((resolve) => {
+          release = resolve
+        })
+      return Promise.resolve(answer(polls))
+    })
+    const w = await mountDialog()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(course()).toEqual(['check', 'poll', 'poll'])
+    /* closed and opened again while the server has not answered */
+    await w.setProps({ visible: false })
+    await w.setProps({ visible: true })
+    await flushPromises()
+    expect(course()).toEqual(['check', 'poll', 'poll'])
+    expect(w.text()).toContain('Loading…')
+    /* Once the answer has come the stop is sent: sent before it, it could
+     * overtake the question, which would then create a view nobody stops.
+     * The check and the new view follow the stop. */
+    release(answer(2))
+    await flushPromises()
+    expect(course()).toEqual(['check', 'poll', 'poll', 'stop', 'check', 'poll'])
+    expect(w.text()).toContain('257 (0x0101)')
+    await w.setProps({ visible: false })
+    await flushPromises()
+    expect(course().slice(-1)).toEqual(['stop'])
+    w.unmount()
+  })
+
+  it('does not wait for an answer that never comes: the stop goes after a while, then the next view', async () => {
+    let polls = 0
+    stubs.apiMock.mockImplementation((ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return Promise.resolve({})
+      if (params.op === 'check') return Promise.resolve({ live: false, active: true })
+      if (params.op === 'stop') return Promise.resolve({})
+      /* (the second question is lost) */
+      if (++polls === 2) return new Promise<Row>(() => undefined)
+      return Promise.resolve(answer(polls))
+    })
+    const w = await mountDialog()
+    await vi.advanceTimersByTimeAsync(1000)
+    await w.setProps({ visible: false })
+    await w.setProps({ visible: true })
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(course()).toEqual(['check', 'poll', 'poll'])
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(course()).toEqual(['check', 'poll', 'poll', 'stop', 'check', 'poll'])
+    expect(w.text()).toContain('257 (0x0101)')
+    w.unmount()
+  })
+
+  it('ends the view when a question fails, asks no more, and still stops it when it closes', async () => {
+    let polls = 0
+    stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return {}
+      if (params.op === 'check') return { live: false, active: true }
+      if (params.op === 'stop') return {}
+      if (++polls === 2) throw new Error('The server is gone')
+      return answer(polls)
+    })
+    const w = await mountDialog()
+    expect(w.find('.mux-pids__error').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(w.find('.mux-pids__error').text()).toBe('The server is gone')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(calls(undefined)).toBe(2)
+    /* (the server may still have the view) */
+    await w.setProps({ visible: false })
+    await flushPromises()
+    expect(calls('stop')).toBe(1)
+    w.unmount()
+  })
+
+  it('shows a stream that stopped without rates, not with the average since the start', async () => {
+    /* the server counts no more: the same answer every second */
+    serve({ live: false, active: true }, [{ ...answer(5), view: 1, gen: 0, age: 5200 }])
+    const w = await mountDialog()
+    expect(w.find('.mux-pids__head').text()).toContain('1.5 Mbit/s')
+    expect(w.find('.mux-pids__pid').text()).toContain('902 kbit/s')
+    expect(w.find('.mux-pids__usage-bar').exists()).toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(w.find('.mux-pids__head').text()).toContain('0 kbit/s')
+    expect(w.find('.mux-pids__head').text()).not.toContain('1.5 Mbit/s')
+    expect(w.find('.mux-pids__pid').text()).toContain('0 kbit/s')
+    expect(w.find('.mux-pids__pid').text()).not.toContain('902 kbit/s')
+    expect(w.find('.mux-pids__usage-bar').exists()).toBe(false)
+    w.unmount()
+  })
+
+  /* a mux of so many services, each with one PID */
+  function services(count: number, secs: number): Row {
+    const list = Array.from({ length: count }, (_, i) => ({
+      pid: 300 + i,
+      packets: 10 * secs * (i + 1),
+      es: 'h264',
+    }))
+    return {
+      us: secs * 1e6,
+      packets: list.reduce((sum, p) => sum + p.packets, 0),
+      nulls: 0,
+      tei: 0,
+      pids: count,
+      running: true,
+      list,
+      services: Object.fromEntries(
+        list.map((p, i) => [String(p.pid), [{ service: `S${i}`, sid: 100 + i, what: 'H264' }]])
+      ),
+    }
+  }
+
+  it('keeps a row as a click set it when the rule for the others changes', async () => {
+    /* eight services show their PIDs; with a ninth they are closed */
+    serve({ live: false, active: true }, [services(8, 1), services(9, 2)])
+    const w = await mountDialog()
+    expect(w.findAll('.mux-pids__pid')).toHaveLength(8)
+    /* the first is closed by a click, the second closed and opened again */
+    await w.findAll('.mux-pids__group')[0].trigger('click')
+    await w.findAll('.mux-pids__group')[1].trigger('click')
+    await w.findAll('.mux-pids__group')[1].trigger('click')
+    expect(w.findAll('.mux-pids__pid')).toHaveLength(7)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(w.findAll('.mux-pids__group')).toHaveLength(9)
+    /* the one closed by hand stays closed, the one opened by hand open */
+    const open = w.findAll('.mux-pids__toggle').map((b) => b.attributes('aria-expanded'))
+    expect(open).toEqual([
+      'false',
+      'true',
+      'false',
+      'false',
+      'false',
+      'false',
+      'false',
+      'false',
+      'false',
+    ])
+    expect(w.findAll('.mux-pids__pid')).toHaveLength(1)
+    w.unmount()
+  })
+
+  it('forgets the streams that were opened when another view of the server answers', async () => {
+    const asked: Row[] = []
+    let view = 1
+    stubs.apiMock.mockImplementation(async (ep: string, params: Row = {}) => {
+      if (ep !== 'mpegts/mux/pids') return {}
+      if (params.op === 'check') return { live: false, active: true }
+      if (params.op === 'stop') return {}
+      asked.push(params)
+      const c = carrier(asked.length)
+      /* (the view after it comes upon the streams in another order: the
+       * number of ISI 12 is the one ISI 13 had) */
+      if (view === 2 && c.inside) {
+        const [a, b] = c.inside.finds
+        c.inside.finds = [
+          { ...b, id: 0 },
+          { ...a, id: 1 },
+        ]
+      }
+      return { ...c, view, gen: 0 }
+    })
+    const w = await mountDialog()
+    await w.find('[data-find="1"]').trigger('click')
+    expect(w.find('[data-find="1"]').text()).toContain('ISI 12')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '1', view: 1 })
+    view = 2
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    /* number 1 is ISI 13 now: it is not unpacked in the place of ISI 12 */
+    expect(w.find('[data-find="1"]').text()).toContain('ISI 13')
+    expect(w.find('[data-find="1"]').text()).not.toContain('unpacking…')
+    expect(w.find('[data-find="1"] .mux-pids__toggle').attributes('aria-expanded')).toBe('false')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(asked[asked.length - 1]).toMatchObject({ open: '', view: 2 })
+    w.unmount()
+  })
+
+  it('keeps the rows of the mux itself as they were set when another view answers', async () => {
+    serve({ live: false, active: true }, [muxAnswer(1, [PAT]), { ...muxAnswer(2, [PAT]), view: 2 }])
+    const w = await mountDialog()
+    await w.findAll('.mux-pids__group')[0].trigger('click')
+    expect(pidNames(w)).not.toContain('H264')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(pidNames(w)).not.toContain('H264')
+    expect(pidNames(w)).toContain('MPEG2AUDIO eng')
+    w.unmount()
+  })
+
+  it('tells why it cannot look for streams inside the mux', async () => {
+    serve({ live: false, active: true }, [
+      { ...answer(1), inside_error: 'no thread' },
+      { ...answer(2), inside: { us: 1, gen: 0, packets: 0, failed: true, finds: [] } },
+      { ...answer(3), inside: { us: 2, gen: 0, packets: 10, finds: [] } },
+      { ...answer(4), error: 'No free adapter', inside_error: 'No free adapter' },
+    ])
+    const w = await mountDialog()
+    const warn = () => w.find('.mux-pids__inside-warn')
+    expect(warn().text()).toBe('Cannot look for streams inside the mux: no thread')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(warn().text()).toBe(
+      'Cannot look for streams inside the mux: the mux did not start for it'
+    )
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(warn().exists()).toBe(false)
+    /* (where the view itself does not run, that line says why) */
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(warn().exists()).toBe(false)
+    expect(w.text()).toContain('Not running: No free adapter')
+    w.unmount()
+  })
+
+  it('takes a service raw with all its PIDs, also one that has carried no packet yet', async () => {
+    const a = muxAnswer(1)
+    /* subtitles of service 10 that are silent now */
+    ;(a.services as Record<string, unknown>)['102'] = [
+      { service: 'Ten', sid: 10, what: 'DVBSUB deu' },
+    ]
+    serve({ live: false, active: true }, [a])
+    const w = await mountDialog()
+    expect(pidNames(w)).not.toContain('DVBSUB deu')
+    await w.findAll('.mux-pids__group')[0].find('.mux-pids__raw').trigger('click')
+    expect(playMock.openPlay).toHaveBeenLastCalledWith(
+      'stream/mux/m1?pids=0,1,16,17,18,20,100,101,102&program=10&title=Ten%20(raw)'
+    )
+    w.unmount()
+  })
+
+  it('plays a programme of a stream inside under its name without control characters', async () => {
+    serveInside(
+      sdt(0x42, 1101, 1, [
+        { sid: 1, name: 'Radio\nhttp://x/a.ts', type: 0x02 },
+        { sid: 2, name: 'Radio Two', type: 0x02 },
+      ])
+    )
+    const w = await mountDialog()
+    await w.find('[data-find="1"]').trigger('click')
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    const one = w.findAll('.mux-pids__group').find((g) => g.text().includes('Radio http://x/a.ts'))
+    await one?.find('.mux-pids__play').trigger('click')
+    expect(playMock.openPlay).toHaveBeenLastCalledWith(
+      `stream/service/svc1?title=${encodeURIComponent('Radio http://x/a.ts')}`
+    )
     w.unmount()
   })
 })

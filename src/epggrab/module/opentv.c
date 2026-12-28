@@ -22,6 +22,7 @@
 #include <ctype.h>
 #include "tvheadend.h"
 #include "channels.h"
+#include "channel_variants.h"
 #include "huffman.h"
 #include "epg.h"
 #include "epggrab.h"
@@ -599,6 +600,7 @@ opentv_desc_channels
   int type;
   int save = 0;
   int i = 2;
+  int other;
 
   while (i < len) {
     sid  = ((int)buf[i] << 8) | buf[i+1];
@@ -637,12 +639,17 @@ skip_chnum:
       ch  = (channel_t *)LIST_FIRST(&svc->s_channels)->ilm_in2;
       tvhtrace(mt->mt_subsys, "%s:       ec = %p, ilm = %p", mt->mt_name, ec, ilm);
 
-      if (ilm && ilm->ilm_in2 != &ch->ch_id) {
+      /* The schedule of a channel with regional variants is the schedule
+       * of its default variant, so the events of a service of another
+       * variant must not be stored there. */
+      other = !channel_variant_is_default(ch, (service_t *)svc);
+
+      if (other || (ilm && ilm->ilm_in2 != &ch->ch_id)) {
         epggrab_channel_link_delete(ec, ch, 1);
         ilm = NULL;
       }
       
-      if (!ilm && ec->enabled)
+      if (!ilm && ec->enabled && !other)
         epggrab_channel_link(ec, ch, NULL);
       save |= epggrab_channel_set_number(ec, cnum, 0);
     }

@@ -15,7 +15,7 @@
  * A service the server does not propose for a group (in another mux, with
  * other PIDs) is searched by its name and added by hand.
  */
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import Dialog from 'primevue/dialog'
 import Button from 'primevue/button'
 import { Loader2 } from 'lucide-vue-next'
@@ -39,6 +39,7 @@ import {
   type Proposal,
   type ProposalService,
 } from './channelVariants'
+import { useVariantServiceSearch } from './useVariantServiceSearch'
 
 const { t, tn } = useI18n()
 const toast = useToastNotify()
@@ -113,19 +114,6 @@ async function load(applied?: ReadonlySet<string>): Promise<void> {
   }
 }
 
-watch(
-  () => props.visible,
-  (v) => {
-    if (v) void load()
-    else {
-      loads++
-      addText.value = ''
-      searchReset()
-    }
-  },
-  { immediate: true }
-)
-
 function onDefault(g: Group, ev: Event): void {
   setDefault(g, (ev.target as HTMLSelectElement).value)
 }
@@ -142,71 +130,28 @@ function muxOf(g: Group, s: ProposalService): string {
   return s.network && s.network !== g.network ? `${s.network} · ${s.mux}` : s.mux
 }
 
-/*
- * Services to add by hand: searched by a part of their name, among all the
- * server has.
- */
-const SEARCH_MIN = 2
-const SEARCH_DELAY = 300
-const addText = ref('')
-const found = ref<ProposalService[]>([])
-const foundMore = ref(false)
-const searching = ref(false)
-/* the text the answer shown is for ('' none yet) */
-const searched = shallowRef('')
-/* (an answer of a search before the last one is too late) */
-let searches = 0
-let searchTimer: ReturnType<typeof setTimeout> | undefined
+/* the search for services to add to the group by hand */
+const {
+  text: addText,
+  found,
+  more: foundMore,
+  searching,
+  searched,
+  reset: searchReset,
+} = useVariantServiceSearch({
+  name: () => current.value?.name,
+  onError: (e) => {
+    error.value = apiErrorMessage(e)
+  },
+})
 
 const foundShown = computed(() => {
   const have = new Set(current.value?.services.map((s) => s.uuid))
   return found.value.filter((s) => !have.has(s.uuid))
 })
 
-function searchReset(): void {
-  clearTimeout(searchTimer)
-  searches++
-  found.value = []
-  foundMore.value = false
-  searching.value = false
-  searched.value = ''
-}
-
-async function search(): Promise<void> {
-  const g = current.value
-  const text = addText.value.trim()
-  if (!g || text.length < SEARCH_MIN) return
-  const mine = ++searches
-  searching.value = true
-  try {
-    const r = await apiCall<{ entries?: ProposalService[]; more?: boolean | number }>(
-      'channel/variants/services',
-      { text, name: g.name.trim() }
-    )
-    if (mine !== searches) return
-    found.value = (r.entries ?? []).map((s) => ({ ...s, channels: s.channels ?? [] }))
-    foundMore.value = !!r.more
-    searched.value = text
-  } catch (e) {
-    if (mine === searches) error.value = apiErrorMessage(e)
-  } finally {
-    if (mine === searches) searching.value = false
-  }
-}
-
-/* (what was found before stays until the new answer is there) */
-watch(addText, () => {
-  clearTimeout(searchTimer)
-  searches++
-  if (addText.value.trim().length < SEARCH_MIN) searchReset()
-  else searchTimer = setTimeout(() => void search(), SEARCH_DELAY)
-})
 /* (what was found is for the group that was shown) */
-watch(currentId, () => {
-  addText.value = ''
-  searchReset()
-})
-onBeforeUnmount(searchReset)
+watch(currentId, searchReset)
 
 /* (added to be applied: the group is ticked with it) */
 function onAdd(g: Group, s: ProposalService): void {
@@ -245,6 +190,21 @@ async function apply(): Promise<void> {
   applying.value = false
   if (failed) error.value = failed
 }
+
+/* Load the proposals when the dialog opens. When it closes, discard a load
+ * that is still pending and clear the search. This watcher runs immediately
+ * during setup, so it has to come after everything it uses. */
+watch(
+  () => props.visible,
+  (v) => {
+    if (v) void load()
+    else {
+      loads++
+      searchReset()
+    }
+  },
+  { immediate: true }
+)
 </script>
 
 <template>

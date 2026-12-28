@@ -27,6 +27,9 @@
 #include "descrambler/descrambler.h"
 #include "input/mpegts/mpegts_dvb.h"
 #include "input/mpegts/mpegts_pidstats.h"
+#if ENABLE_LINUXDVB
+#include "input/mpegts/linuxdvb.h"
+#endif
 
 /*
  * A live view of the PIDs of a mux or sub-mux for the page: a subscription
@@ -35,12 +38,25 @@
  * (fed in mpegts_input_process(), mm_pidstats_live). The page asks every
  * second; a view no page asked for in PIDLIVE_IDLE seconds ends. One per
  * mux: pages that look at the same mux share it. All under global_lock.
+ *
+ * The view manages its subscription itself (pidlive_run()), because the
+ * scheduler never retries an input that failed once and logs a notice
+ * every two seconds while a subscription waits for an input. The view
+ * subscribes only when an input can take the mux, ends a subscription that
+ * did not start or has stopped, and retries every PIDLIVE_RETRY seconds.
  */
 
 #define PIDLIVE_WEIGHT  SUBSCRIPTION_PRIO_SCAN_USER
 #define PIDLIVE_FLAGS   SUBSCRIPTION_MINIMAL
 #define PIDLIVE_IDLE    10
 #define PIDLIVE_MAX     4
+/* seconds between two attempts to subscribe */
+#define PIDLIVE_RETRY   5
+/* seconds a view keeps running after a page stopped it, so that another
+ * page that shows the same mux can keep it with its next poll */
+#define PIDLIVE_LEAVE   3
+/* pl_told: the subscription reported that it is running */
+#define PIDLIVE_TOLD_START (-1)
 
 /* a section a view keeps, as it came: by its table, its sub-table and its
  * number (pidlive_section_cb) */
@@ -56,22 +72,33 @@ typedef struct pidlive {
   LIST_ENTRY(pidlive)  pl_link;
   mpegts_mux_t        *pl_mux;
   mpegts_pidstats_t   *pl_ps;
-  th_subscription_t   *pl_sub;
+  th_subscription_t   *pl_sub;      /* NULL while it waits for the next attempt */
   profile_chain_t      pl_prch;
   streaming_target_t   pl_input;
   int64_t              pl_asked;    /* mclk() of the last question */
   int64_t              pl_started;
-  /* why the subscription does not run (SMT_NOSTART, SMT_STOP), 0 none;
-   * set by the streaming callback */
+  int64_t              pl_next;     /* mclk() of the next attempt to subscribe */
+  int64_t              pl_left;     /* mclk() when a page stopped the view, else 0 */
+  /* the last report of the subscription, set by the streaming callback: 0
+   * (none yet), PIDLIVE_TOLD_START, or the code of its SMT_NOSTART or
+   * SMT_STOP */
+  int                  pl_told;
+  /* why the view is not running (SM_CODE_*), kept until it runs again */
   int                  pl_code;
+  /* index into pidlive_paths() of the path the next attempt starts with */
+  int                  pl_path;
+  /* set while the view is not running and a tuner could take the mux only
+   * by turning a dish */
+  int                  pl_held;
   /* the flags of its subscription: with SUBSCRIPTION_NOMOVE until the page
    * tells that a dish may be turned for it */
   int                  pl_flags;
   /* the sections of the tables it keeps for the page (pidlive_tables),
-   * their bytes, and one more each time one came or changed; its number
-   * among the views (the page tells both with its question: it gets what
-   * came since) */
+   * their number and bytes, and one more each time one came or changed;
+   * its number among the views (the page tells both with its question: it
+   * gets what came since) */
   TAILQ_HEAD(, pidlive_sec) pl_secs;
+  int                  pl_sec_count;
   size_t               pl_sec_bytes;
   uint32_t             pl_sec_gen;
   uint32_t             pl_id;
@@ -85,8 +112,12 @@ typedef struct pidlive {
 } pidlive_t;
 
 /* the most of them a view keeps (the tables of other networks and
- * transport streams may be big) */
+ * transport streams may be big). The number of sections is limited as
+ * well: every incoming section is compared with all stored ones under
+ * global_lock, so a stream of very short sections must not make the list
+ * arbitrarily long */
 #define PIDLIVE_SEC_BYTES (2 * 1024 * 1024)
+#define PIDLIVE_SEC_MAX   4096
 
 /* the tables a view keeps the sections of: the PAT, the CAT, the NIT
  * (actual, other), the SDT (actual 0x42, other 0x46) and the BAT (0x4A),
@@ -133,6 +164,7 @@ static void
 pidlive_sec_free ( pidlive_t *pl, pidlive_sec_t *s )
 {
   TAILQ_REMOVE(&pl->pl_secs, s, link);
+  pl->pl_sec_count--;
   pl->pl_sec_bytes -= s->len;
   free(s);
 }
@@ -200,7 +232,7 @@ pidlive_section_cb ( mpegts_table_t *mt, const uint8_t *buf, int len, int tablei
     return 0;
   if (old)
     pidlive_sec_free(pl, old);
-  if (pl->pl_sec_bytes + len > PIDLIVE_SEC_BYTES)
+  if (pl->pl_sec_count >= PIDLIVE_SEC_MAX || pl->pl_sec_bytes + len > PIDLIVE_SEC_BYTES)
     return 0;
   if ((s = malloc(sizeof(*s) + len)) == NULL)
     return 0;
@@ -209,6 +241,7 @@ pidlive_section_cb ( mpegts_table_t *mt, const uint8_t *buf, int len, int tablei
   s->len = len;
   memcpy(s->data, buf, len);
   TAILQ_INSERT_TAIL(&pl->pl_secs, s, link);
+  pl->pl_sec_count++;
   pl->pl_sec_bytes += len;
   return 0;
 }
@@ -276,33 +309,44 @@ pidlive_mux_delete ( mpegts_mux_t *mm, void *p )
     pidlive_destroy(pl);
 }
 
-/* the views no page asks for any more end */
+static void pidlive_run ( pidlive_t *pl );
+
+/* Runs every second. A view ends when no page has polled it for
+ * PIDLIVE_IDLE seconds, or when a page stopped it and no other page has
+ * polled it since. All other views check their subscription */
 static void
 pidlive_timer_cb ( void *p )
 {
   pidlive_t *pl, *next;
+  const int64_t now = mclk();
 
   for (pl = LIST_FIRST(&pidlive_all); pl; pl = next) {
     next = LIST_NEXT(pl, pl_link);
-    if (mclk() - pl->pl_asked > sec2mono(PIDLIVE_IDLE)) {
+    if (pl->pl_left && now - pl->pl_left > sec2mono(PIDLIVE_LEAVE)) {
+      tvhinfo(LS_MPEGTS, "%s - live view of the PIDs stopped", pl->pl_mux->mm_nicename);
+      pidlive_destroy(pl);
+    } else if (now - pl->pl_asked > sec2mono(PIDLIVE_IDLE)) {
       tvhinfo(LS_MPEGTS, "%s - live view of the PIDs ended", pl->pl_mux->mm_nicename);
       pidlive_destroy(pl);
+    } else if (!pl->pl_left) {
+      pidlive_run(pl);
     }
   }
   if (LIST_FIRST(&pidlive_all))
-    mtimer_arm_rel(&pidlive_timer, pidlive_timer_cb, NULL, sec2mono(2));
+    mtimer_arm_rel(&pidlive_timer, pidlive_timer_cb, NULL, sec2mono(1));
 }
 
-/* the data itself is taken in mpegts_input_process(): only why it does not run */
+/* the data itself is taken in mpegts_input_process(): this only records
+ * whether the subscription is running, or why it is not */
 static void
 pidlive_input ( void *opaque, streaming_message_t *sm )
 {
   pidlive_t *pl = opaque;
 
   if (sm->sm_type == SMT_NOSTART || sm->sm_type == SMT_STOP)
-    atomic_set(&pl->pl_code, sm->sm_code ?: SM_CODE_UNDEFINED_ERROR);
+    atomic_set(&pl->pl_told, sm->sm_code ?: SM_CODE_UNDEFINED_ERROR);
   else if (sm->sm_type == SMT_START)
-    atomic_set(&pl->pl_code, 0);
+    atomic_set(&pl->pl_told, PIDLIVE_TOLD_START);
   streaming_msg_free(sm);
 }
 
@@ -318,16 +362,24 @@ static streaming_ops_t pidlive_input_ops = {
   .st_info = pidlive_input_info
 };
 
+/* a view of mm; its first poll subscribes (pidlive_run()) */
 static pidlive_t *
 pidlive_create ( mpegts_mux_t *mm, int move, const char **err )
 {
-  pidlive_t *pl;
-  mpegts_service_t *ms;
-  mpegts_apids_t pids;
-  int n = 0, error = 0;
+  pidlive_t *pl, *next;
+  int n = 0;
 
-  LIST_FOREACH(pl, &pidlive_all, pl_link)
-    n++;
+  /* (a view that a page stopped ends right away: this view may need its
+   * tuner) */
+  for (pl = LIST_FIRST(&pidlive_all); pl; pl = next) {
+    next = LIST_NEXT(pl, pl_link);
+    if (pl->pl_left) {
+      tvhinfo(LS_MPEGTS, "%s - live view of the PIDs stopped", pl->pl_mux->mm_nicename);
+      pidlive_destroy(pl);
+    } else {
+      n++;
+    }
+  }
   if (n >= PIDLIVE_MAX) {
     *err = "too many live views";
     return NULL;
@@ -360,31 +412,12 @@ pidlive_create ( mpegts_mux_t *mm, int move, const char **err )
    * first packet) */
   pidlive_stats_set(mm, pl->pl_ps);
 
-  pl->pl_sub = subscription_create_from_mux(&pl->pl_prch, NULL, PIDLIVE_WEIGHT,
-                                            "pidlive", pl->pl_flags,
-                                            NULL, NULL, NULL, &error);
-  if (pl->pl_sub == NULL) {
-    *err = streaming_code2txt(error ?: SM_CODE_UNDEFINED_ERROR);
-    pidlive_destroy(pl);
-    return NULL;
-  }
-  /* the whole transport stream; no copy of it for the subscription */
-  ms = (mpegts_service_t *)pl->pl_sub->ths_service;
-  tvh_mutex_lock(&ms->s_stream_mutex);
-  streaming_target_set_reject_filter(&pl->pl_sub->ths_input,
-                                     SMT_TO_MASK(SMT_MPEGTS) | SMT_TO_MASK(SMT_PACKET));
-  tvh_mutex_unlock(&ms->s_stream_mutex);
-  mpegts_pid_init(&pids);
-  pids.all = 1;
-  ms->s_update_pids(ms, &pids);
-  mpegts_pid_done(&pids);
-
   if (!pidlive_listening) {
     pidlive_listener.ml_mux_delete = pidlive_mux_delete;
     mpegts_add_listener(&pidlive_listener);
     pidlive_listening = 1;
   }
-  mtimer_arm_rel(&pidlive_timer, pidlive_timer_cb, NULL, sec2mono(2));
+  mtimer_arm_rel(&pidlive_timer, pidlive_timer_cb, NULL, sec2mono(1));
   tvhinfo(LS_MPEGTS, "%s - live view of the PIDs started", mm->mm_nicename);
   return pl;
 }
@@ -625,25 +658,64 @@ pidlive_top ( mpegts_mux_t *mm )
   return mm;
 }
 
-/* The inputs that reach top (it does not run) and take it now for a view:
- * how many, and of them *still those that do without moving a dish. list:
- * an entry each, its name and both answers (MI_IS_ENABLED_*); NULL none */
+/* The paths a view may use to reach top, in the order they are tried, as
+ * subscription flags; returns their number (at most PIDLIVE_PATHS). The
+ * first entry is the default path of all background work.
+ * SUBSCRIPTION_NOMOVE keeps the dish in place on either path */
+#define PIDLIVE_PATHS 2
+
 static int
-pidlive_tuners ( mpegts_mux_t *top, int *still, htsmsg_t *list )
+pidlive_paths ( mpegts_mux_t *top, int *paths )
+{
+  int n = 0;
+
+  paths[n++] = 0;
+  return n;
+}
+
+/* the better of two answers of an input (MI_IS_ENABLED_*) */
+static int
+pidlive_answer ( int a, int b )
+{
+  if (a == MI_IS_ENABLED_OK || b == MI_IS_ENABLED_OK)
+    return MI_IS_ENABLED_OK;
+  if (a == MI_IS_ENABLED_RETRY || b == MI_IS_ENABLED_RETRY)
+    return MI_IS_ENABLED_RETRY;
+  return MI_IS_ENABLED_NEVER;
+}
+
+/* The inputs that reach top (it does not run) and take it now for a view,
+ * on any of its paths: how many, and of them *still those that do without
+ * moving a dish. *turn (NULL: not wanted) is set if an input takes it on
+ * one of the paths only by turning a dish. list: an entry each, its name
+ * and both answers (MI_IS_ENABLED_*); NULL none */
+static int
+pidlive_tuners ( mpegts_mux_t *top, int *still, int *turn, htsmsg_t *list )
 {
   mpegts_mux_instance_t *mmi;
   mpegts_input_t *mi;
   htsmsg_t *e;
   char buf[256];
-  int can = 0, r1, r2;
+  int paths[PIDLIVE_PATHS], can = 0, r1, r2, a, b, i;
+  const int n = pidlive_paths(top, paths);
 
   *still = 0;
+  if (turn)
+    *turn = 0;
   /* (as a start does: the instances come with the first one) */
   top->mm_create_instances(top);
   LIST_FOREACH(mmi, &top->mm_instances, mmi_mux_link) {
     mi = mmi->mmi_input;
-    r1 = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS, PIDLIVE_WEIGHT);
-    r2 = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS | SUBSCRIPTION_NOMOVE, PIDLIVE_WEIGHT);
+    r1 = r2 = MI_IS_ENABLED_NEVER;
+    for (i = 0; i < n; i++) {
+      a = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS | paths[i], PIDLIVE_WEIGHT);
+      b = mi->mi_is_enabled(mi, top, PIDLIVE_FLAGS | paths[i] | SUBSCRIPTION_NOMOVE,
+                            PIDLIVE_WEIGHT);
+      if (turn && a == MI_IS_ENABLED_OK && b != MI_IS_ENABLED_OK)
+        *turn = 1;
+      r1 = pidlive_answer(r1, a);
+      r2 = pidlive_answer(r2, b);
+    }
     if (list) {
       mi->mi_display_name(mi, buf, sizeof(buf));
       e = htsmsg_create_map();
@@ -661,13 +733,166 @@ pidlive_tuners ( mpegts_mux_t *top, int *still, htsmsg_t *list )
   return can;
 }
 
+/* Whether a subscription of mm with these flags can start now: top is
+ * already running (the view joins it), or an input accepts top - the same
+ * check the start itself makes. Otherwise *code is set to the reason. An
+ * input stream of a transponder may also be received by a tuner that
+ * selects the stream itself; that is left to the start to find out */
+static int
+pidlive_takes ( mpegts_mux_t *mm, mpegts_mux_t *top, int flags, int *code )
+{
+  mpegts_mux_instance_t *mmi;
+  mpegts_input_t *mi;
+  mpegts_mux_t *m;
+  int r, busy = 0;
+
+  if (top->mm_active)
+    return 1;
+  for (m = mm; m != top; m = mpegts_submux_parent(m))
+    if (mpegts_submux_isi(m) >= 0)
+      return 1;
+  top->mm_create_instances(top);
+  LIST_FOREACH(mmi, &top->mm_instances, mmi_mux_link) {
+    if (mmi->mmi_tune_failed)
+      continue;
+    mi = mmi->mmi_input;
+    r = mi->mi_is_enabled(mi, top, flags, PIDLIVE_WEIGHT);
+    if (r == MI_IS_ENABLED_OK)
+      return 1;
+    if (r == MI_IS_ENABLED_RETRY)
+      busy = 1;
+  }
+  *code = busy ? SM_CODE_NO_FREE_ADAPTER : SM_CODE_NO_ADAPTERS;
+  return 0;
+}
+
+/* The view is not running: remember the reason for the page and schedule
+ * the next attempt. Each reason is logged once, not with every attempt */
+static void
+pidlive_wait ( pidlive_t *pl, int code )
+{
+  if (pl->pl_code != code)
+    tvhinfo(LS_MPEGTS, "%s - live view of the PIDs is not running: %s (retrying every %d "
+            "seconds)", pl->pl_mux->mm_nicename, streaming_code2txt(code), PIDLIVE_RETRY);
+  pl->pl_code = code;
+  pl->pl_next = mclk() + sec2mono(PIDLIVE_RETRY);
+}
+
+/* Ends the subscription of the view. The streams inside the mux were
+ * unpacked from the data of this subscription, so their view ends too and
+ * is started again with the next subscription. The view then gets a new
+ * number, which makes the page request all sections again */
+static void
+pidlive_unsubscribe ( pidlive_t *pl )
+{
+#if ENABLE_DECAP
+  if (pl->pl_inside) {
+    mpegts_pidlive_sub_stop(pl->pl_inside);
+    pl->pl_inside = NULL;
+    pl->pl_id = ++pidlive_ids;
+  }
+  pl->pl_inside_tried = 0;
+#endif
+  subscription_unsubscribe(pl->pl_sub, UNSUBSCRIBE_FINAL);
+  pl->pl_sub = NULL;
+}
+
+/* Subscribes to the mux of the view on the first path that can start now
+ * (pidlive_takes(): an attempt that no input accepts would only fail every
+ * time). The subscription must start immediately or it is not created;
+ * once started it is left to the scheduler, which moves on to another
+ * input if the first one delivers no data. After a subscription has ended,
+ * the next attempt starts with the other path */
+static void
+pidlive_subscribe ( pidlive_t *pl )
+{
+  mpegts_mux_t *mm = pl->pl_mux, *top = pidlive_top(mm);
+  mpegts_service_t *ms;
+  mpegts_apids_t pids;
+  int paths[PIDLIVE_PATHS], n, i, k, flags, error, code = 0;
+
+  n = pidlive_paths(top, paths);
+  /* (a running mux is joined on the path it is tuned through) */
+  if (top->mm_active)
+    n = 1;
+  for (k = 0; k < n && pl->pl_sub == NULL; k++) {
+    i = (pl->pl_path + k) % n;
+    flags = pl->pl_flags | paths[i];
+    error = 0;
+    if (!pidlive_takes(mm, top, flags, &error)) {
+      if (code == 0 || code == SM_CODE_NO_ADAPTERS)
+        code = error;
+      continue;
+    }
+    atomic_set(&pl->pl_told, 0);
+    pl->pl_sub = subscription_create_from_mux(&pl->pl_prch, NULL, PIDLIVE_WEIGHT,
+                                              "pidlive", flags | SUBSCRIPTION_ONESHOT,
+                                              NULL, NULL, NULL, &error);
+    if (pl->pl_sub == NULL)
+      code = error ?: SM_CODE_UNDEFINED_ERROR;
+    else
+      pl->pl_path = i;
+  }
+  if (pl->pl_sub == NULL) {
+    pidlive_wait(pl, code);
+    return;
+  }
+  /* (the flag was only needed for the immediate start: the view ends this
+   * subscription itself) */
+  pl->pl_sub->ths_flags &= ~SUBSCRIPTION_ONESHOT;
+  /* the whole transport stream; no copy of it for the subscription */
+  ms = (mpegts_service_t *)pl->pl_sub->ths_service;
+  tvh_mutex_lock(&ms->s_stream_mutex);
+  streaming_target_set_reject_filter(&pl->pl_sub->ths_input,
+                                     SMT_TO_MASK(SMT_MPEGTS) | SMT_TO_MASK(SMT_PACKET));
+  tvh_mutex_unlock(&ms->s_stream_mutex);
+  mpegts_pid_init(&pids);
+  pids.all = 1;
+  ms->s_update_pids(ms, &pids);
+  mpegts_pid_done(&pids);
+}
+
+/* Checks the subscription of the view; called with every poll and once a
+ * second. A subscription that stopped, or for which the scheduler found no
+ * input, is ended and created again after PIDLIVE_RETRY seconds. Left
+ * alone, the scheduler would skip an input that failed once for as long as
+ * the subscription exists, and log a notice every two seconds */
+static void
+pidlive_run ( pidlive_t *pl )
+{
+  th_subscription_t *s = pl->pl_sub;
+  const int told = atomic_get(&pl->pl_told);
+  int code;
+
+  if (s == NULL) {
+    if (mclk() >= pl->pl_next)
+      pidlive_subscribe(pl);
+    return;
+  }
+  if (told <= 0 && s->ths_current_instance != NULL) {
+    /* (tuning or running) */
+    if (told == PIDLIVE_TOLD_START && pl->pl_code) {
+      tvhinfo(LS_MPEGTS, "%s - live view of the PIDs is running", pl->pl_mux->mm_nicename);
+      pl->pl_code = 0;
+      pl->pl_held = 0;
+    }
+    return;
+  }
+  /* the reason: the code of its stop, else what the scheduler recorded */
+  code = told > 0 ? told : s->ths_last_error ?: s->ths_testing_error;
+  pidlive_unsubscribe(pl);
+  pl->pl_path = (pl->pl_path + 1) % PIDLIVE_PATHS;
+  pidlive_wait(pl, code ?: SM_CODE_NO_FREE_ADAPTER);
+}
+
 /*
  * The live view of the PIDs of the mux uuid: started by the first question,
- * kept on by those that follow (stop: ended). It turns no dish by itself
- * (SUBSCRIPTION_NOMOVE: not at its start, not where its tune goes on to
- * another way or tuner) until a question has move - the page asked the
- * user; "dish_held" then tells that it does not run and that a tuner would
- * take the mux by turning one. The statistics since it
+ * kept on by those that follow. stop: the page leaves, and the view ends
+ * unless another page polls it within PIDLIVE_LEAVE seconds. It turns
+ * no dish by itself (SUBSCRIPTION_NOMOVE: not at its start, not where its
+ * tune goes on to another way or tuner) until a question has move - the
+ * page asked the user; "dish_held" then tells that it does not run and
+ * that a tuner would take the mux by turning one. The statistics since it
  * started (mpegts_pidstats_msg(), all PIDs) - the page takes the rates from
  * one answer to the next - with "services" (the PIDs of the services of
  * the mux), "tuner" (the input it runs on), "running" (data came),
@@ -695,15 +920,21 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_
   htsmsg_t *rcs = NULL, *l = NULL, *uuids, *carried;
   pidlive_sec_t *s;
   char *hex;
-  int code, still;
+  int still, turn;
 
   if (mm == NULL)
     return NULL;
   pl = pidlive_find(mm);
   if (stop) {
+    /* The page leaves. Another page may still show the same mux, so the
+     * view ends only if no further poll arrives (pidlive_timer_cb()). The
+     * permission to turn a dish ends with the page: a page that stays and
+     * has that permission repeats it with every poll */
     if (pl) {
-      tvhinfo(LS_MPEGTS, "%s - live view of the PIDs stopped", mm->mm_nicename);
-      pidlive_destroy(pl);
+      pl->pl_left = mclk();
+      pl->pl_flags |= SUBSCRIPTION_NOMOVE;
+      if (pl->pl_sub)
+        pl->pl_sub->ths_flags |= SUBSCRIPTION_NOMOVE;
     }
     return htsmsg_create_map();
   }
@@ -713,13 +944,18 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_
     return m;
   }
   pl->pl_asked = mclk();
-  /* a dish may be turned from now on: its subscription, which tries again
-   * by itself while it does not run, is free to */
+  pl->pl_left = 0;
+  /* a dish may be turned from now on: a waiting view retries right away,
+   * and a subscription that is tuning may move on to such an input */
   if (move && (pl->pl_flags & SUBSCRIPTION_NOMOVE)) {
     pl->pl_flags &= ~SUBSCRIPTION_NOMOVE;
-    pl->pl_sub->ths_flags &= ~SUBSCRIPTION_NOMOVE;
+    if (pl->pl_sub)
+      pl->pl_sub->ths_flags &= ~SUBSCRIPTION_NOMOVE;
+    else
+      pl->pl_next = 0;
     tvhinfo(LS_MPEGTS, "%s - live view of the PIDs: a dish may be turned for it", mm->mm_nicename);
   }
+  pidlive_run(pl);
 
   mi = mm->mm_active ? mm->mm_active->mmi_input : NULL;
   if (mi)
@@ -734,13 +970,19 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_
     mi->mi_display_name(mi, buf, sizeof(buf));
     htsmsg_add_str(m, "tuner", buf);
   }
-  if ((code = atomic_get(&pl->pl_code)) != 0) {
-    htsmsg_add_str(m, "error", streaming_code2txt(code));
+  if (pl->pl_code != 0) {
+    htsmsg_add_str(m, "error", streaming_code2txt(pl->pl_code));
     /* (it holds every dish still: whether a tuner would take the mux by
-     * turning one) */
+     * turning one. Checked while the view waits; during an attempt the
+     * previous answer is kept) */
     top = pidlive_top(mm);
-    if ((pl->pl_flags & SUBSCRIPTION_NOMOVE) && top->mm_active == NULL &&
-        pidlive_tuners(top, &still, NULL) > still)
+    if (pl->pl_sub == NULL) {
+      turn = 0;
+      if ((pl->pl_flags & SUBSCRIPTION_NOMOVE) && top->mm_active == NULL)
+        pidlive_tuners(top, &still, &turn, NULL);
+      pl->pl_held = turn;
+    }
+    if (pl->pl_held && (pl->pl_flags & SUBSCRIPTION_NOMOVE))
       htsmsg_add_bool(m, "dish_held", 1);
   }
   uuids = htsmsg_create_map();
@@ -770,8 +1012,9 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_
     htsmsg_add_msg(m, "sections", l);
 #if ENABLE_DECAP
   if (inside) {
-    /* (one that did not start is tried again after a while) */
-    if (pl->pl_inside == NULL &&
+    /* (the streams inside need the subscription of the view; a start that
+     * failed is retried after a while) */
+    if (pl->pl_inside == NULL && pl->pl_sub != NULL &&
         (pl->pl_inside_tried == 0 || mclk() - pl->pl_inside_tried > sec2mono(PIDLIVE_IDLE))) {
       pl->pl_inside_tried = mclk();
       pl->pl_inside_err = NULL;
@@ -792,7 +1035,8 @@ mpegts_pidlive_poll ( const char *uuid, int stop, int move, int64_t view, int64_
 /*
  * Before a live view of the mux uuid: whether it runs already (a tune
  * moves nothing then); "tuners", how many inputs that reach the mux (the
- * top one of a sub-mux) take it now, and of them "still" those that do
+ * top one of a sub-mux) take it now on one of the paths of a view
+ * (pidlive_paths()), and of them "still" those that do
  * without moving a dish - "moves_dish": none does, the view can only begin
  * by moving one (the page asks first). That is the tune it would begin
  * with: where that one does not lock a subscription goes on to another way
@@ -804,6 +1048,7 @@ htsmsg_t *
 mpegts_pidlive_check ( const char *uuid )
 {
   mpegts_mux_t *mm = mpegts_mux_find(uuid), *top;
+  const pidlive_t *pl;
   htsmsg_t *m, *l;
   int can = 0, still = 0;
 
@@ -811,11 +1056,13 @@ mpegts_pidlive_check ( const char *uuid )
     return NULL;
   top = pidlive_top(mm);
   m = htsmsg_create_map();
-  htsmsg_add_bool(m, "live", pidlive_find(mm) != NULL);
+  /* (a view that a page stopped is about to end and does not count) */
+  pl = pidlive_find(mm);
+  htsmsg_add_bool(m, "live", pl != NULL && !pl->pl_left);
   htsmsg_add_bool(m, "active", top->mm_active != NULL);
   if (top->mm_active == NULL) {
     l = htsmsg_create_list();
-    can = pidlive_tuners(top, &still, l);
+    can = pidlive_tuners(top, &still, NULL, l);
     htsmsg_add_msg(m, "inputs", l);
     htsmsg_add_s32(m, "tuners", can);
     htsmsg_add_s32(m, "still", still);

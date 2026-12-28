@@ -3,12 +3,14 @@ import {
   addInside,
   captureName,
   capturePath,
+  cutRows,
   findName,
   frameFinds,
   framesName,
   framesPath,
   insideFinds,
   insideRows,
+  isFindKey,
   openStreams,
   streamUses,
   throughText,
@@ -118,6 +120,39 @@ describe('insideFinds', () => {
     const again = mux(4, { inside: inside(4) })
     ;(again.inside as Inside).finds[0].run = 2
     expect(insideFinds(again, from, new Map(), t)[0].rateText).toBe('')
+  })
+
+  it('takes no rate of a find across two views of the server', () => {
+    /* (another view numbers its finds anew) */
+    const cur = mux(4, { inside: inside(4), view: 2 })
+    const from = mux(2, { inside: inside(2), view: 1 })
+    expect(insideFinds(cur, from, new Map(), t)[0].rateText).toBe('')
+    expect(insideFinds({ ...cur, view: 1 }, from, new Map(), t)[0].rateText).toBe('2.0 Mbit/s')
+  })
+
+  it('shows a stream that stopped without a rate on its programmes, as on its own row', () => {
+    const secs = addInside(new Map(), inside(10, true, [PAT, PMT1, PMT2, SDT]))
+    const from = mux(10, { inside: inside(10, true) })
+    const cur = mux(13, { inside: inside(13, true) })
+    /* the mux went on, the stream inside got nothing: its counters are those of before */
+    const [, was] = (from.inside as Inside).finds
+    Object.assign((cur.inside as Inside).finds[1], {
+      ts: was.ts,
+      bytes: was.bytes,
+      units: was.units,
+    })
+    const node = insideFinds(cur, from, secs, t)[0].kids[0]
+    expect(node.rateText).toBe('0 kbit/s')
+    expect(node.tree?.programs.map((g) => `${g.name} ${g.rateText}`)).toEqual([
+      'Radio One 0 kbit/s',
+      'Radio Two 0 kbit/s',
+    ])
+    /* (while it runs: the rates since the answer before) */
+    const running = insideFinds(mux(13, { inside: inside(13, true) }), from, secs, t)[0].kids[0]
+    expect(running.tree?.programs.map((g) => `${g.name} ${g.rateText}`)).toEqual([
+      'Radio One 96 kbit/s',
+      'Radio Two 48 kbit/s',
+    ])
   })
 
   it('makes the tree of a stream that is unpacked of its own tables', () => {
@@ -249,6 +284,19 @@ describe('insideRows', () => {
     expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length)
   })
 
+  it('gives every row a key of its own where a programme map lists a PID twice', () => {
+    const twice = pmt(1, 4097, [
+      { type: 0x11, pid: 4097 },
+      { type: 0x06, pid: 5001 },
+      { type: 0x06, pid: 5001 },
+    ])
+    const cur = mux(2, { inside: inside(2, true) })
+    const secs = addInside(new Map(), inside(2, true, [PAT, twice, PMT2, SDT]))
+    const rows = rowsOf(cur, secs, always)
+    expect(rows.filter((r) => r.pid?.pid === 5001)).toHaveLength(1)
+    expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length)
+  })
+
   it('shows a stream that is asked for and not unpacked yet without rows below it', () => {
     const rows = rowsOf(mux(2, { inside: inside(2) }), new Map(), always)
     expect(openStreams(rows)).toEqual([1])
@@ -307,6 +355,14 @@ describe('a stream looked at through the descrambler of its programme', () => {
     )
     /* (its finds tell the rest) */
     expect(throughText(look({ state: 'open', finds: 1, looks: 1 }), t)).toBe('')
+  })
+
+  it('says what the server says of a look in a state the page does not know', () => {
+    const refused = look({ why: 'The service is in use' })
+    Object.assign(refused, { state: 'refused' })
+    expect(throughText(refused, t)).toBe('programme 7: The service is in use')
+    delete refused.why
+    expect(throughText(refused, t)).toBe('programme 7: refused')
   })
 
   it('is a row below the PID of the stream, and opens the programme for it', () => {
@@ -478,5 +534,43 @@ describe('the capture of the IP datagrams of a find', () => {
   it('names its file by the mux and the find', () => {
     expect(captureName('11976.9H', finds[0])).toBe('11976.9H MPE PID 101.pcap')
     expect(captureName('12092.1H D1/x', { ...finds[0], label: undefined })).toBe('12092.1H D1-x MPE pid=101.pcap')
+  })
+})
+
+describe('the rows by the numbers of the finds', () => {
+  it('knows the keys that hold for one view of the server only', () => {
+    const rows = insideRows(
+      pidTree(mux(2, { inside: inside(2, true) }), null, t),
+      insideFinds(
+        mux(2, { inside: inside(2, true) }),
+        null,
+        addInside(new Map(), inside(2, true, [PAT, PMT1, PMT2, SDT])),
+        t
+      ),
+      always
+    )
+    const keys = rows.filter((r) => r.kids).map((r) => r.key)
+    /* the rows of the finds, and all below a stream that is unpacked */
+    expect(keys.filter(isFindKey)).toEqual(['f:0', 's:1', 's:1/pat', 's:1/sid:1', 's:1/sid:2'])
+    /* the rows of the mux itself hold for any view */
+    expect(keys.filter((k) => !isFindKey(k))).toEqual([
+      'pat',
+      'sid:7',
+      'c:sid:7:101:DSM-CC (0x0D)',
+      'sid:8',
+    ])
+    expect(['f:-1020', 'f:-2000', 's:3/c:sid:1:5001:x'].every(isFindKey)).toBe(true)
+    expect(['pat', 'pid:1', 'other', 'null', 'svc:One'].some(isFindKey)).toBe(false)
+  })
+})
+
+describe('cutRows', () => {
+  it('leaves a tree of few rows as it is, and cuts one of too many', () => {
+    const rows = insideRows(pidTree(mux(2), null, t), [], always)
+    expect(cutRows(rows)).toEqual({ rows, more: 0 })
+    expect(cutRows(rows).rows).toBe(rows)
+    const cut = cutRows(rows, 3)
+    expect(cut.rows).toEqual(rows.slice(0, 3))
+    expect(cut.more).toBe(rows.length - 3)
   })
 })

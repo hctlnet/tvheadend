@@ -159,6 +159,30 @@ function decode(label: string, b: Uint8Array): string | null {
   }
 }
 
+/*
+ * Text from a broadcast without its control characters. The page shows it
+ * as it comes and puts it into the titles of play links, where a line
+ * break would add a line to a playlist; the characters that override the
+ * writing direction can make a name read as another one. A tab, a line
+ * break and a line or paragraph separator read as a space.
+ */
+export function plainText(s: string): string {
+  let out = ''
+  for (const ch of s) {
+    const c = ch.codePointAt(0) ?? 0
+    if (c === 0x09 || c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) out += ' '
+    else if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) continue
+    else if ((c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) continue
+    else out += ch
+  }
+  return out.trim()
+}
+
+/* bytes that are plain characters each (a language code, a URI), as text */
+export function latinText(b: Uint8Array): string {
+  return plainText(String.fromCharCode(...b))
+}
+
 export function dvbText(b: Uint8Array): string {
   if (!b.length) return ''
   const c = b[0]
@@ -183,16 +207,16 @@ export function dvbText(b: Uint8Array): string {
   let body = b.subarray(start)
   let s: string | null
   if (!wide) {
-    if (!label) return iso6937(body).replace(/\0/g, '').trim()
+    if (!label) return plainText(iso6937(body))
     body = body.filter((x) => x < 0x80 || x > 0x9f || x === 0x8a).map((x) => (x === 0x8a ? 0x20 : x))
     s = decode(label, body)
-    if (s === null) return iso6937(body).trim()
+    if (s === null) return plainText(iso6937(body))
   } else {
     s = decode(label, body)
     if (s === null) return `[${body.length} bytes of ${label}]`
     s = s.replace(/[\ue080-\ue089\ue08b-\ue09f]/g, '').replace(/\ue08a/g, ' ')
   }
-  return s.replace(/\0/g, '').trim()
+  return plainText(s)
 }
 
 /* the names of the descriptors (EN 300 468 table 12) */
@@ -336,7 +360,7 @@ function uriLinkage(d: Uint8Array): string {
   if (d.length < 2) return hexText(d)
   const type = d[0]
   const what = URI_LINKAGE_NAMES[type] ?? (type >= 0x80 ? 'user defined' : 'reserved')
-  const uri = String.fromCharCode(...d.subarray(2, 2 + d[1]))
+  const uri = latinText(d.subarray(2, 2 + d[1]))
   let o = 2 + d[1]
   const parts = [`${what} (${hx(type, 2)}): ${uri}`]
   if ((type === 0x00 || type === 0x01) && o + 2 <= d.length) {
@@ -542,7 +566,7 @@ function readLoop(b: Uint8Array, o: number, end: number, out: LoopOut) {
         const names: string[] = []
         for (let i = 0; i + 4 <= d.length; ) {
           const l = d[i + 3]
-          names.push(`${String.fromCharCode(d[i], d[i + 1], d[i + 2])}: ${dvbText(d.subarray(i + 4, i + 4 + l))}`)
+          names.push(`${latinText(d.subarray(i, i + 3))}: ${dvbText(d.subarray(i + 4, i + 4 + l))}`)
           i += 4 + l
         }
         text = names.join(', ')
@@ -556,7 +580,7 @@ function readLoop(b: Uint8Array, o: number, end: number, out: LoopOut) {
         text = frequencies(d)
         break
       case 0x73:
-        text = String.fromCharCode(...d)
+        text = latinText(d)
         break
       case 0x7f:
         if (d.length < 1) {

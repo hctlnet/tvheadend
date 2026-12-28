@@ -56,6 +56,25 @@ void epg_variant_event_store
 const epg_variant_event_t *epg_variant_event_find
   (struct channel *ch, const char *variant, time_t start);
 
+/* Returns whether the variant has events of its own that overlap the time
+ * from start to stop. Without such events, nothing is known about what the
+ * variant shows then. */
+int epg_variant_has_events
+  (struct channel *ch, const char *variant, time_t start, time_t stop);
+
+/* Finds the event of a variant that a recording with this title, running
+ * from start to stop, belongs to. Returns NULL if there is none. An event
+ * with the given ID (0 if unknown) is chosen if it starts within the window
+ * around start; latest, if not NULL, is an event of this variant that was
+ * just stored and takes precedence over an older one with the same ID.
+ * Otherwise the event must have the same title and about the same length
+ * and must overlap the recording. If several events qualify, the one with
+ * the largest overlap is chosen. */
+const epg_variant_event_t *epg_variant_event_match
+  (struct channel *ch, const char *variant, uint16_t eid,
+   const lang_str_t *title, time_t start, time_t stop, time_t window,
+   const epg_variant_event_t *latest);
+
 /* A recording to be made (conf with variant, start and stop): when that is
  * an event of the variant, its ID goes to conf, and the recording follows
  * its changes, see dvr_variant_event_updated() */

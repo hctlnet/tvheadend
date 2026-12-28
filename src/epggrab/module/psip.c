@@ -22,6 +22,7 @@
 
 #include "tvheadend.h"
 #include "channels.h"
+#include "channel_variants.h"
 #include "service.h"
 #include "epg.h"
 #include "epggrab.h"
@@ -319,6 +320,9 @@ _psip_eit_callback
   LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link) {
     ch = (channel_t *)ilm->ilm_in2;
     if (!ch->ch_enabled || ch->ch_epg_parent) continue;
+    /* The schedule of a channel with regional variants is the schedule of
+     * its default variant. */
+    if (!channel_variant_is_default(ch, (service_t *)svc)) continue;
     save |= _psip_eit_callback_channel(ps, ch, ptr, len, count);
   }
 
@@ -400,6 +404,8 @@ _psip_ett_callback
     LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link) {
       ch = (channel_t *)ilm->ilm_in2;
       epg_broadcast_t *ebc;
+      /* The event IDs of another variant are not those of the schedule. */
+      if (!channel_variant_is_default(ch, (service_t *)svc)) continue;
       changes = 0;
       ebc = epg_broadcast_find_by_eid(ch, eventid);
       if (ebc && ebc->grabber == mod) {

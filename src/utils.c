@@ -361,7 +361,6 @@ char *utf8_lowercase_inplace(char *s)
     if (c & 0x80) {
       if ((c & 0xe0) == 0xc0) {
         s++;
-        continue;
       } else if ((c & 0xf0) == 0xe0) {
         s++;
         if (*s) s++;
@@ -370,6 +369,11 @@ char *utf8_lowercase_inplace(char *s)
         if (*s) s++;
         if (*s) s++;
       }
+      /* A truncated character ends the string: do not step past the
+       * terminator. */
+      if (*s == '\0')
+        break;
+      continue;
     }
     if (c >= 'A' && c <= 'Z')
       *(char *)s = c - 'A' + 'a';

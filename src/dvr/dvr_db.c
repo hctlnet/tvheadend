@@ -239,6 +239,8 @@ dvr_entry_set_state(dvr_entry_t *de, dvr_entry_sched_state_t state,
   return 0;
 }
 
+static int dvr_entry_note_variant_eid(dvr_entry_t *de);
+
 /*
  *
  */
@@ -255,10 +257,13 @@ dvr_entry_assign_broadcast(dvr_entry_t *de, epg_broadcast_t *bcast)
       notify_delayed(id, "epg", "dvr_delete");
       de->de_bcast = NULL;
       de->de_dvb_eid = 0;
+      de->de_variant_eid = 0;
     }
     if (bcast) {
       bcast->ops->getref((epg_object_t*)bcast);
       de->de_bcast = bcast;
+      de->de_bcast_replaced = 0;
+      dvr_entry_note_variant_eid(de);
       LIST_INSERT_HEAD(&bcast->dvr_entries, de, de_bcast_link);
       snprintf(id, sizeof(id), "%u", bcast->id);
       dvr_entry_trace(de, "assign broadcast %s", id);
@@ -475,6 +480,8 @@ dvr_entry_other_variant(const dvr_entry_t *de)
 
 static int dvr_entry_fuzzy_match
   (dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window);
+static int dvr_entry_fuzzy_match_episode
+  (dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window, int episode);
 
 /* Does the entry follow the event the schedule has at this time? One of
  * another variant does not where that variant shows something else */
@@ -497,45 +504,89 @@ dvr_entry_variant_event(const dvr_entry_t *de)
                                 de->de_start);
 }
 
-/* May an entry for a regional variant, which has no event of the schedule,
- * take this one? Only the one at its time; one of another variant than the
- * default only if its variant is known to show the same there. Not any of
- * that title in the update window, as an entry that lost its event may:
- * what a region shows on its own comes again, for all at another time and
- * for the region day by day. Nor by the ID: the events of each variant have
- * their own */
+/* While an entry of another variant follows an event of the schedule, its
+ * variant shows the same there under an ID of its own. That ID is noted:
+ * by it the entry finds the event of its variant when that one is moved
+ * before the schedule is, however far (dvr_entry_leave_schedule). An ID
+ * that is noted stays until another one is known. Returns whether it is
+ * another one now */
+static int
+dvr_entry_note_variant_eid(dvr_entry_t *de)
+{
+  const epg_broadcast_t *e = de->de_bcast;
+  const epg_variant_event_t *ev;
+  const lang_str_ele_t *t;
+  const char *s;
+
+  if (e == NULL || !dvr_entry_other_variant(de) || !dvr_entry_follows_schedule(de, e->start))
+    return 0;
+  ev = epg_variant_event_find(de->de_channel,
+                              channel_variant_resolve(de->de_channel, de->de_variant, NULL),
+                              e->start);
+  if (ev == NULL || ev->eid == 0 || ev->eid == de->de_variant_eid)
+    return 0;
+  /* (the same programme: where the events of the default variant are not
+   * known, nothing else tells) */
+  t = ev->title ? RB_FIRST(ev->title) : NULL;
+  s = t ? lang_str_get(e->title, t->lang) : NULL;
+  if (s == NULL || strcasecmp(s, t->str))
+    return 0;
+  de->de_variant_eid = ev->eid;
+  return 1;
+}
+
+/* Returns whether the entry follows the events of its own variant instead
+ * of the schedule of the channel. This is the case for an entry of another
+ * variant than the default if that variant has events of its own during
+ * the time of the entry. Every other entry follows the schedule: where a
+ * variant has no events, nothing is known to differ from the default. */
+static int
+dvr_entry_by_variant(const dvr_entry_t *de)
+{
+  return dvr_entry_other_variant(de) &&
+         epg_variant_has_events(de->de_channel,
+                                channel_variant_resolve(de->de_channel, de->de_variant, NULL),
+                                de->de_start, de->de_stop);
+}
+
+/* Has the entry no episode number? */
+static int
+dvr_entry_no_episode(const dvr_entry_t *de)
+{
+  static const epg_episode_num_t none;
+
+  return epg_episode_number_cmpfull(&de->de_epnum, &none) == 0;
+}
+
+/* Returns whether an entry with a variant name that has no schedule event
+ * may take this one. The event must overlap the time of the entry: an
+ * event with the same title elsewhere in the update window may be another
+ * showing, because regional programmes repeat day by day. An entry that
+ * follows the schedule is then matched like an entry without a variant
+ * name. One whose schedule event was replaced needs no overlap: its
+ * programme was moved, perhaps by more than its length, and it is looked
+ * for in the whole update window as for an entry without a variant name.
+ * An entry that follows its own variant takes only the event that
+ * starts at its start time, and only if its variant is known to show the
+ * same programme there. The event ID is not compared in that case, because
+ * each variant has its own IDs. Nor is the episode number where the entry
+ * has none: the events of a variant carry no number, so an entry that
+ * followed one lost the number the schedule had given it. */
 static int
 dvr_entry_variant_relink(dvr_entry_t *de, epg_broadcast_t *e)
 {
-  if (e->start != de->de_start)
-    return 0;
-  if (dvr_entry_other_variant(de) &&
-      (dvr_entry_variant_event(de) == NULL ||
-       !dvr_entry_follows_schedule(de, e->start)))
-    return 0;
-  return dvr_entry_fuzzy_match(de, e, 0, 0);
-}
+  const int by_variant = dvr_entry_by_variant(de);
 
-/* The schedule shows something else than the variant of the entry now: it
- * goes on without the event, by what its variant shows
- * (dvr_variant_event_updated()). The ID of the event was one of the default
- * variant: that of its own, if that still is this programme. One of an
- * autorec stays if the autorec wants what the variant shows */
-static void
-dvr_entry_leave_schedule(dvr_entry_t *de)
-{
-  const epg_variant_event_t *ev;
-  const char *s, *t;
-
-  dvr_entry_assign_broadcast(de, NULL);
-  ev = dvr_entry_variant_event(de);
-  s = ev ? lang_str_get(ev->title, NULL) : NULL;
-  t = lang_str_get(de->de_title, NULL);
-  de->de_dvb_eid = s && t && !strcasecmp(s, t) ? ev->eid : 0;
-  if (dvr_autorec_entry_can_be_purged(de))
-    dvr_entry_destroy(de, 1);
-  else
-    idnode_changed(&de->de_id);
+  if ((e->start >= de->de_stop || e->stop <= de->de_start) &&
+      (by_variant || !de->de_bcast_replaced))
+    return 0;
+  if (!by_variant)
+    return dvr_entry_fuzzy_match(de, e, e->dvb_eid,
+                                 de->de_config->dvr_update_window);
+  if (e->start != de->de_start || dvr_entry_variant_event(de) == NULL ||
+      !dvr_entry_follows_schedule(de, e->start))
+    return 0;
+  return dvr_entry_fuzzy_match_episode(de, e, 0, 0, !dvr_entry_no_episode(de));
 }
 
 int
@@ -1014,6 +1065,14 @@ dvr_entry_get_episode(epg_broadcast_t *bcast, char *buf, int len)
 static int
 dvr_entry_fuzzy_match(dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window)
 {
+  return dvr_entry_fuzzy_match_episode(de, e, eid, time_window, 1);
+}
+
+/* ... episode: the episode numbers must be the same too */
+static int
+dvr_entry_fuzzy_match_episode
+  (dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t time_window, int episode)
+{
   time_t t1, t2;
   const char *title1, *title2;
   epg_episode_num_t epnum;
@@ -1044,9 +1103,11 @@ dvr_entry_fuzzy_match(dvr_entry_t *de, epg_broadcast_t *e, uint16_t eid, int64_t
     return 0;
 
   /* episode check */
-  epg_broadcast_get_epnum(e, &epnum);
-  if (epg_episode_number_cmpfull(&epnum, &de->de_epnum))
-    return 0;
+  if (episode) {
+    epg_broadcast_get_epnum(e, &epnum);
+    if (epg_episode_number_cmpfull(&epnum, &de->de_epnum))
+      return 0;
+  }
 
   return 1;
 }
@@ -2816,6 +2877,76 @@ dvr_entry_update
                            age_rating, rating_label, comment);
 }
 
+/* Finds the event of its own variant that an entry without a schedule
+ * event belongs to. Returns NULL if there is none. All callers use this
+ * search, so the rule is the same everywhere: the event ID of the entry if
+ * it has one (an ID of its variant), otherwise its title and time. latest
+ * is an event of that variant that was just stored, or NULL. */
+static const epg_variant_event_t *
+dvr_entry_find_variant_event
+  (const dvr_entry_t *de, const epg_variant_event_t *latest)
+{
+  if (de->de_bcast || !dvr_entry_other_variant(de))
+    return NULL;
+  return epg_variant_event_match(de->de_channel,
+                                 channel_variant_resolve(de->de_channel, de->de_variant, NULL),
+                                 de->de_dvb_eid, de->de_title,
+                                 de->de_start, de->de_stop,
+                                 de->de_config->dvr_update_window, latest);
+}
+
+/* Makes the entry follow this event of its variant: the entry takes the
+ * time, the texts and the ID of the event. Returns the entry, or NULL if
+ * it was destroyed because its autorec rule no longer matches. */
+static dvr_entry_t *
+dvr_entry_take_variant_event(dvr_entry_t *de, const epg_variant_event_t *ev)
+{
+  const lang_str_ele_t *title = ev->title ? RB_FIRST(ev->title) : NULL;
+  const char *lang;
+  const int new_eid = de->de_dvb_eid != ev->eid;
+
+  if (title == NULL)
+    return de;
+  lang = title->lang;
+  de->de_dvb_eid = ev->eid;
+  /* (it follows its own variant now) */
+  de->de_bcast_replaced = 0;
+  de = _dvr_entry_update(de, -1, NULL, NULL, NULL, title->str,
+                         lang_str_get(ev->subtitle, lang),
+                         lang_str_get(ev->summary, lang),
+                         lang_str_get(ev->description ?: ev->summary, lang), lang,
+                         ev->start, ev->stop, 0, 0, DVR_PRIO_NOTSET, 0, 0, -1, -1,
+                         ev->age_rating, NULL, NULL);
+  if (de && new_eid)
+    idnode_changed(&de->de_id);
+  return de;
+}
+
+/* The schedule no longer shows what the variant of the entry shows. The
+ * entry gives up its schedule event, whose ID belonged to the default
+ * variant, and continues with the matching event of its own variant if
+ * there is one. An autorec entry is kept only if its rule still wants what
+ * the variant shows. */
+static void
+dvr_entry_leave_schedule(dvr_entry_t *de)
+{
+  const epg_variant_event_t *ev;
+  /* the ID the programme has in the variant of the entry, noted while the
+   * entry followed the schedule: its event is found by it wherever it is
+   * now, where its title would be looked for at the old time only */
+  const uint16_t eid = de->de_variant_eid;
+
+  dvr_entry_assign_broadcast(de, NULL);
+  de->de_dvb_eid = eid;
+  if ((ev = dvr_entry_find_variant_event(de, NULL)) != NULL &&
+      (de = dvr_entry_take_variant_event(de, ev)) == NULL)
+    return;
+  if (dvr_autorec_entry_can_be_purged(de))
+    dvr_entry_destroy(de, 1);
+  else
+    idnode_changed(&de->de_id);
+}
+
 /**
  * Used to notify the DVR that an event has been replaced in the EPG
  */
@@ -2849,10 +2980,12 @@ dvr_event_replaced(epg_broadcast_t *e, epg_broadcast_t *new_e)
     if (de->de_sched_state != DVR_SCHEDULED)
       return;
 
-    /* Of another regional variant: it goes by what that shows (the same
-     * change comes for it, or it shows something else now), and
-     * dvr_variant_check() gives it the event of the schedule again */
-    if (dvr_entry_other_variant(de)) {
+    /* An entry of another regional variant that has events of its own at
+     * this time follows that variant: either the same change arrives for
+     * the variant too, or the variant shows something else now. In the
+     * first case dvr_variant_check() links the entry to the schedule
+     * again. */
+    if (dvr_entry_by_variant(de)) {
 
       dvr_entry_leave_schedule(de);
       epg_variant_settle(ch);
@@ -2880,6 +3013,9 @@ dvr_event_replaced(epg_broadcast_t *e, epg_broadcast_t *new_e)
         }
       }
       dvr_entry_assign_broadcast(de, NULL);
+      /* (the event that takes its place may come later, and anywhere in
+       * the update window: dvr_event_updated) */
+      de->de_bcast_replaced = 1;
 
     }
   }
@@ -2900,7 +3036,7 @@ dvr_event_removed(epg_broadcast_t *e)
     if (de->de_bcast != e)
       continue;
     /* (one of another regional variant goes on by what that shows) */
-    if (de->de_sched_state == DVR_SCHEDULED && dvr_entry_other_variant(de)) {
+    if (de->de_sched_state == DVR_SCHEDULED && dvr_entry_by_variant(de)) {
       dvr_entry_leave_schedule(de);
       continue;
     }
@@ -2974,39 +3110,14 @@ dvr_variant_event_updated
   (channel_t *ch, const char *variant, const epg_variant_event_t *ev)
 {
   dvr_entry_t *de, *next;
-  const lang_str_ele_t *title = ev->title ? RB_FIRST(ev->title) : NULL;
-  const char *s, *lang;
-  time_t len;
 
-  if (title == NULL)
-    return;
-  lang = title->lang;
   for (de = LIST_FIRST(&ch->ch_dvrs); de; de = next) {
     next = LIST_NEXT(de, de_channel_link);
     if (de->de_sched_state != DVR_SCHEDULED || de->de_bcast || de->de_timerec ||
         strcmp(de->de_variant ?: "", variant))
       continue;
-    if (llabs((int64_t)ev->start - de->de_start) > de->de_config->dvr_update_window)
-      continue;
-    if (de->de_dvb_eid) {
-      if (de->de_dvb_eid != ev->eid)
-        continue;
-    } else {
-      /* (by the title: only what is on at the time of the entry, the same
-       * may come again at another time) */
-      len = de->de_stop - de->de_start;
-      s = lang_str_get(de->de_title, lang);
-      if (s == NULL || strcasecmp(s, title->str) ||
-          ev->start >= de->de_stop || ev->stop <= de->de_start ||
-          labs((long)(ev->stop - ev->start - len)) > len / 5)
-        continue;
-    }
-    _dvr_entry_update(de, -1, NULL, NULL, NULL, title->str,
-                      lang_str_get(ev->subtitle, lang),
-                      lang_str_get(ev->summary, lang),
-                      lang_str_get(ev->description ?: ev->summary, lang), lang,
-                      ev->start, ev->stop, 0, 0, DVR_PRIO_NOTSET, 0, 0, -1, -1,
-                      ev->age_rating, NULL, NULL);
+    if (dvr_entry_find_variant_event(de, ev) == ev)
+      dvr_entry_take_variant_event(de, ev);
   }
 }
 
@@ -3038,28 +3149,95 @@ dvr_variant_check(channel_t *ch)
 {
   dvr_entry_t *de, *next;
   epg_broadcast_t *e;
+  const epg_variant_event_t *ev;
 
   for (de = LIST_FIRST(&ch->ch_dvrs); de; de = next) {
     next = LIST_NEXT(de, de_channel_link);
     if (de->de_sched_state != DVR_SCHEDULED || de->de_timerec ||
-        !dvr_entry_other_variant(de))
+        !dvr_entry_by_variant(de))
       continue;
     if ((e = de->de_bcast) != NULL) {
       if (!dvr_entry_follows_schedule(de, e->start)) {
         dvr_entry_leave_schedule(de);
         continue;
       }
-    } else if ((e = dvr_entry_schedule_event(de)) == NULL) {
-      /* (an autorec may not want what the variant shows now) */
-      if (dvr_autorec_entry_can_be_purged(de))
-        dvr_entry_destroy(de, 1);
-      continue;
+      if (dvr_entry_note_variant_eid(de))
+        idnode_changed(&de->de_id);
+    } else {
+      /* The event of its variant may have moved while the entry was
+       * linked to the schedule, or the entry may have changed its
+       * variant. */
+      if ((ev = dvr_entry_find_variant_event(de, NULL)) != NULL &&
+          (de = dvr_entry_take_variant_event(de, ev)) == NULL)
+        continue;
+      if ((e = dvr_entry_schedule_event(de)) == NULL) {
+        /* (an autorec may not want what the variant shows now) */
+        if (dvr_autorec_entry_can_be_purged(de))
+          dvr_entry_destroy(de, 1);
+        continue;
+      }
     }
     /* (also what dvr_event_updated() left for here) */
     _dvr_entry_update(de, -1, NULL, e, NULL, NULL, NULL, NULL, NULL,
                       NULL, 0, 0, 0, 0, DVR_PRIO_NOTSET, 0, 0, -1, -1, 0, NULL, NULL);
   }
   dvr_autorec_check_variants(ch);
+}
+
+/* The variant of the entry was changed. A manually created entry now
+ * records what the new variant shows at its time: if that variant has an
+ * event that starts at the start time of the entry, the entry takes it in
+ * place of the event it had. Otherwise the entry is left unchanged.
+ * Everything else is left to dvr_variant_check(), which links the entry to
+ * the schedule where the variant shows the same programme and removes an
+ * autorec entry that its rule no longer wants. The latter cannot be done
+ * here, because the caller still uses the entry. */
+static void
+dvr_entry_variant_changed(dvr_entry_t *de)
+{
+  channel_t *ch = de->de_channel;
+  const epg_variant_event_t *ev;
+  epg_broadcast_t *e;
+
+  if (ch == NULL || de->de_sched_state != DVR_SCHEDULED || de->de_timerec)
+    return;
+  /* An event ID that the entry has without a schedule event belongs to the
+   * variant the entry was for, as the one noted beside a schedule event. */
+  if (de->de_bcast == NULL)
+    de->de_dvb_eid = 0;
+  de->de_variant_eid = 0;
+  dvr_entry_note_variant_eid(de);
+  if (de->de_autorec) {
+    epg_variant_settle(ch);
+    return;
+  }
+  if (!dvr_entry_by_variant(de)) {
+    /* The entry follows the schedule now. */
+    if (de->de_bcast)
+      return;
+    RB_FOREACH(e, &ch->ch_epg_schedule, sched_link)
+      if (e->start >= de->de_start)
+        break;
+    if (e && e->start == de->de_start && e->stop > gclk())
+      _dvr_entry_update(de, -1, NULL, e, NULL, NULL, NULL, NULL, NULL,
+                        NULL, 0, 0, 0, 0, DVR_PRIO_NOTSET, 0, 0, -1, -1, 0, NULL, NULL);
+    return;
+  }
+  if (de->de_bcast == NULL ||
+      !dvr_entry_follows_schedule(de, de->de_bcast->start)) {
+    ev = epg_variant_event_find(ch, channel_variant_resolve(ch, de->de_variant, NULL),
+                                de->de_start);
+    if (ev && ev->title && ev->stop > gclk()) {
+      dvr_entry_assign_broadcast(de, NULL);
+      /* This is another programme, so no text of the old one is kept. */
+      lang_str_set2(&de->de_title, ev->title);
+      lang_str_set2(&de->de_subtitle, ev->subtitle);
+      lang_str_set2(&de->de_summary, ev->summary);
+      lang_str_set2(&de->de_desc, ev->description ?: ev->summary);
+      dvr_entry_take_variant_event(de, ev);
+    }
+  }
+  epg_variant_settle(ch);
 }
 
 /**
@@ -3072,6 +3250,7 @@ dvr_entry_set_variant(dvr_entry_t *de, const char *variant)
     return;
   free(de->de_variant);
   de->de_variant = strempty(variant) ? NULL : tvh_strdup(variant);
+  dvr_entry_variant_changed(de);
   idnode_changed(&de->de_id);
 }
 
@@ -3993,6 +4172,22 @@ dvr_entry_class_channel_name_set(void *o, const void *v)
     de->de_channel_name = v ? tvh_strdup(v) : NULL;
     return 1;
   }
+}
+
+static int
+dvr_entry_class_variant_set(void *o, const void *v)
+{
+  dvr_entry_t *de = (dvr_entry_t *)o;
+  const char *s = v;
+
+  if (!strcmp(s ?: "", de->de_variant ?: ""))
+    return 0;
+  free(de->de_variant);
+  de->de_variant = tvh_strdup(s ?: "");
+  /* An entry that is being loaded keeps what was saved with it. */
+  if (dvr_entry_is_valid(de))
+    dvr_entry_variant_changed(de);
+  return 1;
 }
 
 static htsmsg_t *
@@ -5015,6 +5210,7 @@ const idclass_t dvr_entry_class = {
       .desc     = N_("The regional variant of the channel to record "
                      "(e.g. Tirol), or the default one of the channel."),
       .off      = offsetof(dvr_entry_t, de_variant),
+      .set      = dvr_entry_class_variant_set,
       .list     = dvr_entry_class_variant_list,
       .opts     = PO_ADVANCED,
     },
@@ -5272,6 +5468,15 @@ const idclass_t dvr_entry_class = {
       .desc     = N_("The EPG ID used by the entry."),
       .off      = offsetof(dvr_entry_t, de_dvb_eid),
       .opts     = PO_RDONLY | PO_EXPERT,
+    },
+    {
+      .type     = PT_U16,
+      .id       = "variant_eid",
+      .name     = N_("DVB EPG ID in the variant"),
+      .desc     = N_("The EPG ID the event has in the regional variant of "
+                     "the entry."),
+      .off      = offsetof(dvr_entry_t, de_variant_eid),
+      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
     },
     {
       .type     = PT_BOOL,

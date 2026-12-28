@@ -16,6 +16,7 @@
 import { rateText, type TsContent } from './blindscan'
 import {
   pidTree,
+  sameView,
   treeRows,
   type Frames,
   type PidLive,
@@ -213,12 +214,21 @@ export function findName(f: InsideFind): string {
  * itself (a browser keeps a download only when it ended) */
 export const CAPTURE_SECS = 10
 
+/* the finds of an answer by their number: made once for a list (every row
+ * of the tree asks for the chain of its find, with every answer) */
+const BY_ID = new WeakMap<InsideFind[], Map<number, InsideFind>>()
+function findsById(finds: InsideFind[]): Map<number, InsideFind> {
+  let byId = BY_ID.get(finds)
+  if (!byId) BY_ID.set(finds, (byId = new Map(finds.map((x) => [x.id, x] as const))))
+  return byId
+}
+
 /* the stages from the mux in view down to a find, as the parts of a chain;
  * null: it - or a find above it - came through the descrambler of a
  * programme (the mux itself gives those packets scrambled), or a find
  * above it is not told */
 function findChain(finds: InsideFind[], f: InsideFind): string[] | null {
-  const byId = new Map(finds.map((x) => [x.id, x] as const))
+  const byId = findsById(finds)
   const chain: string[] = []
   let x: InsideFind | undefined = f
   for (let n = 0; x; n++) {
@@ -288,6 +298,8 @@ export function throughText(th: InsideThrough, t: Translate): string {
   if (th.state === 'wait') return t('waiting for the key of programme {0}', sid)
   if (th.state === 'nokey') return t('no key for programme {0}, asked again in a while', sid) + why
   if (th.state === 'failed') return t('programme {0} does not start', sid) + why
+  /* (a state this page does not know: what the server says of it) */
+  if (th.state !== 'open') return t('programme {0}: {1}', sid, th.why || String(th.state))
   if (th.finds) return ''
   return th.looks
     ? t('programme {0} is descrambled, no stream found in it', sid)
@@ -314,8 +326,10 @@ export function insideFinds(
 ): FindNode[] {
   const inside = cur.inside
   if (!inside) return []
-  const before = new Map((from?.inside?.finds ?? []).map((f) => [f.id, f] as const))
-  const us = from?.inside ? inside.us - from.inside.us : 0
+  /* (another view numbers its finds anew: nothing to compare with) */
+  const earlier = from && sameView(cur, from) ? from.inside : undefined
+  const before = new Map((earlier?.finds ?? []).map((f) => [f.id, f] as const))
+  const us = earlier ? inside.us - earlier.us : 0
   /* (BBFrames come in one PID of the view) */
   const frames = cur.list?.find((p) => p.bbframes)?.pid ?? -1
   const nodes = new Map<number, FindNode>()
@@ -540,6 +554,26 @@ export function insideRows(
   const out: TreeRow[] = []
   for (const f of finds) addFind(out, f, open, bySize, 0, '')
   return [...out, ...rows]
+}
+
+/* The rows a tree draws at most. A PAT can list tens of thousands of
+ * programmes, and every row is drawn again with each answer: more rows
+ * than these would stall the page. */
+export const MAX_TREE_ROWS = 5000
+
+/* the rows cut down to max, and how many are left out */
+export function cutRows(rows: TreeRow[], max = MAX_TREE_ROWS): { rows: TreeRow[]; more: number } {
+  return rows.length > max
+    ? { rows: rows.slice(0, max), more: rows.length - max }
+    : { rows, more: 0 }
+}
+
+/* Whether the key of a row names a find by the number the server gave it:
+ * the row of a find, or a row below a stream that is unpacked. Such a key
+ * holds for one view of the server only - another view numbers its finds
+ * anew, in the order it comes upon them. */
+export function isFindKey(key: string): boolean {
+  return /(?:^|\/)[fs]:-?\d/.test(key)
 }
 
 /* the streams the rows show unpacked: what the page asks the server for */

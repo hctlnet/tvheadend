@@ -8,7 +8,7 @@
  * the page has, and what the PAT, the SDT, the EIT of now and next and the
  * TDT/TOT tell. (The NIT and the BAT: nit.ts; the CAT: muxPids.ts.)
  */
-import { dvbText, hexBytes, serviceKind } from './nit'
+import { dvbText, hexBytes, latinText, serviceKind } from './nit'
 
 /* the sections the page has, by table, sub-table and number */
 export type Sections = Map<string, string>
@@ -224,7 +224,7 @@ function eitEvent(b: Uint8Array, o: number, end: number): EitEvent | null {
     /* short event descriptor: the first one */
     if (b[d] !== 0x4d || body.length < 5 || ev.title) continue
     const nl = body[3]
-    ev.lang = String.fromCharCode(body[0], body[1], body[2])
+    ev.lang = latinText(body.subarray(0, 3))
     ev.title = dvbText(body.subarray(4, 4 + nl))
     ev.text = dvbText(body.subarray(5 + nl, 5 + nl + (body[4 + nl] ?? 0)))
   }
@@ -284,7 +284,7 @@ export function muxTime(sections: string[]): MuxTime | null {
       for (let o = d + 2; o + 13 <= dEnd; o += 13) {
         const sign = b[o + 3] & 1 ? -1 : 1
         offsets.push({
-          country: String.fromCharCode(b[o], b[o + 1], b[o + 2]),
+          country: latinText(b.subarray(o, o + 3)),
           region: b[o + 3] >> 2,
           minutes: sign * (bcd(b[o + 4]) * 60 + bcd(b[o + 5])),
           change: dvbTime(b, o + 6),

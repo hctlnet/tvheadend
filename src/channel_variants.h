@@ -73,6 +73,13 @@ int channel_variant_match
 const char *channel_variant_of
   (const struct channel *ch, const struct service *s);
 
+/* Returns whether the events of this service belong in the schedule of the
+ * channel. In a channel with variants, only the services of the default
+ * variant qualify (a service without a variant name counts as one of
+ * them). In a channel without variants, every service does. */
+int channel_variant_is_default
+  (const struct channel *ch, const struct service *s);
+
 /* The names, sorted, NULL: the channel has no variants */
 htsmsg_t *channel_variant_names(const struct channel *ch);
 

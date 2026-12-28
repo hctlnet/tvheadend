@@ -3916,11 +3916,23 @@ linuxdvb_frontend_range ( linuxdvb_frontend_t *lfe, uint32_t *min, uint32_t *max
 {
   struct dvb_frontend_info dfi;
   char buf[256];
+  int r = 0;
 
   if (!lfe->lfe_range_read && lfe->lfe_fe_fd > 0) {
     lfe->lfe_range_read = 1;
+#if DVB_API_VERSION >= 5
+    /* A tuner for several standards reports its limits in the unit of the
+     * delivery system that was set last (Hz for cable and terrestrial), so
+     * select DVB-S before asking. This only changes what the driver has
+     * cached; the tune that follows sets its own delivery system. */
+    if (lfe->lfe_type == DVB_TYPE_S) {
+      struct dtv_property delsys_p = { .cmd = DTV_DELIVERY_SYSTEM, .u.data = SYS_DVBS };
+      struct dtv_properties delsys_cmdseq = { .num = 1, .props = &delsys_p };
+      r = linuxdvb_fe_set_property(lfe->lfe_fe_fd, lfe->lfe_neumo_detected, &delsys_cmdseq);
+    }
+#endif
     memset(&dfi, 0, sizeof(dfi));
-    if (!ioctl(lfe->lfe_fe_fd, FE_GET_INFO, &dfi) && dfi.frequency_max > dfi.frequency_min) {
+    if (!r && !ioctl(lfe->lfe_fe_fd, FE_GET_INFO, &dfi) && dfi.frequency_max > dfi.frequency_min) {
       lfe->lfe_range_min = dfi.frequency_min;
       lfe->lfe_range_max = dfi.frequency_max;
       lfe->mi_display_name((mpegts_input_t*)lfe, buf, sizeof(buf));
