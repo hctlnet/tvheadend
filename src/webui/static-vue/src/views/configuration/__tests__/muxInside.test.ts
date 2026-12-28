@@ -503,6 +503,15 @@ describe('the capture of the IP datagrams of a find', () => {
     expect(capturePath('m1', finds, { ...finds[0], told: true })).toBeNull()
   })
 
+  it('takes the way of the view, so the capture joins its tune and turns no dish', () => {
+    expect(capturePath('m1', finds, finds[0], 10, 'rotor')).toBe(
+      'stream/mux/m1?pcap=mpe%20pid%3D101&secs=10&path=rotor&only=multicast'
+    )
+    /* an unknown or absent way adds nothing */
+    expect(capturePath('m1', finds, finds[0], 10, 'left')).not.toContain('path=')
+    expect(capturePath('m1', finds, finds[0])).not.toContain('path=')
+  })
+
   it('goes down through the stages above a find', () => {
     const ts: InsideFind = { id: 5, parent: -1, stage: 'pid-ts', title: 'TS in a PID', address: 'pid=8008', out: 'TS' }
     const gs: InsideFind = { id: 6, parent: 5, stage: 't2mi', title: 'T2-MI', address: 'pid=4096', out: 'GS' }

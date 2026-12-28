@@ -104,9 +104,14 @@ export interface MuxRow {
   onid?: number
   /* a satellite mux: the C/N (dB) it needs - its worst MODCOD of the last
    * 30 days, none seen: the MODCOD of its tuning (0 none known) - and that
-   * MODCOD */
+   * MODCOD; the C/N measured through each way of its network, short
+   * (`cn_scan`, see cnWays) and in words; the data errors through each way
+   * in words (`q_ways`) */
   cn_need?: number
   modcod_worst?: string
+  cn_scan?: string
+  cn_ways?: string
+  q_ways?: string
   [key: string]: unknown
 }
 
@@ -122,8 +127,8 @@ export const MUX_FIELDS = [
   'scan_lock', 'scan_signal_scale', 'scan_snr_scale',
   /* (what an IPTV mux is known by) */
   'iptv_muxname', 'iptv_respawn',
-  /* (the C/N a satellite mux needs) */
-  'cn_need', 'modcod_worst',
+  /* (the C/N a satellite mux needs, and that measured through its ways) */
+  'cn_need', 'modcod_worst', 'cn_scan', 'cn_ways', 'q_ways',
 ].join(',')
 
 /* a stage of the server (`api/decap/stage/list`): what it takes and gives
@@ -728,9 +733,106 @@ export const SCAN_LOCK_YES = 2
 /* The scan result of a mux as it is shown: a failed scan of a mux its
  * receiver had a lock on is "LOCKED" - a carrier is there, what it carries
  * could not be read -, apart from "FAIL": nothing to lock on */
-export function scanResultText(row: MuxRow): string {
+function scanResultWord(row: MuxRow): string {
   if (row.scan_result === SCAN_RESULT_FAIL && row.scan_lock === SCAN_LOCK_YES) return t('LOCKED')
   return scanResultName(row.scan_result)
+}
+
+/* The C/N measured through a way of the network of a satellite mux (its
+ * satconf elements): the fixed dish or the rotor, at the last tune through
+ * it - the FEC locked, it did not, no carrier at all, a carrier the
+ * demodulator did not lock on (no C/N then), none measured */
+export interface CnWay {
+  way: 'fixed' | 'rotor'
+  state: 'locked' | 'nofec' | 'nocarrier' | 'nolock' | 'none'
+  /* dB; with locked and nofec */
+  cn?: number
+  /* the data through the way are bad: viewers take the other one */
+  bad?: boolean
+}
+
+const CN_STATES: Record<string, CnWay['state']> = {
+  l: 'locked',
+  n: 'nofec',
+  c: 'nocarrier',
+  u: 'nolock',
+  '-': 'none',
+}
+
+/* the ways of a mux by its `cn_scan` ("<way>:<state>[:<0.01 dB>][:b]" each,
+ * way f or r, state l, n, c or -, b bad data - after an empty value field
+ * where the way has no value); none for one no satconf receives */
+export function cnWays(row: Pick<MuxRow, 'cn_scan'>): CnWay[] {
+  const ways: CnWay[] = []
+  for (const item of (row.cn_scan ?? '').split(' ')) {
+    const [w, st, v, q] = item.split(':')
+    const state = CN_STATES[st ?? '']
+    if ((w !== 'f' && w !== 'r') || !state) continue
+    const cn = v !== undefined && v !== '' ? Number(v) / 100 : undefined
+    ways.push({
+      way: w === 'f' ? 'fixed' : 'rotor',
+      state,
+      ...(cn !== undefined && !isNaN(cn) ? { cn } : {}),
+      ...(q === 'b' ? { bad: true } : {}),
+    })
+  }
+  return ways
+}
+
+/* the marks of the ways (the title of the cell names them) */
+export const CN_WAY_MARK: Record<CnWay['way'], string> = { fixed: '▣', rotor: '↻' }
+const CN_NOFEC = '✗'
+const CN_NOCARRIER = '–'
+const CN_BAD = '⚠'
+/* between the ways: an em space (spaces of a cell run together) */
+const CN_WAY_GAP = '\u2003'
+
+function cnWayValue(w: CnWay, unit: boolean): string {
+  const bad = w.bad ? ` ${CN_BAD}` : ''
+  if (w.cn === undefined) return `${CN_NOCARRIER}${bad}`
+  return `${w.cn.toFixed(1)}${unit ? ' dB' : ''}${w.state === 'nofec' ? ` ${CN_NOFEC}` : ''}${bad}`
+}
+
+/* The scan result of a mux as it is shown: a failed scan of a mux its
+ * receiver had a lock on is "LOCKED" - a carrier is there, what it carries
+ * could not be read -, apart from "FAIL": nothing to lock on.
+ * A satellite mux with a C/N measured shows that in place of "OK": the
+ * value alone where its network has one way ("12.9 dB", "FAIL 7.2 dB ✗"),
+ * each way with its mark where it has two ("▣ 7.6 ✗ ↻ 12.9" - ✗ the FEC
+ * did not lock, – no carrier; a way none was measured through is left out).
+ * A result that is not OK is told with them in either case ("LOCKED ▣ 11.4
+ * ↻ 12.1", "… (partial)"): a C/N does not say that the data was read.
+ * No way with a C/N: the result as before ("FAIL") */
+export function scanResultText(row: MuxRow): string {
+  const word = scanResultWord(row)
+  const ways = cnWays(row)
+  const known = ways.filter((w) => w.state !== 'none')
+  /* (no way gave a C/N - none measured, or no carrier through any: the
+   * result of the scan as it is, "FAIL") */
+  if (!known.some((w) => w.cn !== undefined) || row.scan_result === SCAN_RESULT_IGNORE) return word
+  const values =
+    ways.length > 1
+      ? known.map((w) => `${CN_WAY_MARK[w.way]} ${cnWayValue(w, false)}`).join(CN_WAY_GAP)
+      : cnWayValue(known[0]!, true)
+  if (row.scan_result === SCAN_RESULT_OK || row.scan_result === SCAN_RESULT_NONE || row.scan_result === undefined)
+    return values
+  if (row.scan_result === SCAN_RESULT_PARTIAL) return `${values} (${t('partial')})`
+  return `${word} ${values}`
+}
+
+/* the title of the scan result: the last scan, the marks and the C/N of
+ * each way in words (when, the best of 30 days); '' nothing to add */
+export function scanResultTitle(row: MuxRow): string {
+  const ways = cnWays(row)
+  if (!ways.some((w) => w.state !== 'none')) return ''
+  const lines = [`${t('Last scan')}: ${scanResultWord(row) || '–'}`]
+  if (ways.length > 1)
+    lines.push(`${CN_WAY_MARK.fixed} ${t('fixed dish')}, ${CN_WAY_MARK.rotor} ${t('rotor')}`)
+  lines.push(`${CN_NOFEC} ${t('FEC not locked')}, ${CN_NOCARRIER} ${t('no carrier, or no lock on it')}`)
+  if (ways.some((w) => w.bad)) lines.push(`${CN_BAD} ${t('bad data: viewers take the other way')}`)
+  if (row.cn_ways) lines.push(`C/N: ${row.cn_ways}`)
+  if (row.q_ways) lines.push(`${t('Data')}: ${row.q_ways}`)
+  return lines.join('\n')
 }
 
 /* the C/N a satellite mux needs, after its provider: "≥ 7.9 dB"; '' none

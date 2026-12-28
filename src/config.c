@@ -2102,6 +2102,7 @@ config_boot
   config.ticket_expires = 5 * 60;
   config.dscp = -1;
   config.descrambler_buffer = 9000;
+  config.path_bad_windows = 3;
   config.epg_compress = 1;
   config.epg_cut_window = 5*60;
   config.epg_update_window = 24*3600;
@@ -3310,6 +3311,33 @@ const idclass_t config_class = {
                    "(with 'Blind scan' not 'Never'). The symbol rate "
                    "the NIT gives is then not taken over."),
       .off    = offsetof(config_t, blindscan_update_mux),
+      .opts   = PO_EXPERT,
+      .group  = 8,
+    },
+#endif
+#if ENABLE_LINUXDVB
+    {
+      .type   = PT_INT,
+      .id     = "path_bad_windows",
+      .name   = N_("Bad data of a way (windows)"),
+      .desc   = N_("A position that a fixed dish and a dish on a rotor "
+                   "both reach: each tune of a transponder counts the "
+                   "errors of its data (continuity and transport errors, "
+                   "what the stages of its sub-muxes lose) in windows of "
+                   "10 seconds, while a service of it is in use. A window "
+                   "in which the tuner loses its lock counts as one with "
+                   "errors. Errors in so many of the last 6 windows "
+                   "mark the way bad for the transponder: viewers and "
+                   "recordings take the other way while that one is not "
+                   "bad too (of two bad ways the one whose C/N is enough "
+                   "for the transponder), and what runs moves to it once, "
+                   "where it is free: the same clients go on there after a "
+                   "short gap. "
+                   "The mark ends when a tune through the way has good "
+                   "data again under the same load, or 24 hours after its "
+                   "last rated window. 0: data errors mark no way bad."),
+      .off    = offsetof(config_t, path_bad_windows),
+      .intextra = INTEXTRA_RANGE(0, 6, 1),
       .opts   = PO_EXPERT,
       .group  = 8,
     },

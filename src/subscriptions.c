@@ -123,7 +123,14 @@ subscription_link_service(th_subscription_t *s, service_t *t)
 
 /**
  * Called from service code
+ *
+ * resched: no stop is told to the client, it is started anew. With
+ * SUBSCRIPTION_RESCHED_BAD the service stops at once (it is bad for all of
+ * its clients), with SUBSCRIPTION_RESCHED_MOVE when its last one goes
  */
+#define SUBSCRIPTION_RESCHED_BAD  1
+#define SUBSCRIPTION_RESCHED_MOVE 2
+
 static int
 subscription_unlink_service0(th_subscription_t *s, int reason, int resched)
 {
@@ -161,7 +168,7 @@ subscription_unlink_service0(th_subscription_t *s, int reason, int resched)
     mtimer_arm_rel(&s->ths_remove_timer, subscription_unsubscribe_cb, s, 0);
 
 stop:
-  if(resched || LIST_FIRST(&t->s_subscriptions) == NULL)
+  if(resched == SUBSCRIPTION_RESCHED_BAD || LIST_FIRST(&t->s_subscriptions) == NULL)
     service_stop(t);
   return 1;
 }
@@ -170,6 +177,33 @@ void
 subscription_unlink_service(th_subscription_t *s, int reason)
 {
   subscription_unlink_service0(s, reason, 0);
+}
+
+/*
+ * The clients of the service leave it and look for a tuner anew: to them it
+ * is a start with new streams, not a stop (a stop ends an HTTP stream and a
+ * recording)
+ */
+int
+subscription_move_clients(service_t *t)
+{
+  th_subscription_t *s, *next;
+  int n = 0;
+
+  lock_assert(&global_lock);
+  for (s = LIST_FIRST(&t->s_subscriptions); s; s = next) {
+    next = LIST_NEXT(s, ths_service_link);
+    if (s->ths_weight < SUBSCRIPTION_PRIO_MIN || s->ths_current_instance == NULL ||
+        (s->ths_flags & SUBSCRIPTION_ONESHOT))
+      continue;
+    n++;
+    subscription_unlink_service0(s, SM_CODE_SUBSCRIPTION_OVERRIDDEN, SUBSCRIPTION_RESCHED_MOVE);
+    service_instance_list_clear(&s->ths_instances);
+    s->ths_testing_error = s->ths_last_error = 0;
+  }
+  if (n)
+    subscription_delayed_reschedule(0);
+  return n;
 }
 
 /*
@@ -424,7 +458,7 @@ subscription_reschedule(void)
       si = s->ths_current_instance;
       assert(si != NULL);
 
-      subscription_unlink_service0(s, SM_CODE_BAD_SOURCE, 1);
+      subscription_unlink_service0(s, SM_CODE_BAD_SOURCE, SUBSCRIPTION_RESCHED_BAD);
 
       si->si_error = s->ths_testing_error;
       time(&si->si_error_time);

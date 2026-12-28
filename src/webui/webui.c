@@ -387,13 +387,16 @@ http_stream_postop ( void *tcp_id )
 
 /**
  * HTTP stream loop
+ *
+ * Returns the reason the subscription could not start for (SM_CODE_*: no
+ * tuner is free for it, ...) where nothing went to the client yet, else 0.
  */
-static void
+static int
 http_stream_run(http_connection_t *hc, profile_chain_t *prch,
 		const char *name, th_subscription_t *s)
 {
   streaming_message_t *sm;
-  int run = 1, started = 0;
+  int run = 1, started = 0, nostart = 0;
   streaming_queue_t *sq = &prch->prch_sq;
   muxer_t *mux = prch->prch_muxer;
   int ptimeout = 5, ptimeout_start = 0, grace = 20, r;
@@ -508,7 +511,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
               break;
             tvh_safe_usleep(50000);
           }
-          return;
+          return 0;
         }
 
         ss_copy = streaming_start_copy((streaming_start_t *)sm->sm_data);
@@ -558,6 +561,8 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
     case SMT_NOSTART:
       tvhwarn(LS_WEBUI,  "Couldn't start streaming %s, %s",
               hc->hc_url_orig, streaming_code2txt(sm->sm_code));
+      if (!started)
+        nostart = sm->sm_code ?: SM_CODE_NO_FREE_ADAPTER;
       run = 0;
       break;
 
@@ -579,6 +584,7 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
 
   if(started)
     muxer_close(mux);
+  return nostart;
 }
 
 /*
@@ -1258,6 +1264,53 @@ page_http_playlist_auth
   return page_http_playlist_(hc, remain, opaque, URLAUTH_CODE);
 }
 
+/*
+ * The arguments of a stream URL that say which stream it is: its profile,
+ * and of the raw stream of a mux its PIDs, its programme and the way a
+ * satellite mux is received through. The handlers of the streams read them
+ * by this list, and the playlist of a stream hands them on by it
+ * (page_playlist_args): who opens the playlist gets the stream that was
+ * asked for. An argument that is not listed here does not reach the stream
+ * through its playlist.
+ */
+enum {
+  STREAM_ARG_PROFILE,
+  STREAM_ARG_PIDS,
+  STREAM_ARG_PROGRAM,
+  STREAM_ARG_PATH,
+};
+
+static const char * const http_stream_args[] = {
+  [STREAM_ARG_PROFILE] = "profile",
+  [STREAM_ARG_PIDS]    = "pids",
+  [STREAM_ARG_PROGRAM] = "program",
+  [STREAM_ARG_PATH]    = "path",
+};
+
+/* the value of one of them (NULL: not given) */
+static const char *
+http_stream_arg(http_connection_t *hc, int which)
+{
+  return http_arg_get(&hc->hc_req_args, http_stream_args[which]);
+}
+
+/* path: a satellite mux only through a fixed dish (no dish is turned
+ * then), or only through one a rotor turns - as the flag of the
+ * subscription, 0 without it; -1: neither of the two */
+static int
+http_stream_arg_path(http_connection_t *hc)
+{
+  const char *str = http_stream_arg(hc, STREAM_ARG_PATH);
+
+  if (str == NULL)
+    return 0;
+  if (!strcmp(str, "fixed"))
+    return SUBSCRIPTION_PATH_FIXED;
+  if (!strcmp(str, "rotor"))
+    return SUBSCRIPTION_PATH_ROTOR;
+  return -1;
+}
+
 /* the queue size a client asks for ("qsize"), dflt when it gives none or
  * one that is no positive number; at most 512 MB */
 #define HTTP_STREAM_QSIZE_MAX (512 * 1024 * 1024)
@@ -1330,7 +1383,7 @@ http_stream_service(http_connection_t *hc, service_t *service, int weight)
   if ((eflags & SUBSCRIPTION_NODESCR) == 0)
     flags |= SUBSCRIPTION_PACKET;
   if(!(pro = profile_find_by_list(hc->hc_access->aa_profiles,
-                                  http_arg_get(&hc->hc_req_args, "profile"),
+                                  http_stream_arg(hc, STREAM_ARG_PROFILE),
                                   "service", flags)))
     return HTTP_STATUS_NOT_ALLOWED;
 
@@ -1426,7 +1479,7 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
   if ((eflags & SUBSCRIPTION_NODESCR) == 0)
     flags |= SUBSCRIPTION_PACKET;
   if(!(pro = profile_find_by_list(hc->hc_access->aa_profiles,
-                                  http_arg_get(&hc->hc_req_args, "profile"),
+                                  http_stream_arg(hc, STREAM_ARG_PROFILE),
                                   "service", flags))) {
     udp_close(uc);
     return HTTP_STATUS_NOT_ALLOWED;
@@ -1484,8 +1537,10 @@ udp_stream_service(http_connection_t *hc, service_t *service, int weight)
  * hangs up or, with secs, for so many seconds from the start of the stream
  * (a file that ends by itself: a browser keeps what it downloaded then).
  * A PID of datagrams may be silent for long: no packet is no reason to end.
+ * Returns the reason the subscription could not start for (SM_CODE_*)
+ * where nothing went to the client yet, else 0.
  */
-static void
+static int
 http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
                      th_subscription_t *s, mpegts_pcap_t *pc, int secs)
 {
@@ -1493,7 +1548,7 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
   streaming_message_t *sm;
   struct timeval tp;
   sbuf_t out;
-  int run = 1, started = 0, grace = 20;
+  int run = 1, started = 0, grace = 20, nostart = 0;
   int64_t since = mclk(), looked = since, now;
 
   tp.tv_sec  = 5;
@@ -1513,8 +1568,8 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
         tvhdebug(LS_WEBUI, "Stop the capture %s, client hung up", hc->hc_url_orig);
         break;
       }
-      /* (some seconds more than a tuner is given: where another tuner
-       * takes the mux too, that one is tried then, with a time of its own) */
+      /* (some seconds more than a tuner is given: where the mux comes
+       * another way too, that one is tried then, with a time of its own) */
       if (!started && now - since > sec2mono(grace + 5)) {
         tvhwarn(LS_WEBUI, "Stop the capture %s, timeout (%d secs) waiting for the stream to start",
                 hc->hc_url_orig, grace);
@@ -1569,6 +1624,8 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
     case SMT_NOSTART:
     case SMT_EXIT:
       tvhwarn(LS_WEBUI, "No capture %s, %s", hc->hc_url_orig, streaming_code2txt(sm->sm_code));
+      if (sm->sm_type == SMT_NOSTART && !started)
+        nostart = sm->sm_code ?: SM_CODE_NO_FREE_ADAPTER;
       run = 0;
       break;
 
@@ -1588,14 +1645,32 @@ http_stream_pcap_run(http_connection_t *hc, profile_chain_t *prch,
   sbuf_free(&out);
   tvhdebug(LS_WEBUI, "The capture %s gave %"PRIu64" packets", hc->hc_url_orig,
            mpegts_pcap_count(pc));
+  return nostart;
 }
 
 /*
- * Subscribe to a mux for a capture of the IP datagrams a chain of stages
- * gives from it ("pcap": the chain, as of a sub-mux - "mpe pid=102"), as a
- * capture file; of its baseband frames with a chain that ends with "frames".
- * The PIDs are those the chain needs. "secs": so long; "only=multicast": no
- * datagrams to single hosts.
+ * Capture what a chain of stages unpacks from a mux and send it as a pcap
+ * file: "/stream/mux/<uuid>?pcap=<chain>". The subscription takes the PIDs
+ * that the chain needs. The URL parameters are:
+ *
+ *   pcap=<chain>      The chain of stages, written like that of a sub-mux
+ *                     ("mpe pid=102"). It yields IP datagrams, or baseband
+ *                     frames if it ends with "frames".
+ *   secs=<n>          Stop after n seconds of the stream (up to 3600).
+ *                     Without it, or with 0, the capture runs until the
+ *                     client hangs up. The time counts from the start of
+ *                     the stream: the wait for the tuner is not part of
+ *                     it and has a timeout of its own.
+ *   only=multicast    Leave out the datagrams that are sent to a single
+ *                     host. Only for a chain that yields datagrams.
+ *   path=fixed|rotor  For a satellite mux: use only a fixed dish (no dish
+ *                     is moved then), or only a dish that a rotor moves.
+ *                     Without it the path is chosen as for any other
+ *                     subscription. A mux that runs through the other
+ *                     path is not joined: background work that weighs
+ *                     less ends for the request, else the answer is 503.
+ *                     The web interface passes the path the mux runs
+ *                     through, so that its captures join that tune.
  */
 static int
 http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const char *chain)
@@ -1609,11 +1684,15 @@ http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const 
   void *tcp_id;
   char err[256] = "";
   int res = HTTP_STATUS_SERVICE, secs = 0;
+  int flags;
 
   if ((str = http_arg_get(&hc->hc_req_args, "secs")))
     secs = atoi(str);
   if (secs < 0 || secs > 3600)
     return HTTP_STATUS_BAD_REQUEST;
+  if ((flags = http_stream_arg_path(hc)) < 0)
+    return HTTP_STATUS_BAD_REQUEST;
+  flags |= SUBSCRIPTION_STREAMING;
 
   mpegts_pid_init(&pids);
   if ((pc = mpegts_pcap_open(mm, chain, &pids, err, sizeof(err))) == NULL) {
@@ -1639,20 +1718,23 @@ http_stream_mux_pcap(http_connection_t *hc, mpegts_mux_t *mm, int weight, const 
 
   if (!profile_chain_raw_open(&prch, mm, http_stream_arg_qsize(hc, 10000000), 0)) {
     s = subscription_create_from_mux(&prch, NULL, weight ?: 10, "HTTP",
-                                     prch.prch_flags |
-                                     SUBSCRIPTION_STREAMING,
+                                     prch.prch_flags | flags,
                                      hc->hc_peer_ipstr, http_username(hc),
                                      http_arg_get(&hc->hc_args, "User-Agent"),
                                      NULL);
     if (s) {
       ms = (mpegts_service_t *)s->ths_service;
+      res = 0;
       if (ms->s_update_pids(ms, &pids) == 0) {
         tvh_mutex_unlock(&global_lock);
-        http_stream_pcap_run(hc, &prch, s, pc, secs);
+        /* (a mux that could not be had - no tuner is free, or it runs
+         * through the other way than path asks for - is an answer, not a
+         * connection that just ends) */
+        if (http_stream_pcap_run(hc, &prch, s, pc, secs))
+          res = HTTP_STATUS_SERVICE;
         tvh_mutex_lock(&global_lock);
       }
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
-      res = 0;
     }
   }
 
@@ -1683,7 +1765,7 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
   mpegts_apids_t pids;
   mpegts_service_t *ms;
   muxer_config_t *mc;
-  int res = HTTP_STATUS_SERVICE, i, program = 0, program_pmt = 0;
+  int res = HTTP_STATUS_SERVICE, i, program = 0, program_pmt = 0, pathflags = 0;
 
   if(http_access_verify(hc, ACCESS_ADVANCED_STREAMING))
     return http_noaccess_code(hc);
@@ -1700,10 +1782,15 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
   }
 #endif
 
+  /* (a capture of the live view passes the view's way, so it joins that
+   * tune and turns no dish) */
+  if ((pathflags = http_stream_arg_path(hc)) < 0)
+    return HTTP_STATUS_BAD_REQUEST;
+
   /* program: the stream is cut down to this programme of the mux - its
    * PAT names it alone, its SDT and EIT tell of it alone (the PIDs are
    * the caller's to list with "pids"; all else goes out as it came) */
-  if ((str = http_arg_get(&hc->hc_req_args, "program"))) {
+  if ((str = http_stream_arg(hc, STREAM_ARG_PROGRAM))) {
     program = atoi(str);
     LIST_FOREACH(ms, &mm->mm_services, s_dvb_mux_link)
       if (program > 0 && service_id16(ms) == program)
@@ -1720,7 +1807,7 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
   qsize = http_stream_arg_qsize(hc, 10000000);
 
   mpegts_pid_init(&pids);
-  if ((str = http_arg_get(&hc->hc_req_args, "pids"))) {
+  if ((str = http_stream_arg(hc, STREAM_ARG_PIDS))) {
     p = tvh_strdupa(str);
     p = strtok_r(p, ",", &saveptr);
     while (p) {
@@ -1750,6 +1837,7 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
   if (!profile_chain_raw_open(&prch, mm, qsize, 1)) {
 
     if (program_pmt && prch.prch_muxer) {
+      /* The PMT is not rewritten: it goes out as it came. */
       mc = &prch.prch_muxer->m_config;
       mc->u.pass.m_rewrite_pat = 1;
       mc->u.pass.m_rewrite_sdt = 1;
@@ -1760,20 +1848,22 @@ http_stream_mux(http_connection_t *hc, mpegts_mux_t *mm, int weight)
 
     s = subscription_create_from_mux(&prch, NULL, weight ?: 10, "HTTP",
                                      prch.prch_flags |
-                                     SUBSCRIPTION_STREAMING,
+                                     SUBSCRIPTION_STREAMING | pathflags,
                                      hc->hc_peer_ipstr, http_username(hc),
                                      http_arg_get(&hc->hc_args, "User-Agent"),
                                      NULL);
     if (s) {
       name = tvh_strdupa(s->ths_title);
       ms = (mpegts_service_t *)s->ths_service;
+      res = 0;
       if (ms->s_update_pids(ms, &pids) == 0) {
         tvh_mutex_unlock(&global_lock);
-        http_stream_run(hc, &prch, name, s);
+        /* (as for a capture: a mux that could not be had is an answer) */
+        if (http_stream_run(hc, &prch, name, s))
+          res = HTTP_STATUS_SERVICE;
         tvh_mutex_lock(&global_lock);
       }
       subscription_unsubscribe(s, UNSUBSCRIBE_FINAL);
-      res = 0;
     }
   }
 
@@ -1803,7 +1893,7 @@ http_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
     return http_noaccess_code(hc);
 
   if(!(pro = profile_find_by_list(hc->hc_access->aa_profiles,
-                                  http_arg_get(&hc->hc_req_args, "profile"),
+                                  http_stream_arg(hc, STREAM_ARG_PROFILE),
                                   "channel",
                                   SUBSCRIPTION_PACKET | SUBSCRIPTION_MPEGTS)))
     return HTTP_STATUS_NOT_ALLOWED;
@@ -1890,7 +1980,7 @@ udp_stream_channel(http_connection_t *hc, channel_t *ch, int weight)
   }  
 
   if(!(pro = profile_find_by_list(hc->hc_access->aa_profiles,
-                                  http_arg_get(&hc->hc_req_args, "profile"),
+                                  http_stream_arg(hc, STREAM_ARG_PROFILE),
                                   "channel", 
                                   SUBSCRIPTION_PACKET | SUBSCRIPTION_MPEGTS))) {
     udp_close(uc);
@@ -2063,23 +2153,24 @@ stop_udp_stream(http_connection_t *hc, const char *remain, void *opaque) {
 }
 
 /**
- * The arguments of a stream its playlist hands on to the URL: the profile,
- * and of a raw stream of a mux its PIDs and its programme (digits and
- * commas, or "all"). Returns what starts the next argument.
+ * The arguments of a stream its playlist hands on to the URL: those that
+ * say which stream it is (http_stream_args), as they came. What is wrong
+ * with one of them the stream tells, as it does when it is asked for
+ * directly. Returns what starts the next argument.
  */
 static const char *
 page_playlist_args(http_connection_t *hc, htsbuf_queue_t *hq)
 {
-  static const char *names[] = { "profile", "pids", "program" };
   const char *delim = "?", *v;
   int i;
 
-  for (i = 0; i < ARRAY_SIZE(names); i++) {
-    if ((v = http_arg_get(&hc->hc_req_args, names[i])) == NULL || *v == '\0')
+  for (i = 0; i < ARRAY_SIZE(http_stream_args); i++) {
+    if ((v = http_stream_arg(hc, i)) == NULL || *v == '\0')
       continue;
-    if (i > 0 && strcmp(v, "all") && v[strspn(v, "0123456789,")] != '\0')
-      continue;
-    htsbuf_qprintf(hq, "%s%s=%s", delim, names[i], v);
+    /* The value comes from the request: escaped, it stays one value of
+     * the URL. */
+    htsbuf_qprintf(hq, "%s%s=", delim, http_stream_args[i]);
+    htsbuf_append_and_escape_url(hq, v);
     delim = "&";
   }
   return delim;
@@ -2099,13 +2190,15 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
   if ((title = http_arg_get(&hc->hc_req_args, "title")) == NULL)
     title = "TVHeadend Stream";
   http_get_hostpath(hc, hostpath, sizeof(hostpath));
-  htsbuf_qprintf(hq, "\
+  htsbuf_append_str(hq, "\
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n\
 <playlist version=\"1\" xmlns=\"http://xspf.org/ns/0/\">\r\n\
   <trackList>\r\n\
      <track>\r\n\
-       <title>%s</title>\r\n\
-       <location>%s/%s", title, hostpath, remain);
+       <title>");
+  htsbuf_append_and_escape_xml(hq, title);
+  htsbuf_qprintf(hq, "</title>\r\n\
+       <location>%s/%s", hostpath, remain);
   delim = page_playlist_args(hc, hq);
   switch (urlauth) {
   case URLAUTH_TICKET:
@@ -2116,23 +2209,29 @@ page_xspf(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
       ticket = access_ticket_create(buf, hc->hc_access);
       tvh_mutex_unlock(&global_lock);
     }
-    htsbuf_qprintf(hq, "%sticket=%s", delim, ticket);
+    htsbuf_qprintf(hq, "%sticket=", delim);
+    htsbuf_append_and_escape_url(hq, ticket);
     break;
   case URLAUTH_CODE:
     ticket = http_arg_get(&hc->hc_req_args, "auth");
     if (strempty(ticket))
       if (hc->hc_access && !strempty(hc->hc_access->aa_auth))
         ticket = hc->hc_access->aa_auth;
-    if (!strempty(ticket))
-      htsbuf_qprintf(hq, "%sauth=%s", delim, ticket);
+    if (!strempty(ticket)) {
+      htsbuf_qprintf(hq, "%sauth=", delim);
+      htsbuf_append_and_escape_url(hq, ticket);
+    }
     break;
   default:
     break;
   }
   htsbuf_append_str(hq, "</location>\n");
   image = http_arg_get(&hc->hc_req_args, "image");
-  if (image)
-    htsbuf_qprintf(hq, "       <image>%s</image>\n", image);
+  if (image) {
+    htsbuf_append_str(hq, "       <image>");
+    htsbuf_append_and_escape_xml(hq, image);
+    htsbuf_append_str(hq, "</image>\n");
+  }
   htsbuf_append_str(hq, "\
      </track>\r\n\
   </trackList>\r\n\
@@ -2159,10 +2258,8 @@ page_m3u(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
   if ((title = http_arg_get(&hc->hc_req_args, "title")) == NULL)
     title = "TVHeadend Stream";
   http_get_hostpath(hc, hostpath, sizeof(hostpath));
-  htsbuf_qprintf(hq, "\
-#EXTM3U\r\n\
-#EXTINF:-1,%s\r\n\
-%s/%s", title, hostpath, remain);
+  htsbuf_qprintf(hq, "#EXTM3U\r\n#EXTINF:-1,%s\r\n", title);
+  htsbuf_qprintf(hq, "%s/%s", hostpath, remain);
   delim = page_playlist_args(hc, hq);
   switch (urlauth) {
   case URLAUTH_TICKET:
@@ -2173,15 +2270,18 @@ page_m3u(http_connection_t *hc, const char *remain, void *opaque, int urlauth)
       ticket = access_ticket_create(buf, hc->hc_access);
       tvh_mutex_unlock(&global_lock);
     }
-    htsbuf_qprintf(hq, "%sticket=%s", delim, ticket);
+    htsbuf_qprintf(hq, "%sticket=", delim);
+    htsbuf_append_and_escape_url(hq, ticket);
     break;
   case URLAUTH_CODE:
     ticket = http_arg_get(&hc->hc_req_args, "auth");
     if (strempty(ticket))
       if (hc->hc_access && !strempty(hc->hc_access->aa_auth))
         ticket = hc->hc_access->aa_auth;
-    if (!strempty(ticket))
-      htsbuf_qprintf(hq, "%sauth=%s", delim, ticket);
+    if (!strempty(ticket)) {
+      htsbuf_qprintf(hq, "%sauth=", delim);
+      htsbuf_append_and_escape_url(hq, ticket);
+    }
     break;
   default:
     break;

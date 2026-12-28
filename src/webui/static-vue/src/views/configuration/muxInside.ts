@@ -18,6 +18,7 @@ import {
   pidTree,
   sameView,
   treeRows,
+  wayArg,
   type Frames,
   type PidLive,
   type PidTree,
@@ -240,8 +241,8 @@ function findChain(finds: InsideFind[], f: InsideFind): string[] | null {
   return null
 }
 
-function chainPath(uuid: string, chain: string[], secs: number): string {
-  return `stream/mux/${uuid}?pcap=${encodeURIComponent(chain.join(' / '))}&secs=${secs}`
+function chainPath(uuid: string, chain: string[], secs: number, way?: string): string {
+  return `stream/mux/${uuid}?pcap=${encodeURIComponent(chain.join(' / '))}&secs=${secs}${wayArg(way)}`
 }
 
 function fileName(parts: string[]): string {
@@ -255,10 +256,16 @@ function fileName(parts: string[]): string {
  * sends to all who receive it, not the traffic of single hosts behind it
  * (the address without "only" has that too). null: the find gives no
  * datagrams, is told only, or has no chain. */
-export function capturePath(uuid: string, finds: InsideFind[], f: InsideFind, secs = CAPTURE_SECS): string | null {
+export function capturePath(
+  uuid: string,
+  finds: InsideFind[],
+  f: InsideFind,
+  secs = CAPTURE_SECS,
+  way?: string
+): string | null {
   if (f.out !== 'IP' || f.told) return null
   const chain = findChain(finds, f)
-  return chain ? `${chainPath(uuid, chain, secs)}&only=multicast` : null
+  return chain ? `${chainPath(uuid, chain, secs, way)}&only=multicast` : null
 }
 
 /* ... and what its file is called: the mux and the find */
@@ -272,15 +279,21 @@ export function captureName(mux: string, f: InsideFind): string {
  * of a carrier read as BBFrames (the row of it: the find that unpacks it, or
  * the one made up for a stream nothing was found in), or of a find that
  * gives frames. null: the row stands for no frames. */
-export function framesPath(uuid: string, finds: InsideFind[], node: FindNode, secs = CAPTURE_SECS): string | null {
+export function framesPath(
+  uuid: string,
+  finds: InsideFind[],
+  node: FindNode,
+  secs = CAPTURE_SECS,
+  way?: string
+): string | null {
   const f = node.find
   if (node.carrier) {
     const isi = addressStream(f.address)
-    return chainPath(uuid, [isi >= 0 ? `frames stream=${isi}` : 'frames'], secs)
+    return chainPath(uuid, [isi >= 0 ? `frames stream=${isi}` : 'frames'], secs, way)
   }
   if (f.out !== 'GS' || f.told) return null
   const chain = findChain(finds, f)
-  return chain ? chainPath(uuid, [...chain, 'frames'], secs) : null
+  return chain ? chainPath(uuid, [...chain, 'frames'], secs, way) : null
 }
 
 export function framesName(mux: string, node: FindNode): string {

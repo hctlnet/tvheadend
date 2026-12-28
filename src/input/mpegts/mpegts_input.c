@@ -1706,6 +1706,7 @@ mpegts_input_process
   mpegts_mux_instance_t *mmi;
   mpegts_table_feed_t *mtf;
   uint64_t tspos;
+  int es_packets = 0;
 
   /* data of a mux that runs on another input now (queued here before it
    * moved, from the tune before): its PIDs, services and tables belong to
@@ -1799,6 +1800,9 @@ mpegts_input_process
           cc2 = (cc + 1) & 0xF;
         }
         mp->mp_cc = cc2;
+        if ((mp->mp_type & (MPS_SERVICE | MPS_RAW)) &&
+            !(mp->mp_type & (MPS_TABLE | MPS_FTABLE)))
+          es_packets += llen / 188;
       }
 
       type = mp->mp_type;
@@ -1923,6 +1927,8 @@ done:
   /* Bandwidth monitoring */
   llen = tsb - data;
   atomic_add(&mmi->tii_stats.bps, llen);
+  if (es_packets)
+    atomic_add(&mmi->mmi_es_packets, es_packets);
   mm->mm_input_pos += llen;
   return llen;
 }

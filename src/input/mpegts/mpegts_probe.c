@@ -139,6 +139,8 @@ struct mpegts_probe {
   int                  pr_queued;     /* sub-muxes it put in the scan queue */
   int                  pr_scan_weight; /* and scan them so */
   int                  pr_scan_flags;
+  int                  pr_path_flags; /* the way the mux was tuned through at the start
+                                         (SUBSCRIPTION_PATH_*): its subscriptions keep it */
   profile_chain_t      pr_prch;
   streaming_queue_t    pr_sq;
   th_subscription_t   *pr_sub;
@@ -1238,12 +1240,16 @@ probe_result ( mpegts_probe_t *pr, int found )
       mm->mm_scan_first = mm->mm_scan_last_seen;
     mm->mm_scan_result = MM_SCAN_OK;
     mpegts_mux_scan_signal_done(mm);
+    mpegts_mux_scan_path_result(mm, MM_SCAN_OK);
+    mpegts_network_scan_next_way(mm);
     idnode_changed(&mm->mm_id);
   } else if (scan_failed || (found == 0 && pr->pr_kind != DECAP_TS)) {
     /* (failed again: tried again) */
     mm->mm_scan_tried = gclk();
     mm->mm_scan_result = MM_SCAN_FAIL;
     mpegts_mux_scan_signal_done(mm);
+    mpegts_mux_scan_path_result(mm, MM_SCAN_FAIL);
+    mpegts_network_scan_next_way(mm);
     idnode_changed(&mm->mm_id);
     /* the failure of the scan it waited for: what one leads to (frames
      * without a find had a lock - that scan did not fail) */
@@ -1604,8 +1610,8 @@ probe_pass_subscribe ( mpegts_probe_t *pr, probe_pass_t *pp )
 
   if (t != NULL)
     pp->pp_sub = mpegts_decap_subscribe(&pp->pp_prch, &pr->pr_sq.sq_st, pr->pr_mm,
-                                        (mpegts_service_t *)t, NULL, pr->pr_scan_weight, 0,
-                                        "probe", pr->pr_name, &error);
+                                        (mpegts_service_t *)t, NULL, pr->pr_scan_weight,
+                                        pr->pr_path_flags, "probe", pr->pr_name, &error);
   if (pp->pp_sub != NULL)
     return 0;
   tvhdebug(LS_DECAP, "%s - no look through the service %d (%s)", pr->pr_name,
@@ -1849,6 +1855,11 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
     pr->pr_scan_flags = SUBSCRIPTION_USERSCAN;
   }
   mm->mm_probe_scan_fail = 0;
+  /* the way the mux is tuned through now: a subscription that is let go of
+   * by its tuner (the scan it came with ended) is not taken on through the
+   * other way - a tune of the fixed dish after one of the rotor, or the
+   * reverse */
+  pr->pr_path_flags = mpegts_mux_path_tuned_flags(mm);
   pr->pr_start = mclk();
   tvh_mutex_init(&pr->pr_lock, NULL);
   streaming_queue_init_ctrl(&pr->pr_sq, 0, PROBE_QUEUE_SIZE);
@@ -1860,7 +1871,8 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
   mpegts_pid_init(&pids);
   mpegts_decap_kind_pids(pr->pr_kind, &pids);
   pr->pr_sub = mpegts_decap_subscribe(&pr->pr_prch, &pr->pr_sq.sq_st, mm, NULL, &pids,
-                                      weight > 0 ? weight : 10, 0, "probe", pr->pr_name, &error);
+                                      weight > 0 ? weight : 10, pr->pr_path_flags, "probe",
+                                      pr->pr_name, &error);
   mpegts_pid_done(&pids);
   if (pr->pr_sub == NULL) {
     tvhdebug(LS_DECAP, "%s - no probe (%s)", pr->pr_name,

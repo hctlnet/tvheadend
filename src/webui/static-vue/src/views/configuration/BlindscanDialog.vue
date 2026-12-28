@@ -87,6 +87,8 @@ const toast = useToastNotify()
 interface Props {
   visible: boolean
   networkUuid: string | null
+  /* a fixed dish and the rotor both reach its position (scanWays.ts) */
+  bothWays?: boolean
   networkName: string
 }
 
@@ -109,6 +111,9 @@ const result = shallowRef<BlindscanResult | null>(null)
 const progress = shallowRef<BlindscanResult | null>(null)
 /* the polarisations to take and to show: those of a running blindscan */
 const polSel = ref<PolSel>('HV')
+/* the way to the position (a network a fixed dish and the rotor both
+ * reach): '' any, the fixed dish, the rotor - the tunes of carriers too */
+const pathSel = ref<'' | 'fixed' | 'rotor'>('')
 /* after the spectrum: a tune at each new carrier this far above the noise */
 const lockNew = ref(false)
 const lockSnrDb = ref(3)
@@ -320,6 +325,7 @@ watch(
     result.value = null
     progress.value = null
     view.value = null
+    pathSel.value = ''
     pick.value = null
     detail.value = null
     liveAt.value = null
@@ -420,6 +426,7 @@ async function start() {
       start: Math.round(startMhz.value * 1000),
       end: Math.round(endMhz.value * 1000),
       lock_snr: lockNew.value ? Math.round(lockSnrDb.value * 100) : undefined,
+      path: pathSel.value || undefined,
     })
     if (!r.started) toast.error(r.error ?? t('The blindscan did not start'))
     else if (current(g)) {
@@ -469,8 +476,13 @@ const statusText = computed(() => {
         ? ` (${new Date(pt * 1000).toLocaleString()})`
         : ''
     }
+    /* ... and the element it was taken through */
+    const through = (x: Pol) => {
+      const el = polData(x)?.element
+      return el ? ` [${el}]` : ''
+    }
     const counts = POLS.filter((x) => polData(x))
-      .map((x) => `${x} ${polData(x)?.carriers?.length ?? 0}${older(x)}`)
+      .map((x) => `${x} ${polData(x)?.carriers?.length ?? 0}${older(x)}${through(x)}`)
       .join(', ')
     parts.push(
       t(
@@ -835,9 +847,7 @@ const pickMux = computed<GraphMux | null>(() => {
   return chosen || (pickMuxes.value[0] ?? null)
 })
 /* A mux selected in the panel where several overlap. The pick moves to the
- * frequency of that mux, as it does for a click on the mux in its lane: a
- * tune request does not name a mux, the server tunes the one nearest to the
- * requested frequency. */
+ * frequency of that mux, as it does for a click on the mux in its lane. */
 function chooseMux(uuid: string) {
   const p = pick.value
   const m = muxes.value.find((x) => x.uuid === uuid)
@@ -890,16 +900,33 @@ async function tune() {
   if (!p || !net || tuneProblem.value) return
   const sr = pickSr.value
   const freq = Math.round(p.freqMhz * 1000)
+  /* a mux chosen at the pick (still matching the fields) is named by its
+   * uuid: the server tunes that one, not the one nearest to the frequency
+   * (two of a network may be at one frequency). The fields say where the
+   * carrier is - a mux that is outdated is tuned there, not where it was.
+   * A frequency typed in, or a carrier with no transponder yet, is tuned by
+   * the fields alone */
+  const c = p.mux
+  const chosen =
+    c && c.freqMhz === p.freqMhz && c.pol === p.pol && muxes.value.some((m) => m.uuid === c.uuid)
+      ? c
+      : null
   try {
+    const args: Record<string, string | number> = {
+      uuid: net,
+      range: p.rangeMhz ? Math.round(p.rangeMhz * 1000) : 0,
+    }
+    /* any way: the one the spectrum of the polarisation was taken through -
+     * its carriers are seen there */
+    const path = pathSel.value || polData(p.pol)?.path
+    if (path) args.path = path
+    if (chosen) args.mux = chosen.uuid
+    args.freq = freq
+    args.pol = p.pol
+    args.sr = Math.round(sr)
     const r = await apiCall<{ started?: boolean; mux?: string; error?: string }>(
       'mpegts/network/blindscan_tune',
-      {
-        uuid: net,
-        freq,
-        pol: p.pol,
-        sr: Math.round(sr),
-        range: p.rangeMhz ? Math.round(p.rangeMhz * 1000) : 0,
-      }
+      args
     )
     if (!r.started || !r.mux) {
       toast.error(r.error ?? t('The tune did not start'))
@@ -1165,6 +1192,22 @@ const header = computed(() => t('Blindscan: {0}', props.networkName))
         </select>
       </label>
       <label class="bs-field">
+        <span>{{ t('Way') }}</span>
+        <select
+          v-model="pathSel"
+          :disabled="running"
+          :title="
+            t(
+              'Any: where a fixed dish and the rotor both reach, the rotor (the bigger dish), else the fixed dish when no tuner can take the rotor'
+            )
+          "
+        >
+          <option value="">{{ t('Any') }}</option>
+          <option value="fixed" :disabled="!bothWays">{{ t('Fixed dish') }}</option>
+          <option value="rotor" :disabled="!bothWays">{{ t('Rotor') }}</option>
+        </select>
+      </label>
+      <label class="bs-field">
         <span>{{ t('From (MHz)') }}</span>
         <input
           v-model.number="startMhz"
@@ -1350,6 +1393,7 @@ const header = computed(() => t('Blindscan: {0}', props.networkName))
       :freq-mhz="liveAt.freqMhz"
       :pol="liveAt.pol"
       :sr-hz="liveAt.srHz"
+      :path="pathSel"
       :references="result?.pols ?? null"
       @close="liveAt = null"
     />

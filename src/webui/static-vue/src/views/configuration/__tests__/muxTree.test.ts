@@ -24,6 +24,8 @@ import {
   orbitalText,
   scanLockText,
   scanResultText,
+  scanResultTitle,
+  cnWays,
   cnNeedText,
   cnNeedTitle,
   caidList,
@@ -807,6 +809,69 @@ describe('how a mux was received at its last scan', () => {
     expect(scanResultText({ uuid: 'a', scan_result: 1, scan_lock: 2 })).toBe('OK')
     expect(scanResultText({ uuid: 'a', scan_result: 3, scan_lock: 2 })).toBe('OK (partial)')
     expect(scanResultText({ uuid: 'a' })).toBe('')
+  })
+
+  it('reads the C/N of each way of a satellite mux', () => {
+    expect(cnWays({ cn_scan: 'f:n:762 r:l:1290' })).toEqual([
+      { way: 'fixed', state: 'nofec', cn: 7.62 },
+      { way: 'rotor', state: 'locked', cn: 12.9 },
+    ])
+    expect(cnWays({ cn_scan: 'f:c r:-' })).toEqual([
+      { way: 'fixed', state: 'nocarrier' },
+      { way: 'rotor', state: 'none' },
+    ])
+    expect(cnWays({ cn_scan: 'r:u' })).toEqual([{ way: 'rotor', state: 'nolock' }])
+    expect(cnWays({ cn_scan: '' })).toEqual([])
+    expect(cnWays({})).toEqual([])
+    expect(cnWays({ cn_scan: 'x:l:100 f:?:1' })).toEqual([])
+    /* bad data through a way: after the value, or after an empty field */
+    expect(cnWays({ cn_scan: 'f:l:1138:b r:l:1230' })).toEqual([
+      { way: 'fixed', state: 'locked', cn: 11.38, bad: true },
+      { way: 'rotor', state: 'locked', cn: 12.3 },
+    ])
+    expect(cnWays({ cn_scan: 'f:-::b' })).toEqual([{ way: 'fixed', state: 'none', bad: true }])
+  })
+
+  it('shows the C/N in place of OK: the value alone through one way, each way with its mark through two', () => {
+    /* one way (a fixed dish, Unicable, a rotor alone) */
+    expect(scanResultText({ uuid: 'a', scan_result: 1, cn_scan: 'f:l:1140' })).toBe('11.4 dB')
+    expect(scanResultText({ uuid: 'a', scan_result: 3, cn_scan: 'f:l:1140' })).toBe('11.4 dB (partial)')
+    expect(scanResultText({ uuid: 'a', scan_result: 2, scan_lock: 2, cn_scan: 'f:n:722' })).toBe('LOCKED 7.2 dB ✗')
+    expect(scanResultText({ uuid: 'a', scan_result: 2, scan_lock: 1, cn_scan: 'f:c' })).toBe('FAIL')
+    /* none measured yet, or no way: as before */
+    expect(scanResultText({ uuid: 'a', scan_result: 1, cn_scan: 'f:-' })).toBe('OK')
+    expect(scanResultText({ uuid: 'a', scan_result: 4, cn_scan: 'f:l:1140' })).toBe('IGNORE')
+    /* both ways: each with its mark, a way none was measured through left out */
+    expect(scanResultText({ uuid: 'a', scan_result: 1, cn_scan: 'f:n:762 r:l:1290' })).toBe('▣ 7.6 ✗\u2003↻ 12.9')
+    expect(scanResultText({ uuid: 'a', scan_result: 1, cn_scan: 'f:c r:l:1210' })).toBe('▣ –\u2003↻ 12.1')
+    expect(scanResultText({ uuid: 'a', scan_result: 1, cn_scan: 'f:- r:l:1210' })).toBe('↻ 12.1')
+    /* ... with the result when it is not OK: a lock with a good C/N is no data yet */
+    expect(scanResultText({ uuid: 'a', scan_result: 2, scan_lock: 2, cn_scan: 'f:l:1140 r:l:1210' })).toBe(
+      'LOCKED ▣ 11.4\u2003↻ 12.1',
+    )
+    expect(scanResultText({ uuid: 'a', scan_result: 3, cn_scan: 'f:l:1140 r:l:1210' })).toBe('▣ 11.4\u2003↻ 12.1 (partial)')
+    /* no way gave a C/N: the result as before */
+    expect(scanResultText({ uuid: 'a', scan_result: 2, scan_lock: 1, cn_scan: 'f:c r:c' })).toBe('FAIL')
+    expect(scanResultText({ uuid: 'a', scan_result: 2, scan_lock: 1, cn_scan: 'f:c r:-' })).toBe('FAIL')
+    /* a carrier the demodulator did not lock on: no C/N either */
+    expect(scanResultText({ uuid: 'a', scan_result: 2, scan_lock: 1, cn_scan: 'f:c r:u' })).toBe('FAIL')
+    expect(scanResultText({ uuid: 'a', scan_result: 2, cn_scan: 'f:n:875 r:u' })).toBe('FAIL ▣ 8.8 ✗\u2003↻ –')
+    /* bad data through a way: marked behind its value */
+    expect(scanResultText({ uuid: 'a', scan_result: 1, cn_scan: 'f:l:1138:b r:l:1230' })).toBe('▣ 11.4 ⚠\u2003↻ 12.3')
+    expect(scanResultText({ uuid: 'a', scan_result: 1, cn_scan: 'f:l:1138:b' })).toBe('11.4 dB ⚠')
+  })
+
+  it('names the marks and the last scan in the title of the scan result', () => {
+    const title = scanResultTitle({ uuid: 'a', scan_result: 2, cn_scan: 'f:n:762 r:l:1290', cn_ways: 'fixed dish …' })
+    expect(title).toContain('Last scan: FAIL')
+    expect(title).toContain('▣ fixed dish, ↻ rotor')
+    expect(title).toContain('C/N: fixed dish …')
+    const bad = scanResultTitle({ uuid: 'a', scan_result: 1, cn_scan: 'f:l:1138:b r:l:1230', q_ways: 'fixed dish bad …' })
+    expect(bad).toContain('⚠ bad data: viewers take the other way')
+    expect(bad).toContain('Data: fixed dish bad …')
+    expect(title).not.toContain('⚠')
+    expect(scanResultTitle({ uuid: 'a', scan_result: 1, cn_scan: 'f:l:1140' })).not.toContain('↻')
+    expect(scanResultTitle({ uuid: 'a', scan_result: 1 })).toBe('')
   })
 
   it('shows the C/N a satellite mux needs, nothing where no MODCOD was seen', () => {

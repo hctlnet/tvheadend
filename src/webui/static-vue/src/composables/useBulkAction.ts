@@ -66,6 +66,11 @@ export interface BulkActionConfig {
    * start something on the server (Force Scan).
    */
   successText?: (count: number) => string
+  /**
+   * Further arguments of the request besides the UUIDs (Force Scan
+   * through one way of a position: `{ path: 'fixed' }`).
+   */
+  params?: Record<string, string | number>
 }
 
 export interface BulkActionHandle {
@@ -110,7 +115,7 @@ export function useBulkAction(config: BulkActionConfig): BulkActionHandle {
     }
     inflight.value = true
     try {
-      await apiCall(config.endpoint, { uuid: JSON.stringify(uuids) })
+      await apiCall(config.endpoint, { ...(config.params ?? {}), uuid: JSON.stringify(uuids) })
       clear()
       if (config.successText) toast.success(config.successText(uuids.length))
     } catch (err) {

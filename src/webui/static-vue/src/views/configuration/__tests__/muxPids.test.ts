@@ -704,6 +704,14 @@ describe('the raw streams', () => {
   it('of a PID: that one alone', () => {
     expect(rawPidPath('abc', 257)).toBe('stream/mux/abc?pids=257&title=PID%20257')
   })
+
+  it('takes the way of the view, so the capture joins its tune and turns no dish', () => {
+    expect(rawPidPath('abc', 257, 'rotor')).toBe('stream/mux/abc?pids=257&title=PID%20257&path=rotor')
+    expect(rawPidPath('abc', 257, 'fixed')).toBe('stream/mux/abc?pids=257&title=PID%20257&path=fixed')
+    /* an unknown or absent way adds nothing */
+    expect(rawPidPath('abc', 257, 'left')).toBe('stream/mux/abc?pids=257&title=PID%20257')
+    expect(rawPidPath('abc', 257)).not.toContain('path=')
+  })
 })
 
 describe('a transponder read as BBFrames', () => {

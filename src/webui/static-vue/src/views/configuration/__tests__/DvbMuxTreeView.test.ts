@@ -278,6 +278,13 @@ function button(w: Wrapper, label: string) {
   return b
 }
 
+/* an entry of the Scan menu of the toolbar: scan-any, -fixed, -rotor, -both */
+function scanEntry(id: string) {
+  const c = stubs.toolbarAction('scan').children?.find((a) => a.id === id)
+  if (!c) throw new Error(`no ${id} entry`)
+  return c
+}
+
 describe('DvbMuxTreeView networks', () => {
   it('lists the IPTV networks too, their muxes as a flat list', async () => {
     const w = await mountTree()
@@ -1165,12 +1172,37 @@ describe('DvbMuxTreeView networks as rows to act on', () => {
 
   it('scans a selected network as a whole by the Scan of the toolbar', async () => {
     const w = await mountTree()
-    expect(button(w, 'Scan').attributes('disabled')).toBeDefined()
+    expect(stubs.toolbarAction('scan').disabled).toBe(true)
     await rowOf(w, 'Astra (1)').trigger('click')
-    expect(button(w, 'Scan').attributes('disabled')).toBeUndefined()
-    await button(w, 'Scan').trigger('click')
+    expect(stubs.toolbarAction('scan').disabled).toBe(false)
+    await scanEntry('scan-any').onClick?.()
     await flushPromises()
     expect(calls('mpegts/network/scan').map((c) => c.uuid)).toEqual(['n1'])
+    /* (any way: the server goes by where the dish stands) */
+    expect(calls('mpegts/network/scan')[0].path).toBeUndefined()
+  })
+
+  it('scans a network a fixed dish and the rotor both reach through the way chosen', async () => {
+    const s = server()
+    s.networks[0].ways = 'fixed rotor'
+    const w = await mountTree(s)
+    await rowOf(w, 'Astra (1)').trigger('click')
+    expect(scanEntry('scan-rotor').disabled).toBe(false)
+    await scanEntry('scan-rotor').onClick?.()
+    await flushPromises()
+    expect(calls('mpegts/network/scan').map((c) => [c.uuid, c.path])).toEqual([['n1', 'rotor']])
+  })
+
+  it('offers no way for a network with one', async () => {
+    const s = server()
+    s.networks[0].ways = 'fixed'
+    const w = await mountTree(s)
+    await rowOf(w, 'Astra (1)').trigger('click')
+    for (const id of ['scan-fixed', 'scan-rotor', 'scan-both']) {
+      expect(scanEntry(id).disabled).toBe(true)
+      expect(scanEntry(id).tooltip).toContain('both reach')
+    }
+    expect(scanEntry('scan-any').disabled).toBe(false)
   })
 
   it('adds a network: its class is picked, then the editor makes it and goes on with it', async () => {
@@ -2444,12 +2476,14 @@ describe('DvbMuxTreeView what a sub-mux carries', () => {
 describe('DvbMuxTreeView scan button', () => {
   const scanButton = (w: Wrapper, text: string) => rowOf(w, text).find('button.mux-tree__scan')
 
-  it('queues a scan of the mux, as its editor does', async () => {
+  it('queues a scan of the mux, by any way', async () => {
     const w = await mountTree()
     await expand(w, 'Astra (1)')
     await scanButton(w, '11494H').trigger('click')
     await flushPromises()
-    expect(JSON.parse(String(calls('idnode/save')[0].node))).toEqual({ uuid: ['m1'], scan_state: 1 })
+    const scans = calls('mpegts/mux/scan')
+    expect(scans.map((c) => JSON.parse(String(c.uuid)))).toEqual([['m1']])
+    expect(scans[0].path).toBeUndefined()
   })
 
   it('scans a mux in the idle scan queue', async () => {
@@ -2557,31 +2591,48 @@ describe('DvbMuxTreeView Scan of the selection', () => {
   }
 
   it('queues all the muxes in one request', async () => {
-    const w = await mountTwoSelected(server())
-    await button(w, 'Scan').trigger('click')
+    await mountTwoSelected(server())
+    await scanEntry('scan-any').onClick?.()
     await flushPromises()
-    const saves = calls('idnode/save')
-    expect(saves).toHaveLength(1)
-    expect(JSON.parse(String(saves[0].node))).toEqual({ uuid: ['m1', 'i1'], scan_state: 1 })
+    const scans = calls('mpegts/mux/scan')
+    expect(scans).toHaveLength(1)
+    expect(JSON.parse(String(scans[0].uuid))).toEqual(['m1', 'i1'])
+    expect(scans[0].path).toBeUndefined()
   })
 
   it('leaves out a mux that is not enabled', async () => {
     const s = server()
     s.muxes[1].enabled = 0
-    const w = await mountTwoSelected(s)
-    await button(w, 'Scan').trigger('click')
+    await mountTwoSelected(s)
+    await scanEntry('scan-any').onClick?.()
     await flushPromises()
-    expect(JSON.parse(String(calls('idnode/save')[0].node)).uuid).toEqual(['m1'])
+    expect(JSON.parse(String(calls('mpegts/mux/scan')[0].uuid))).toEqual(['m1'])
   })
 
-  it('follows the scans after a save that failed', async () => {
+  it('takes a way only when all the networks of the selection have both', async () => {
     const s = server()
-    const w = await mountTwoSelected(s)
+    s.networks[0].ways = 'fixed rotor'
+    await mountTwoSelected(s)
+    /* (the IPTV mux: a network without a dish) */
+    expect(scanEntry('scan-both').disabled).toBe(true)
+    s.networks[1].ways = 'fixed rotor'
+    const w = await mountTree(s)
+    await expand(w, 'Astra (1)')
+    await rowOf(w, '11494H').findAll('td.mux-tree__select-cell input')[0].trigger('click')
+    await scanEntry('scan-both').onClick?.()
+    await flushPromises()
+    const scans = calls('mpegts/mux/scan')
+    expect(scans.map((c) => [JSON.parse(String(c.uuid)), c.path])).toEqual([[['m1'], 'both']])
+  })
+
+  it('follows the scans after a request that failed', async () => {
+    const s = server()
+    await mountTwoSelected(s)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
     try {
-      s.gate = (ep) => (ep === 'idnode/save' ? Promise.reject(new Error('timeout')) : undefined)
+      s.gate = (ep) => (ep === 'mpegts/mux/scan' ? Promise.reject(new Error('timeout')) : undefined)
       s.muxes[0].scan_state = 1
-      await button(w, 'Scan').trigger('click')
+      await scanEntry('scan-any').onClick?.()
       await flushPromises()
       const before = calls('mpegts/mux/grid').length
       await vi.advanceTimersByTimeAsync(2000)

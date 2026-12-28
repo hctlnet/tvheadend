@@ -99,6 +99,22 @@ mpegts_mux_scan_active
   if (mm->mm_scan_state == MM_SCAN_STATE_PEND ||
       mm->mm_scan_state == MM_SCAN_STATE_IPEND) {
     mpegts_network_scan_mux_active(mm);
+    /* (the way it is received through: the input that tunes it now - it is
+     * not the mux's active one yet; for a sub-mux the tuner of its parent) */
+    if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE) {
+      mpegts_input_t *pi = mi;
+      mpegts_mux_t *tuned = mm;
+#if ENABLE_DECAP
+      mpegts_mux_t *parent = mpegts_mux_is_submux(mm) ? mpegts_submux_parent(mm) : NULL;
+      /* (asked for the mux that tuner tunes: the way is that of its tune) */
+      if (pi->mi_get_path == NULL && parent && parent->mm_active) {
+        pi = parent->mm_active->mmi_input;
+        tuned = parent;
+      }
+#endif
+      if (pi->mi_get_path)
+        mm->mm_scan_rx.path = pi->mi_get_path(pi, tuned);
+    }
 
     /* Get timeout */
     t = mpegts_input_grace(mi, mm);
@@ -227,16 +243,40 @@ mpegts_mux_unsubscribe_linked
 
 int
 mpegts_mux_instance_start
-  ( mpegts_mux_instance_t **mmiptr, service_t *t, int weight )
+  ( mpegts_mux_instance_t **mmiptr, service_t *t, int weight, int flags )
 {
-  int r;
+  int r, join;
   char buf[256];
   mpegts_mux_instance_t *mmi = *mmiptr;
   mpegts_mux_t          * mm = mmi->mmi_mux;
   mpegts_input_t        * mi = mmi->mmi_input;
   mpegts_service_t      *  s;
 
-  /* Already active */
+  /* Already active - but not for a subscription the way of that tune is
+   * not the one for (mi_join_ok): where background work that weighs less
+   * alone holds it (a mux kept warm, an EPG grab, a scan) that tune ends
+   * and the subscription starts the instance chosen for it (which may be
+   * the one of that tune, if its tuner has both ways), the background work
+   * follows it. Any other tune goes on: a client that would only rather
+   * have the other way joins it as it is, a subscription that asks for the
+   * other way has no tuner until it is let go */
+  if (mm->mm_active && mm->mm_active->mmi_input &&
+      mm->mm_active->mmi_input->mi_join_ok &&
+      (join = mm->mm_active->mmi_input->mi_join_ok(mm->mm_active->mmi_input, mm,
+                                                   flags, weight)) <= 0) {
+    if (mpegts_mux_tune_lighter(mm, weight)) {
+      tvhinfo(LS_MPEGTS, "%s - its tune for background work alone ends: a %s the other way",
+              mm->mm_nicename, join < 0 ? "subscription asks for" : "client takes");
+      mm->mm_stop(mm, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
+      /* (the instance starts for this subscription, with its flags) */
+      if (mm->mm_active == NULL)
+        mmi->mmi_start_flags = flags;
+    } else if (join < 0) {
+      tvhdebug(LS_MPEGTS, "%s - not joined: it is tuned through the other way than the "
+               "one asked for", mm->mm_nicename);
+      return SM_CODE_NO_FREE_ADAPTER;
+    }
+  }
   if (mm->mm_active) {
     *mmiptr = mm->mm_active;
     tvhdebug(LS_MPEGTS, "%s - already active", mm->mm_nicename);
@@ -268,6 +308,7 @@ mpegts_mux_instance_start
   r = mi->mi_warm_mux(mi, mmi);
   if (r) return r;
   mm->mm_input_pos = 0;
+  mmi->mmi_q_seen = 0;
   r = mi->mi_start_mux(mi, mmi, weight);
   if (r) return r;
 
@@ -291,6 +332,55 @@ mpegts_mux_instance_start
     mpegts_mux_subscribe_linked(mi, mm);
 
   return 0;
+}
+
+/* the clients on the mux and on the sub-muxes that run from it (these stop)
+ * leave, to start anew. Each client that leaves may stop its service, its
+ * mux, and with a sub-mux the parent too: the walk begins again */
+static void
+mpegts_mux_move_clients ( mpegts_mux_t *mm, int depth )
+{
+  mpegts_mux_t *sub;
+  service_t *s;
+
+  if (depth < 16)
+    MPEGTS_SUBMUX_FOREACH(sub, mm)
+      if (sub->mm_active && sub->mm_active->mmi_submux) {
+        mpegts_mux_move_clients(sub, depth + 1);
+        sub->mm_stop(sub, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
+      }
+again:
+  LIST_FOREACH(s, &mm->mm_transports, s_active_link)
+    if (subscription_move_clients(s))
+      goto again;
+}
+
+void
+mpegts_mux_restart ( mpegts_mux_t *mm )
+{
+  lock_assert(&global_lock);
+  mpegts_mux_move_clients(mm, 0);
+  /* (what is left is background work: a scan goes back to the queue) */
+  mm->mm_stop(mm, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
+}
+
+int
+mpegts_mux_tune_lighter ( mpegts_mux_t *mm, int weight )
+{
+  mpegts_mux_t *parent;
+  mpegts_input_t *mi;
+  int w;
+
+  /* (a sub-mux runs on the tune of its transponder: what holds that one) */
+  while (mpegts_mux_is_submux(mm) && (parent = mpegts_submux_parent(mm)) != NULL &&
+         parent->mm_active)
+    mm = parent;
+  if (mm->mm_active == NULL || (mi = mm->mm_active->mmi_input) == NULL)
+    return 0;
+  tvh_mutex_lock(&mi->mi_output_lock);
+  w = mpegts_mux_instance_weight(mm->mm_active);
+  tvh_mutex_unlock(&mi->mi_output_lock);
+  return w < SUBSCRIPTION_PRIO_MIN && w < weight;
 }
 
 int
@@ -440,6 +530,28 @@ mpegts_submux_parent ( const mpegts_mux_t *mm )
 {
   mpegts_mux_t *p = mm->mm_sub_parent ? mpegts_mux_find(mm->mm_sub_parent) : NULL;
   return p == mm || (p && p->mm_network != mm->mm_network) ? NULL : p;
+}
+
+/* (a tuner is tuned to the transponder: that one has the way, a sub-mux of
+ * it has none of its own) */
+int
+mpegts_mux_path_tuned ( mpegts_mux_t *mm )
+{
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  if (mm == NULL || mm->mm_active == NULL)
+    return MM_PATH_NONE;
+  return mm->mm_path_tune == MM_PATH_FIXED || mm->mm_path_tune == MM_PATH_ROTOR
+         ? mm->mm_path_tune : MM_PATH_NONE;
+}
+
+int
+mpegts_mux_path_tuned_flags ( mpegts_mux_t *mm )
+{
+  const int path = mpegts_mux_path_tuned(mm);
+
+  return path == MM_PATH_FIXED ? SUBSCRIPTION_PATH_FIXED :
+         path == MM_PATH_ROTOR ? SUBSCRIPTION_PATH_ROTOR : 0;
 }
 
 /* (the muxes of its network: a mux is in the network of the mux it is in) */
@@ -764,7 +876,8 @@ mpegts_mux_class_scan_state_set ( void *o, const void *p )
     if (mm->mm_scan_state == MM_SCAN_STATE_IDLE)
       return 0;
 
-    /* Update */
+    /* Update (a scan stopped for good: no ways of it either) */
+    mm->mm_scan_paths = 0;
     mpegts_network_scan_mux_cancel(mm, 0);
 
   /* Invalid */
@@ -772,6 +885,26 @@ mpegts_mux_class_scan_state_set ( void *o, const void *p )
   }
 
   return 1;
+}
+
+/* a user scan through the ways given (a scan that runs takes them on after
+ * it, mpegts_network_scan_mux_done0) */
+void
+mpegts_mux_scan_paths ( mpegts_mux_t *mm, int paths )
+{
+  if (!mm->mm_is_enabled(mm))
+    return;
+  /* (a sub-mux has no ways of its own: they are its transponder's, it is
+   * scanned through the way that is tuned through - an input stream a
+   * tuner picks itself takes them from the scan of its transponder,
+   * mpegts_submux_scan_streams) */
+  if (mpegts_mux_is_submux(mm))
+    paths = 0;
+  if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE)
+    mm->mm_scan_paths |= paths;
+  else
+    mm->mm_scan_paths = paths;
+  mpegts_network_scan_queue_add(mm, SUBSCRIPTION_PRIO_SCAN_USER, SUBSCRIPTION_USERSCAN, 0);
 }
 
 static htsmsg_t *
@@ -1141,7 +1274,7 @@ const idclass_t mpegts_mux_class =
       .name     = N_("Scan result"),
       .desc     = N_("The outcome of the last scan performed."),
       .off      = offsetof(mpegts_mux_t, mm_scan_result),
-      .opts     = PO_RDONLY | PO_SORTKEY | PO_DOC_NLIST,
+      .opts     = PO_STATE | PO_RDONLY | PO_SORTKEY | PO_DOC_NLIST,
       .list     = mpegts_mux_class_scan_result_enum,
     },
     {
@@ -1244,7 +1377,7 @@ const idclass_t mpegts_mux_class =
       .name     = N_("First scan"),
       .desc     = N_("When the mux was successfully scanned for the first time."),
       .off      = offsetof(mpegts_mux_t, mm_scan_first),
-      .opts     = PO_ADVANCED | PO_RDONLY,
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
     },
     {
       .type     = PT_TIME,
@@ -1252,7 +1385,7 @@ const idclass_t mpegts_mux_class =
       .name     = N_("Last scan"),
       .desc     = N_("When the mux was successfully scanned."),
       .off      = offsetof(mpegts_mux_t, mm_scan_last_seen),
-      .opts     = PO_ADVANCED | PO_RDONLY,
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
     },
     {
       .type     = PT_TIME,
@@ -1261,7 +1394,7 @@ const idclass_t mpegts_mux_class =
       .desc     = N_("When a scan of the mux last ran to its end, "
                      "with whatever result."),
       .off      = offsetof(mpegts_mux_t, mm_scan_tried),
-      .opts     = PO_ADVANCED | PO_RDONLY,
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
     },
     {
       .type     = PT_INT,
@@ -1272,7 +1405,7 @@ const idclass_t mpegts_mux_class =
                      "last scan ran. None for a mux nothing receives by "
                      "itself."),
       .off      = offsetof(mpegts_mux_t, mm_scan_lock),
-      .opts     = PO_ADVANCED | PO_RDONLY | PO_DOC_NLIST,
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY | PO_DOC_NLIST,
       .list     = mpegts_mux_class_scan_lock_enum,
     },
     {
@@ -1282,7 +1415,7 @@ const idclass_t mpegts_mux_class =
       .desc     = N_("The mean signal strength while the last scan ran, "
                      "in the unit its scale tells."),
       .off      = offsetof(mpegts_mux_t, mm_scan_signal),
-      .opts     = PO_ADVANCED | PO_RDONLY,
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
     },
     {
       .type     = PT_INT,
@@ -1291,7 +1424,7 @@ const idclass_t mpegts_mux_class =
       .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
                      "of a dBm."),
       .off      = offsetof(mpegts_mux_t, mm_scan_signal_scale),
-      .opts     = PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN | PO_RDONLY,
     },
     {
       .type     = PT_INT,
@@ -1301,7 +1434,7 @@ const idclass_t mpegts_mux_class =
                      "ran and the signal was locked on, in the unit its "
                      "scale tells."),
       .off      = offsetof(mpegts_mux_t, mm_scan_snr),
-      .opts     = PO_ADVANCED | PO_RDONLY,
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
     },
     {
       .type     = PT_INT,
@@ -1310,7 +1443,79 @@ const idclass_t mpegts_mux_class =
       .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
                      "of a dB."),
       .off      = offsetof(mpegts_mux_t, mm_scan_snr_scale),
-      .opts     = PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "path_fixed",
+      .name     = N_("Scan result (fixed dish)"),
+      .desc     = N_("The result of the last scan through the fixed dish, "
+                     "where the position has both ways."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_FIXED].result),
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY | PO_DOC_NLIST,
+      .list     = mpegts_mux_class_scan_result_enum,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "path_fixed_snr",
+      .name     = N_("SNR (fixed dish)"),
+      .desc     = N_("The mean signal to noise ratio of the last scan "
+                     "through the fixed dish, as \"SNR at scan\"."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_FIXED].snr),
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "path_fixed_snr_scale",
+      .name     = N_("Scale of the SNR (fixed dish)"),
+      .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
+                     "of a dB."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_FIXED].snr_scale),
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+    },
+    {
+      .type     = PT_TIME,
+      .id       = "path_fixed_tried",
+      .name     = N_("Last scan (fixed dish)"),
+      .desc     = N_("When the last scan through the fixed dish ran to its end."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_FIXED].tried),
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "path_rotor",
+      .name     = N_("Scan result (rotor)"),
+      .desc     = N_("The result of the last scan through the dish a rotor turns, "
+                     "where the position has both ways."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_ROTOR].result),
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY | PO_DOC_NLIST,
+      .list     = mpegts_mux_class_scan_result_enum,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "path_rotor_snr",
+      .name     = N_("SNR (rotor)"),
+      .desc     = N_("The mean signal to noise ratio of the last scan "
+                     "through the dish a rotor turns, as \"SNR at scan\"."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_ROTOR].snr),
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
+    },
+    {
+      .type     = PT_INT,
+      .id       = "path_rotor_snr_scale",
+      .name     = N_("Scale of the SNR (rotor)"),
+      .desc     = N_("0 none, 1 relative (0...65535), 2 in thousandths "
+                     "of a dB."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_ROTOR].snr_scale),
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN | PO_RDONLY,
+    },
+    {
+      .type     = PT_TIME,
+      .id       = "path_rotor_tried",
+      .name     = N_("Last scan (rotor)"),
+      .desc     = N_("When the last scan through the dish a rotor turns ran to its end."),
+      .off      = offsetof(mpegts_mux_t, mm_path[MM_PATH_ROTOR].tried),
+      .opts     = PO_STATE | PO_ADVANCED | PO_RDONLY,
     },
     {}
   }
@@ -2075,6 +2280,10 @@ mpegts_mux_create0
     mm->mm_in_load = 1;
     idnode_load(&mm->mm_id, conf);
     mm->mm_in_load = 0;
+    /* (only what a tuner receives itself comes through a way: older ones
+     * hold a copy of those of the transponder) */
+    if (mpegts_mux_is_submux(mm) && mpegts_submux_isi(mm) < 0)
+      memset(mm->mm_path, 0, sizeof(mm->mm_path));
     if (mm->mm_sub_key_left)    /* (whatever order the fields load in) */
       mm->mm_enabled = MM_DISABLE;
     /* what the stages found in it at the last probe (saved by

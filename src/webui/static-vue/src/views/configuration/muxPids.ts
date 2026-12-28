@@ -36,6 +36,9 @@ export interface PidLive extends TsContent {
   running?: boolean
   /* the input it runs on */
   tuner?: string
+  /* the way a satellite mux is tuned through now ('fixed' dish or 'rotor'),
+   * so a capture of the view can take the same way and turn no dish */
+  way?: 'fixed' | 'rotor'
   /* why it does not run (it tries again), or why there is no view */
   error?: string
   /* it does not run, and a tuner would take the mux by turning a dish: the
@@ -757,10 +760,17 @@ const RAW_TABLE_PIDS = [0x00, 0x01, 0x10, 0x11, 0x12, 0x14]
  * the services - the stream takes every PID of the service, also one that
  * has carried no packet since the view started (the rows of the tree are
  * only the PIDs that have) */
+/* the "&path=…" of a capture that takes a given way, '' for none: so it
+ * joins the tune of the live view and turns no dish */
+export function wayArg(way?: string): string {
+  return way === 'fixed' || way === 'rotor' ? `&path=${way}` : ''
+}
+
 export function rawServicePath(
   uuid: string,
   g: TreeGroup,
-  services: Record<string, PidUse[]> = {}
+  services: Record<string, PidUse[]> = {},
+  way?: string
 ): string | null {
   if (g.type !== 'service' || g.sid === undefined || !g.known) return null
   const named = Object.entries(services)
@@ -771,10 +781,10 @@ export function rawServicePath(
   ].filter((pid) => Number.isInteger(pid) && pid >= 0 && pid < NULL_PID)
   pids.sort((a, b) => a - b)
   const title = encodeURIComponent(`${g.name || `SID ${g.sid}`} (raw)`)
-  return `stream/mux/${uuid}?pids=${pids.join(',')}&program=${g.sid}&title=${title}`
+  return `stream/mux/${uuid}?pids=${pids.join(',')}&program=${g.sid}&title=${title}${wayArg(way)}`
 }
 
 /* ... and of one PID alone, as it comes */
-export function rawPidPath(uuid: string, pid: number): string {
-  return `stream/mux/${uuid}?pids=${pid}&title=${encodeURIComponent(`PID ${pid}`)}`
+export function rawPidPath(uuid: string, pid: number, way?: string): string {
+  return `stream/mux/${uuid}?pids=${pid}&title=${encodeURIComponent(`PID ${pid}`)}${wayArg(way)}`
 }

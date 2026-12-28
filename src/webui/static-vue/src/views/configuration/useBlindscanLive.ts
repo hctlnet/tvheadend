@@ -13,7 +13,7 @@
  * a stop and is answered after it has started a run nobody looks at: that
  * run is stopped then, not before (the stop could get there first).
  */
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 import { apiCall } from '@/api/client'
 import { cometClient } from '@/api/comet'
 import { apiErrorMessage } from '@/utils/apiErrorMessage'
@@ -30,6 +30,8 @@ export interface LiveWindow {
 interface LiveAnswer {
   started?: boolean
   run?: number
+  /* the way its tuner has to the position */
+  path?: 'fixed' | 'rotor'
   error?: string
   /* not started: the one before was stopped and has not ended yet */
   ending?: boolean
@@ -56,6 +58,8 @@ export function sweepFits(msg: LiveSweep, w: LiveWindow): boolean {
 
 export function useBlindscanLive(o: {
   networkUuid: string
+  /* the way to the position: '' any */
+  path: () => '' | 'fixed' | 'rotor'
   window: () => LiveWindow
   /* a window that can be asked for */
   valid: () => boolean
@@ -71,6 +75,8 @@ export function useBlindscanLive(o: {
   const failed = ref(false)
   /* why the second tuner did not go, '' none */
   const lockError = ref('')
+  /* the way the run takes, undefined before the first one */
+  const path = shallowRef<'fixed' | 'rotor' | undefined>()
   let run: number | undefined
   let pingTimer: number | undefined
   let windowTimer: number | undefined
@@ -86,6 +92,7 @@ export function useBlindscanLive(o: {
       freq: Math.round(w.centerMhz * 1000),
       span: Math.round(w.spanMhz * 1000),
       pol: w.pol,
+      path: o.path() || undefined,
       ...extra,
     })
   }
@@ -121,6 +128,7 @@ export function useBlindscanLive(o: {
       return false
     }
     run = r.run
+    path.value = r.path
     return true
   }
 
@@ -240,6 +248,7 @@ export function useBlindscanLive(o: {
     status,
     failed,
     lockError,
+    path,
     start,
     stop,
     windowChanged,

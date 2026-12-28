@@ -442,6 +442,18 @@ typedef enum mpegts_mux_scan_result
 #define MM_SCAN_CHECK_OK(mm) \
   ((mm)->mm_scan_result == MM_SCAN_OK || (mm)->mm_scan_result == MM_SCAN_PARTIAL)
 
+/* The way a satellite mux is received: through a fixed dish, or through a
+ * dish a rotor turns. A position that both reach has one network, in the
+ * satconf element of each way; the fixed one goes first. NONE: an input
+ * that tells no way (not a satellite, no satconf element for the mux). */
+typedef enum mpegts_path
+{
+  MM_PATH_NONE,
+  MM_PATH_FIXED,
+  MM_PATH_ROTOR,
+} mpegts_path_t;
+#define MM_PATHS 3
+
 enum mpegts_mux_enable
 {
   MM_IGNORE  = -1,
@@ -538,13 +550,33 @@ struct mpegts_mux
     int64_t snr_sum;
     int     snr_n;
     int     snr_scale;
+    int     path;       ///< the way the scan receives it (MM_PATH_*)
   } mm_scan_rx;
+
+  /* How the mux was received through each way the last scan through that
+   * way (MM_PATH_FIXED, MM_PATH_ROTOR): its result, its SNR (as
+   * mm_scan_snr), when */
+  struct {
+    mpegts_mux_scan_result_t result;
+    int                      snr;
+    int                      snr_scale;
+    time_t                   tried;
+  } mm_path[MM_PATHS];
+  /* mono: when a tune through each way last did not lock in its grace time
+   * (0 never; not saved) */
+  int64_t                  mm_path_nolock[MM_PATHS];
+  /* the way the running tune takes (MM_PATH_*, NONE while none runs): one
+   * satconf with an element of each way for the network (a DiSEqC switch
+   * with the fixed dish on one port and the rotor on another) tunes
+   * through the element of that way */
+  int                      mm_path_tune;
 
   mpegts_mux_scan_result_t mm_scan_result;  ///< Result of last scan
   int                      mm_scan_weight;  ///< Scan priority
   int64_t                  mm_scan_queued;  ///< mono: when it entered a scan queue
   int64_t                  mm_scan_ended;   ///< mono: when a scan of it ran to its end last
   int                      mm_scan_flags;   ///< Subscription flags
+  int                      mm_scan_paths;   ///< the ways a user scan still goes through (1 << MM_PATH_*), 0 any
   int                      mm_scan_init;    ///< Flag to timeout handler
   mtimer_t                 mm_scan_timeout; ///< Timer to handle timeout
   TAILQ_ENTRY(mpegts_mux)  mm_scan_link;    ///< Link to Queue
@@ -876,6 +908,14 @@ struct mpegts_mux_instance
   int             mmi_tune_failed;
 
   void           *mmi_submux;   /* running on the sub-mux input */
+
+  volatile int    mmi_es_packets; /* packets of streams (no tables) that were
+                                   * checked for continuity; it wraps */
+  /* its counters as the quality of the data was measured last (global_lock,
+   * 0: not at this start) */
+  int             mmi_q_seen;
+  uint32_t        mmi_q_errors;
+  uint32_t        mmi_q_packets;
 };
 
 struct mpegts_mux_sub
@@ -979,6 +1019,13 @@ struct mpegts_input
   void (*mi_display_name)   (mpegts_input_t*, char *buf, size_t len);
   int  (*mi_get_weight)     (mpegts_input_t*, mpegts_mux_t *mm, int flags, int weight);
   int  (*mi_get_priority)   (mpegts_input_t*, mpegts_mux_t *mm, int flags);
+  /* optional: the way the input receives the mux (MM_PATH_*) */
+  int  (*mi_get_path)       (mpegts_input_t*, mpegts_mux_t *mm);
+  /* optional: whether a subscription of the weight joins the tune of the
+   * mux the input runs. 0: it would rather take the instance chosen for
+   * it - the way of that tune failed for it; < 0: it must not join - it
+   * asks for another way than that of the tune (mpegts_mux_instance_start) */
+  int  (*mi_join_ok)        (mpegts_input_t*, mpegts_mux_t *mm, int flags, int weight);
   int  (*mi_get_grace)      (mpegts_input_t*, mpegts_mux_t *mm);
   /* optional: the seconds a scan still needs for its tables once the
    * input has a lock (no time to search for the carrier any more) */
@@ -1108,6 +1155,10 @@ void mpegts_network_delete ( mpegts_network_t *mn, int delconf );
 int mpegts_network_set_nid          ( mpegts_network_t *mn, uint16_t nid );
 int mpegts_network_set_network_name ( mpegts_network_t *mn, const char *name );
 void mpegts_network_scan ( mpegts_network_t *mn );
+/* a user scan of the muxes through the ways given (1 << MM_PATH_*: one, or
+ * both - the fixed dish first), 0 any */
+void mpegts_network_scan_paths ( mpegts_network_t *mn, int paths );
+void mpegts_mux_scan_paths ( mpegts_mux_t *mm, int paths );
 void mpegts_network_get_type_str( mpegts_network_t *mn, char *buf, size_t buflen );
 
 void mpegts_network_bouquet_trigger0(mpegts_network_t *mn, int timeout);
@@ -1196,9 +1247,18 @@ mpegts_service_t *mpegts_mux_find_service(mpegts_mux_t *ms, uint16_t sid);
 void mpegts_mux_instance_delete ( tvh_input_instance_t *tii );
 
 int mpegts_mux_instance_start
-  ( mpegts_mux_instance_t **mmiptr, service_t *t, int weight );
+  ( mpegts_mux_instance_t **mmiptr, service_t *t, int weight, int flags );
 
 int mpegts_mux_instance_weight ( mpegts_mux_instance_t *mmi );
+/* whether the tune of mm (a sub-mux: of the transponder it runs on) ends
+ * for a subscription of this weight that takes another way: background
+ * work alone holds it, and it weighs less */
+int mpegts_mux_tune_lighter ( mpegts_mux_t *mm, int weight );
+
+/* the tune of the mux ends, and that of the sub-muxes in it: its clients
+ * look for a tuner anew without a stop told to them, background work stops
+ * (global_lock) */
+void mpegts_mux_restart ( mpegts_mux_t *mm );
 
 int mpegts_mux_set_network_name ( mpegts_mux_t *mm, const char *name );
 int mpegts_mux_set_tsid ( mpegts_mux_t *mm, uint32_t tsid, int force );
@@ -1235,6 +1295,8 @@ void mpegts_mux_scan_check_now ( mpegts_mux_t *mm );
 void mpegts_mux_scan_signal
   ( mpegts_mux_t *mm, int lock, int signal, int signal_scale, int snr, int snr_scale );
 /* the scan is over: the means of what was told */
+void mpegts_mux_scan_path_result ( mpegts_mux_t *mm, int result );
+void mpegts_network_scan_next_way ( mpegts_mux_t *mm );
 void mpegts_mux_scan_signal_done ( mpegts_mux_t *mm );
 
 void mpegts_mux_bouquet_rescan ( const char *src, const char *extra );
@@ -1484,6 +1546,13 @@ mpegts_mux_t *mpegts_submux_create
 /* the mux mm_sub_parent names (that of a sub-mux, the window of a carrier
  * of a radio), NULL: none, or it is mm itself */
 mpegts_mux_t *mpegts_submux_parent ( const mpegts_mux_t *mm );
+/* the way a mux is tuned through now - a sub-mux: its transponder
+ * (MM_PATH_FIXED, MM_PATH_ROTOR); MM_PATH_NONE: not tuned, or by an input
+ * that tells no way. And the same as the flag of a subscription that keeps
+ * to that way (SUBSCRIPTION_PATH_*, 0 for none): it joins the tune that
+ * runs, and no dish is turned for it */
+int mpegts_mux_path_tuned ( mpegts_mux_t *mm );
+int mpegts_mux_path_tuned_flags ( mpegts_mux_t *mm );
 /* the way down: the muxes that name parent so - the one after prev, the
  * first for NULL (a mux is no child of itself). Who wants only some of
  * them (with a chain, running, not being deleted) tests that itself; who

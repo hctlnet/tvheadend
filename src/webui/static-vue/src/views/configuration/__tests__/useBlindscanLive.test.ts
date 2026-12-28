@@ -37,7 +37,7 @@ function server(o: { hold?: boolean; live?: (n: number) => unknown } = {}) {
   answers = []
   stubs.apiMock.mockImplementation((ep: string) => {
     if (ep !== LIVE) return Promise.resolve({})
-    const r = o.live?.(calls(LIVE).length) ?? { started: true, run: run || ++run }
+    const r = o.live?.(calls(LIVE).length) ?? { started: true, run: run || ++run, path: 'fixed' }
     if (!o.hold) return Promise.resolve(r)
     return new Promise((resolve) => answers.push(() => resolve(r)))
   })
@@ -50,6 +50,7 @@ async function open(props: Record<string, unknown> = {}) {
       freqMhz: 11494,
       pol: 'H' as Pol,
       srHz: 4000000,
+      path: '' as const,
       references: null,
       ...props,
     },
@@ -216,11 +217,12 @@ describe('BlindscanLive, its course', () => {
 
 describe('BlindscanLive, its readings', () => {
   const best = (w: VueWrapper) => /best ([-\d.]+|–)/.exec(w.text())?.[1]
-  const floorOf = (level: number): BlindscanPol => ({
+  const floorOf = (level: number, path?: 'fixed' | 'rotor'): BlindscanPol => ({
     freq: [11484000, 11504000],
     level: [level, level],
     floor_freq: [11484000, 11504000],
     floor: [level, level],
+    path,
   })
 
   it('a sweep of the polarisation before is not of this window', async () => {
@@ -298,6 +300,17 @@ describe('BlindscanLive, its readings', () => {
     sweep({ pol: 'V' })
     await flushPromises()
     expect(best(w)).toBe('20.0')
+    w.unmount()
+  })
+
+  it('... and of the way of the live view only', async () => {
+    server({ live: () => ({ started: true, run: 1, path: 'rotor' }) })
+    const w = await open({ references: { H: floorOf(-200, 'fixed') } })
+    await click(w, 'Start')
+    sweep()
+    await flushPromises()
+    expect(best(w)).toBe('15.0')
+    expect(w.text()).toContain('floor: 10 % of the window')
     w.unmount()
   })
 })

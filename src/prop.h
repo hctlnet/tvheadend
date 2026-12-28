@@ -69,6 +69,7 @@ typedef enum {
 #define PO_DOC_NLIST (1<<20) // Do not show list in doc
 #define PO_TRIM      (1<<21) // Trim whitespaces (left & right) on load
 #define PO_LISTONLY  (1<<22) // Only values from the enum list are valid (no free-text entry)
+#define PO_STATE     (1<<23) // Measured or found, no setting: not for an object made as a copy
 
 /*
  * min/max/step helpers

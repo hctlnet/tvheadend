@@ -190,6 +190,26 @@ mpegts_network_class_notify_bouquet( void *in, const char *lang )
 CLASS_DOC(mpegts_network)
 PROP_DOC(network_discovery)
 
+/* the network is called anew: its muxes and their services, named after
+ * it, are too (not only after a restart) */
+static void
+mpegts_network_class_notify_name ( void *p, const char *lang )
+{
+  mpegts_network_t *mn = p;
+  mpegts_mux_t *mm;
+  mpegts_service_t *s;
+
+  idnode_notify_title_changed_lang(p, lang);
+  LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link) {
+    mpegts_mux_update_nice_name(mm);
+    LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
+      tvh_mutex_lock(&s->s_stream_mutex);
+      service_make_nicename((service_t *)s);
+      tvh_mutex_unlock(&s->s_stream_mutex);
+    }
+  }
+}
+
 const idclass_t mpegts_network_class =
 {
   .ic_class      = "mpegts_network",
@@ -214,7 +234,7 @@ const idclass_t mpegts_network_class =
       .name     = N_("Network name"),
       .desc     = N_("Name of the network."),
       .off      = offsetof(mpegts_network_t, mn_network_name),
-      .notify   = idnode_notify_title_changed_lang,
+      .notify   = mpegts_network_class_notify_name,
     },
     {
       .type     = PT_STR,
@@ -507,6 +527,14 @@ mpegts_network_scan ( mpegts_network_t *mn )
   mpegts_mux_t *mm;
   LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link)
     mpegts_mux_scan_state_set(mm, MM_SCAN_STATE_PEND);
+}
+
+void
+mpegts_network_scan_paths ( mpegts_network_t *mn, int paths )
+{
+  mpegts_mux_t *mm;
+  LIST_FOREACH(mm, &mn->mn_muxes, mm_network_link)
+    mpegts_mux_scan_paths(mm, paths);
 }
 
 static void

@@ -21,9 +21,13 @@
 #include "input.h"
 #include "mpegts_dvb.h"
 #include "dvb_modcod.h"
+#if ENABLE_LINUXDVB
+#include "linuxdvb.h"
+#endif
 #include "queue.h"
 #include "settings.h"
 #include "notify.h"
+#include "config.h"
 
 #include <sys/types.h>
 #include <sys/ioctl.h>
@@ -548,39 +552,6 @@ dvb_mux_modcods_expire ( dvb_mux_t *lm, time_t now )
   return gone;
 }
 
-/* the carrier of the mux is another one than its MODCODs were seen on (its
- * tuning was edited, a NIT moved it): they go */
-static void
-dvb_mux_modcods_carrier ( dvb_mux_t *lm )
-{
-  const struct dvb_mux_carrier was = lm->lm_modcods_carrier, now = {
-    .freq = lm->lm_tuning.dmc_fe_freq,
-    .sr   = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate,
-    .pol  = lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
-    .pos  = lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos
-  };
-  const uint32_t sr = MIN(was.sr, now.sr);
-
-  lm->lm_modcods_carrier = now;
-  /* (circular: the NIT's L and the H of a blindscan are one side) */
-  if (was.freq == 0 ||
-      (was.pos == now.pos &&
-       (was.pol == now.pol || dvb_polarisation_same_side(was.pol, now.pol)) &&
-       deltaU32(was.freq, now.freq) <= dvb_carrier_tolerance(sr, 250) &&
-       deltaU32(was.sr, now.sr) <= sr / 10))
-    return;
-  if (lm->lm_nmodcods)
-    tvhdebug(LS_MPEGTS, "%s - tuned to another carrier, the MODCODs seen on the old one go",
-             lm->mm_nicename);
-  lm->lm_nmodcods = 0;
-}
-
-static void
-dvb_mux_dvbs_class_changed ( idnode_t *in )
-{
-  dvb_mux_modcods_carrier((dvb_mux_t *)in);
-}
-
 void
 dvb_mux_modcods_seen
   ( mpegts_mux_t *mm, const uint8_t *codes, const uint16_t *fracs, int n, int list )
@@ -596,7 +567,6 @@ dvb_mux_modcods_seen
   if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
     return;
   lm = (dvb_mux_t *)mm;
-  dvb_mux_modcods_carrier(lm);
   save = dvb_mux_modcods_expire(lm, now);
   /* the tuner's list tells an ACM/VCM carrier: what was taken for one of
    * constant coding goes; such a carrier is not taken for one of constant
@@ -804,6 +774,436 @@ dvb_mux_dvbs_class_cn_need_get ( void *o )
 
   need = n == INT_MIN ? 0 : n / 100.0;
   return &need;
+}
+
+/* ---- the carrier the values of the ways are of (lm_way_carrier) ---- */
+
+static struct dvb_mux_carrier
+dvb_mux_carrier ( const dvb_mux_t *lm )
+{
+  return (struct dvb_mux_carrier){
+    .freq = lm->lm_tuning.dmc_fe_freq,
+    .sr   = lm->lm_tuning.u.dmc_fe_qpsk.symbol_rate,
+    .pol  = lm->lm_tuning.u.dmc_fe_qpsk.polarisation,
+    .pos  = lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos
+  };
+}
+
+void
+dvb_mux_ways_check ( mpegts_mux_t *mm )
+{
+  struct dvb_mux_carrier was, now;
+  dvb_mux_t *lm;
+  uint32_t sr;
+
+  if (!idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return;
+  lm = (dvb_mux_t *)mm;
+  /* (a blind tune moved the mux and has not locked: the values stay those
+   * of the carrier the mux had, because it returns to that carrier when the
+   * blind tune finds nothing) */
+  if (dvb_mux_blind_moved(lm))
+    return;
+  was = lm->lm_way_carrier;
+  now = dvb_mux_carrier(lm);
+  lm->lm_way_carrier = now;
+  sr = MIN(was.sr, now.sr);
+  /* (circular: the NIT's L and the H of a blindscan are one side) */
+  if (was.freq == 0 ||
+      (was.pos == now.pos &&
+       (was.pol == now.pol || dvb_polarisation_same_side(was.pol, now.pol)) &&
+       deltaU32(was.freq, now.freq) <= dvb_carrier_tolerance(sr, 250) &&
+       deltaU32(was.sr, now.sr) <= sr / 10))
+    return;
+  tvhdebug(LS_MPEGTS, "%s - tuned to another carrier, what was measured through its ways goes",
+           mm->mm_nicename);
+  memset(mm->mm_path, 0, sizeof(mm->mm_path));
+  memset(mm->mm_path_nolock, 0, sizeof(mm->mm_path_nolock));
+  memset(lm->lm_cn, 0, sizeof(lm->lm_cn));
+  memset(lm->lm_q, 0, sizeof(lm->lm_q));
+  lm->lm_nmodcods = 0;
+}
+
+static void
+dvb_mux_dvbs_class_changed ( idnode_t *in )
+{
+  dvb_mux_ways_check((mpegts_mux_t *)in);
+}
+
+/* ---- the C/N measured through each way (lm_cn) ---- */
+
+/* a mean of so many samples at least: the tuner looks every 1-2 s (the
+ * status period, a look skipped now and then), from 1 s after the carrier
+ * was found - a scan through a good way stays some 6 s after the lock
+ * (seen: 2-3 samples) */
+#define DVB_MUX_CN_MIN_SAMPLES 2
+
+void
+dvb_mux_cn_seen ( mpegts_mux_t *mm, int path, int cn, int fec, int n )
+{
+  struct dvb_mux_cn *c;
+  dvb_mux_t *lm;
+  time_t now = gclk();
+  int save = 0;
+
+  if (path <= MM_PATH_NONE || path >= MM_PATHS ||
+      (fec != DVB_MUX_CN_NOCARRIER && fec != DVB_MUX_CN_NOLOCK && n < DVB_MUX_CN_MIN_SAMPLES))
+    return;
+  /* (a sub-mux: the carrier is that of its transponder) */
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return;
+  lm = (dvb_mux_t *)mm;
+  dvb_mux_ways_check(mm);
+  c = &lm->lm_cn[path];
+  if (fec == DVB_MUX_CN_NOCARRIER || fec == DVB_MUX_CN_NOLOCK) {
+    if (c->last_fec != fec)
+      save = 1;
+    c->last = 0;
+    c->last_fec = fec;
+    c->last_t = now;
+    goto end;
+  }
+  /* written when it changed by 0.2 dB, the FEC locked or not, else now and
+   * then (the time keeps up) */
+  if (c->last_t == 0 || abs(c->last - cn) >= 20 || c->last_fec != fec)
+    save = 1;
+  c->last = cn;
+  c->last_fec = fec;
+  c->last_t = now;
+  /* the best of the last days (an older one goes: a dish moved since, the
+   * weather of then) */
+  if (c->best_t == 0 || now - c->best_t > DVB_MUX_MODCOD_KEEP || cn > c->best) {
+    if (c->best_t == 0 || abs(c->best - cn) >= 20)
+      save = 1;
+    c->best = cn;
+    c->best_t = now;
+  }
+end:
+  if (save || now - lm->lm_cn_saved >= 6 * 3600) {
+    lm->lm_cn_saved = now;
+    idnode_changed(&mm->mm_id);
+  }
+}
+
+/* saved: "<last>:<fec 0|1>:<time>:<best>:<time>", 0.01 dB; "" none */
+static const void *
+dvb_mux_cn_saved_get ( const dvb_mux_t *lm, int path )
+{
+  const struct dvb_mux_cn *c = &lm->lm_cn[path];
+
+  if (c->last_t == 0)
+    prop_sbuf[0] = '\0';
+  else
+    snprintf(prop_sbuf, PROP_SBUF_LEN, "%d:%d:%"PRId64":%d:%"PRId64, c->last, c->last_fec,
+             (int64_t)c->last_t, c->best, (int64_t)c->best_t);
+  return &prop_sbuf_ptr;
+}
+
+static int
+dvb_mux_cn_saved_set ( dvb_mux_t *lm, int path, const char *s )
+{
+  struct dvb_mux_cn *c = &lm->lm_cn[path];
+  int last, fec, best;
+  int64_t lt, bt;
+
+  memset(c, 0, sizeof(*c));
+  if (s && sscanf(s, "%d:%d:%"SCNd64":%d:%"SCNd64, &last, &fec, &lt, &best, &bt) == 5) {
+    c->last = last;
+    c->last_fec = fec >= 0 && fec <= DVB_MUX_CN_NOLOCK ? fec : DVB_MUX_CN_NOFEC;
+    c->last_t = lt;
+    c->best = best;
+    c->best_t = bt;
+  }
+  return 1;
+}
+
+/* a bad verdict holds: none so old that the reception may be another by now
+ * (no client took the way since, nothing measured it) */
+static int
+dvb_mux_q_is_bad ( const struct dvb_mux_q *q )
+{
+  return q->verdict == DVB_MUX_Q_BAD && gclk() - q->t < DVB_MUX_Q_BAD_AGE;
+}
+
+static const void *
+dvb_mux_dvbs_class_cn_fixed_saved_get ( void *o )
+  { return dvb_mux_cn_saved_get(o, MM_PATH_FIXED); }
+static int
+dvb_mux_dvbs_class_cn_fixed_saved_set ( void *o, const void *v )
+  { return dvb_mux_cn_saved_set(o, MM_PATH_FIXED, v); }
+static const void *
+dvb_mux_dvbs_class_cn_rotor_saved_get ( void *o )
+  { return dvb_mux_cn_saved_get(o, MM_PATH_ROTOR); }
+static int
+dvb_mux_dvbs_class_cn_rotor_saved_set ( void *o, const void *v )
+  { return dvb_mux_cn_saved_set(o, MM_PATH_ROTOR, v); }
+
+/* for the scan result of the web interface: the C/N of each way the
+ * network of the mux is received through (its satconf elements) -
+ * "<way>:<state>[:<0.01 dB>]" each, way f (the fixed dish) or r (the
+ * rotor), state l (the FEC locked), n (it did not), c (no carrier), u (a
+ * carrier, the demodulator did not lock on it) or -
+ * (none measured); "" no way (no satconf has the network) */
+static const void *
+dvb_mux_dvbs_class_cn_scan_get ( void *o )
+{
+  const dvb_mux_t *lm = o;
+  const struct dvb_mux_cn *c;
+  size_t l = 0;
+  int paths = 0, p;
+
+#if ENABLE_LINUXDVB
+  paths = linuxdvb_path_of_network(lm->mm_network);
+#endif
+  prop_sbuf[0] = '\0';
+  for (p = MM_PATH_FIXED; p < MM_PATHS; p++) {
+    if (!(paths & (1 << p)))
+      continue;
+    c = &lm->lm_cn[p];
+    tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%c:", l ? " " : "", p == MM_PATH_ROTOR ? 'r' : 'f');
+    if (c->last_t == 0)
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "-");
+    else if (c->last_fec == DVB_MUX_CN_NOCARRIER)
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "c");
+    else if (c->last_fec == DVB_MUX_CN_NOLOCK)
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "u");
+    else
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%c:%d", c->last_fec == DVB_MUX_CN_FEC ? 'l' : 'n', c->last);
+    /* (":b": the data through the way are bad - after a field of the
+     * value, empty without one) */
+    if (dvb_mux_q_is_bad(&lm->lm_q[p]))
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s:b",
+                   c->last_t && c->last_fec != DVB_MUX_CN_NOCARRIER &&
+                   c->last_fec != DVB_MUX_CN_NOLOCK ? "" : ":");
+  }
+  return &prop_sbuf_ptr;
+}
+
+/* both ways in words: "fixed dish 7.2 dB, no FEC lock (15.12. 10:36), best
+ * 7.9 dB (14.12.); rotor 12.2 dB (15.12. 10:51)" */
+static const void *
+dvb_mux_dvbs_class_cn_ways_get ( void *o )
+{
+  static const char *names[MM_PATHS] = { [MM_PATH_FIXED] = "fixed dish", [MM_PATH_ROTOR] = "rotor" };
+  const dvb_mux_t *lm = o;
+  const struct dvb_mux_cn *c;
+  char t1[24], t2[24];
+  struct tm tm;
+  size_t l = 0;
+  int p, first = 1;
+
+  prop_sbuf[0] = '\0';
+  for (p = MM_PATH_FIXED; p < MM_PATHS; p++) {
+    c = &lm->lm_cn[p];
+    if (c->last_t == 0 || names[p] == NULL)
+      continue;
+    t1[0] = t2[0] = '\0';
+    if (localtime_r(&c->last_t, &tm))
+      strftime(t1, sizeof(t1), "%d.%m. %H:%M", &tm);
+    if (localtime_r(&c->best_t, &tm))
+      strftime(t2, sizeof(t2), "%d.%m.", &tm);
+    if (c->last_fec == DVB_MUX_CN_NOCARRIER || c->last_fec == DVB_MUX_CN_NOLOCK)
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%s %s (%s)", first ? "" : "; ", names[p],
+                   c->last_fec == DVB_MUX_CN_NOLOCK ? "no lock" : "no carrier", t1);
+    else
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%s %.1f dB%s (%s)", first ? "" : "; ", names[p],
+                   c->last / 100.0, c->last_fec == DVB_MUX_CN_FEC ? "" : ", no FEC lock", t1);
+    if (c->best_t && c->best - (c->last_fec >= DVB_MUX_CN_NOCARRIER ? INT16_MIN : c->last) >= 10)
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, ", best %.1f dB (%s)", c->best / 100.0, t2);
+    first = 0;
+  }
+  return &prop_sbuf_ptr;
+}
+
+/* ---- the data through each way (lm_q) ---- */
+
+static const char *dvb_mux_q_way_names[MM_PATHS] = {
+  [MM_PATH_FIXED] = "fixed dish", [MM_PATH_ROTOR] = "rotor"
+};
+
+int
+dvb_mux_quality_seen ( mpegts_mux_t *mm, int path, const dvb_path_meter_t *m )
+{
+  struct dvb_mux_q *q;
+  dvb_mux_t *lm;
+  time_t now = gclk();
+  int verdict, was_bad, save = 0;
+
+  if (path <= MM_PATH_NONE || path >= MM_PATHS || m->n == 0)
+    return 0;
+  /* (a sub-mux: the data come through its transponder) */
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  if (mm == NULL || !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    return 0;
+  lm = (dvb_mux_t *)mm;
+  dvb_mux_ways_check(mm);
+  q = &lm->lm_q[path];
+  was_bad = dvb_mux_q_is_bad(q);
+  verdict = dvb_path_meter_verdict(m, config.path_bad_windows,
+                                   q->verdict == DVB_MUX_Q_BAD && !was_bad ? DVB_MUX_Q_UNKNOWN :
+                                                                             q->verdict, q->data);
+  if (verdict != q->verdict || (verdict == DVB_MUX_Q_BAD && !was_bad)) {
+    if (verdict == DVB_MUX_Q_BAD || was_bad)
+      tvhinfo(LS_MPEGTS, "%s - data through the %s: errors in %d of the last %d windows of %d s "
+              "(%u packets each) - %s",
+              mm->mm_nicename, dvb_mux_q_way_names[path], dvb_path_meter_bad(m->bits, m->n), m->n,
+              DVB_MUX_Q_WINDOW, dvb_path_meter_data(m),
+              verdict == DVB_MUX_Q_BAD ? "bad, clients take the other way" : "good again");
+    q->verdict = verdict;
+    q->verdict_t = now;
+    save = 1;
+  }
+  /* (of a bad one the most: what lifts it is measured by that) */
+  if (verdict != DVB_MUX_Q_BAD)
+    q->data = 0;
+  else if (!was_bad || dvb_path_meter_data(m) > q->data)
+    q->data = dvb_path_meter_data(m);
+  q->bits = m->bits;
+  q->n = m->n;
+  q->t = now;
+  if (save || now - lm->lm_q_saved >= 6 * 3600) {
+    lm->lm_q_saved = now;
+    idnode_changed(&mm->mm_id);
+  }
+  return verdict == DVB_MUX_Q_BAD && !was_bad;
+}
+
+int
+dvb_mux_path_bad_data ( const mpegts_mux_t *mm, int path )
+{
+  if (config.path_bad_windows <= 0 || path <= MM_PATH_NONE || path >= MM_PATHS)
+    return 0;
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  if (mm == NULL || !idnode_is_instance((idnode_t *)&mm->mm_id, &dvb_mux_dvbs_class))
+    return 0;
+  return dvb_mux_q_is_bad(&((const dvb_mux_t *)mm)->lm_q[path]);
+}
+
+int
+dvb_mux_path_cn_better ( const mpegts_mux_t *mm, int path, int other )
+{
+  const struct dvb_mux_cn *c, *c2;
+  const dvb_mux_t *lm;
+  int need;
+
+  if (path <= MM_PATH_NONE || path >= MM_PATHS || other <= MM_PATH_NONE || other >= MM_PATHS)
+    return 0;
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  if (mm == NULL || !idnode_is_instance((idnode_t *)&mm->mm_id, &dvb_mux_dvbs_class))
+    return 0;
+  lm = (const dvb_mux_t *)mm;
+  c = &lm->lm_cn[path];
+  c2 = &lm->lm_cn[other];
+  if (c->last_t == 0 || c->last_fec != DVB_MUX_CN_FEC || c2->last_t == 0 ||
+      c->last - c2->last < DVB_MUX_CN_BETTER)
+    return 0;
+  need = dvb_mux_cn_need(lm, NULL);
+  return need == INT_MIN || c2->last < need;
+}
+
+int
+dvb_mux_path_locked ( const mpegts_mux_t *mm, int path )
+{
+  const struct dvb_mux_cn *c;
+
+  if (path <= MM_PATH_NONE || path >= MM_PATHS)
+    return 0;
+  while (mm && mpegts_mux_is_submux(mm))
+    mm = mpegts_submux_parent(mm);
+  if (mm == NULL || !idnode_is_instance((idnode_t *)&mm->mm_id, &dvb_mux_dvbs_class))
+    return 0;
+  c = &((const dvb_mux_t *)mm)->lm_cn[path];
+  return c->last_t != 0 && c->last_fec == DVB_MUX_CN_FEC;
+}
+
+/* saved: "<verdict>:<windows with errors>:<windows>:<time>:<verdict time>:
+ * <packets per window of a bad verdict>" (the last one is newer); "" none */
+static const void *
+dvb_mux_q_saved_get ( const dvb_mux_t *lm, int path )
+{
+  const struct dvb_mux_q *q = &lm->lm_q[path];
+
+  if (q->t == 0)
+    prop_sbuf[0] = '\0';
+  else
+    snprintf(prop_sbuf, PROP_SBUF_LEN, "%d:%d:%d:%"PRId64":%"PRId64":%u", q->verdict, q->bits, q->n,
+             (int64_t)q->t, (int64_t)q->verdict_t, q->data);
+  return &prop_sbuf_ptr;
+}
+
+static int
+dvb_mux_q_saved_set ( dvb_mux_t *lm, int path, const char *s )
+{
+  struct dvb_mux_q *q = &lm->lm_q[path];
+  int verdict, bits, n;
+  int64_t t, vt;
+  uint32_t data = 0;
+
+  memset(q, 0, sizeof(*q));
+  if (s && sscanf(s, "%d:%d:%d:%"SCNd64":%"SCNd64":%u", &verdict, &bits, &n, &t, &vt, &data) >= 5) {
+    q->verdict = verdict >= DVB_MUX_Q_UNKNOWN && verdict <= DVB_MUX_Q_BAD ? verdict : DVB_MUX_Q_UNKNOWN;
+    q->bits = bits & ((1 << DVB_MUX_Q_WINDOWS) - 1);
+    q->n = MIN(MAX(n, 0), DVB_MUX_Q_WINDOWS);
+    q->t = t;
+    q->verdict_t = vt;
+    q->data = data;
+    /* (made of windows without a stream, as they counted once) */
+    if (q->verdict == DVB_MUX_Q_BAD && data == 0)
+      memset(q, 0, sizeof(*q));
+  }
+  return 1;
+}
+
+static const void *
+dvb_mux_dvbs_class_q_fixed_saved_get ( void *o )
+  { return dvb_mux_q_saved_get(o, MM_PATH_FIXED); }
+static int
+dvb_mux_dvbs_class_q_fixed_saved_set ( void *o, const void *v )
+  { return dvb_mux_q_saved_set(o, MM_PATH_FIXED, v); }
+static const void *
+dvb_mux_dvbs_class_q_rotor_saved_get ( void *o )
+  { return dvb_mux_q_saved_get(o, MM_PATH_ROTOR); }
+static int
+dvb_mux_dvbs_class_q_rotor_saved_set ( void *o, const void *v )
+  { return dvb_mux_q_saved_set(o, MM_PATH_ROTOR, v); }
+
+/* both ways in words: "fixed dish bad since 16.12. 09:10 (errors in 6 of 6
+ * windows, 16.12. 09:11); rotor good (0 of 6, 16.12. 08:22)" */
+static const void *
+dvb_mux_dvbs_class_q_ways_get ( void *o )
+{
+  static const char *verdicts[] = { "no verdict", "good", "bad" };
+  const dvb_mux_t *lm = o;
+  const struct dvb_mux_q *q;
+  char t1[24], t2[24];
+  struct tm tm;
+  size_t l = 0;
+  int p;
+
+  prop_sbuf[0] = '\0';
+  for (p = MM_PATH_FIXED; p < MM_PATHS; p++) {
+    q = &lm->lm_q[p];
+    if (q->t == 0 || dvb_mux_q_way_names[p] == NULL)
+      continue;
+    t1[0] = t2[0] = '\0';
+    if (localtime_r(&q->t, &tm))
+      strftime(t1, sizeof(t1), "%d.%m. %H:%M", &tm);
+    if (q->verdict_t && localtime_r(&q->verdict_t, &tm))
+      strftime(t2, sizeof(t2), "%d.%m. %H:%M", &tm);
+    tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, "%s%s %s", l ? "; " : "", dvb_mux_q_way_names[p],
+                 q->verdict == DVB_MUX_Q_BAD && !dvb_mux_q_is_bad(q) ? "bad, too long ago to count," :
+                 verdicts[q->verdict <= DVB_MUX_Q_BAD ? q->verdict : 0]);
+    if (q->verdict != DVB_MUX_Q_UNKNOWN && t2[0])
+      tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, " since %s", t2);
+    tvh_strlcatf(prop_sbuf, PROP_SBUF_LEN, l, " (errors in %d of %d windows, %s)",
+                 dvb_path_meter_bad(q->bits, q->n), q->n, t1);
+  }
+  return &prop_sbuf_ptr;
 }
 
 /* tuned for its BBFrames: what is shown and saved is what holds - not what
@@ -1020,13 +1420,88 @@ const idclass_t dvb_mux_dvbs_class =
     },
     {
       .type     = PT_STR,
+      .id       = "cn_ways",
+      .name     = N_("C/N per way"),
+      .desc     = N_("The C/N (Es/N0) the tuner measured through each way "
+                     "(the fixed dish, the rotor) at the last tune through "
+                     "it - any tune, the mean over it, also when the FEC did "
+                     "not lock -, when; and the best of a tune in the last "
+                     "30 days."),
+      .get      = dvb_mux_dvbs_class_cn_ways_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
+    },
+    {
+      .type     = PT_STR,
+      .id       = "cn_scan",
+      .name     = N_("C/N per way (short)"),
+      .desc     = N_("The C/N per way as the scan result shows it: "
+                     "\"<way>:<state>[:<0.01 dB>]\" for each way of the "
+                     "network, way f (fixed dish) or r (rotor), state l (FEC "
+                     "locked), n (not locked), c (no carrier), u (a carrier, "
+                     "no lock of the demodulator), - (none measured); "
+                     "\":b\" behind a way with bad data (after an empty "
+                     "value field where it has no value)."),
+      .get      = dvb_mux_dvbs_class_cn_scan_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE | PO_HIDDEN
+    },
+    {
+      .type     = PT_STR,
+      .id       = "q_ways",
+      .name     = N_("Data per way"),
+      .desc     = N_("The data errors through each way (the fixed dish, "
+                     "the rotor) at the last tune through it: in how many "
+                     "of its last windows of 10 seconds, when; and the "
+                     "verdict on the way since when - a bad way is not "
+                     "taken by viewers and recordings while the other one "
+                     "is not bad too (General: Bad data of a way)."),
+      .get      = dvb_mux_dvbs_class_q_ways_get,
+      .opts     = PO_EXPERT | PO_RDONLY | PO_NOSAVE
+    },
+    {
+      .type     = PT_STR,
+      .id       = "q_fixed_saved",
+      .name     = N_("Data fixed dish (saved)"),
+      .get      = dvb_mux_dvbs_class_q_fixed_saved_get,
+      .set      = dvb_mux_dvbs_class_q_fixed_saved_set,
+      /* (writable: "" forgets the verdict on the way) */
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN
+    },
+    {
+      .type     = PT_STR,
+      .id       = "q_rotor_saved",
+      .name     = N_("Data rotor (saved)"),
+      .get      = dvb_mux_dvbs_class_q_rotor_saved_get,
+      .set      = dvb_mux_dvbs_class_q_rotor_saved_set,
+      /* (writable: "" forgets the verdict on the way) */
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN
+    },
+    {
+      .type     = PT_STR,
+      .id       = "cn_fixed_saved",
+      .name     = N_("C/N fixed dish (saved)"),
+      .get      = dvb_mux_dvbs_class_cn_fixed_saved_get,
+      .set      = dvb_mux_dvbs_class_cn_fixed_saved_set,
+      /* (writable: "" forgets what was measured through the way) */
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN
+    },
+    {
+      .type     = PT_STR,
+      .id       = "cn_rotor_saved",
+      .name     = N_("C/N rotor (saved)"),
+      .get      = dvb_mux_dvbs_class_cn_rotor_saved_get,
+      .set      = dvb_mux_dvbs_class_cn_rotor_saved_set,
+      /* (writable: "" forgets what was measured through the way) */
+      .opts     = PO_STATE | PO_EXPERT | PO_HIDDEN
+    },
+    {
+      .type     = PT_STR,
       .id       = "modcods_seen",
       .name     = N_("MODCODs seen (saved)"),
       .desc     = N_("The MODCODs as they are saved: number, share in per "
                      "mille, time seen."),
       .get      = dvb_mux_dvbs_class_modcods_seen_get,
       .set      = dvb_mux_dvbs_class_modcods_seen_set,
-      .opts     = PO_EXPERT | PO_RDONLY | PO_HIDDEN
+      .opts     = PO_STATE | PO_EXPERT | PO_RDONLY | PO_HIDDEN
     },
     {
       .type     = PT_TIME,
@@ -1037,35 +1512,35 @@ const idclass_t dvb_mux_dvbs_class =
                      "adds another mux for the carrier, unless tunes failed "
                      "for a day after that."),
       .off      = offsetof(dvb_mux_t, lm_tuning_ok),
-      .opts     = PO_RDONLY | PO_EXPERT,
+      .opts     = PO_STATE | PO_RDONLY | PO_EXPERT,
     },
     {
       .type     = PT_TIME,
       .id       = "tuning_failed_first",
       .name     = N_("Tuning failed since"),
       .off      = offsetof(dvb_mux_t, lm_tuning_failed_first),
-      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
+      .opts     = PO_STATE | PO_RDONLY | PO_HIDDEN | PO_NOUI,
     },
     {
       .type     = PT_TIME,
       .id       = "tuning_failed",
       .name     = N_("Tuning failed last"),
       .off      = offsetof(dvb_mux_t, lm_tuning_failed),
-      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
+      .opts     = PO_STATE | PO_RDONLY | PO_HIDDEN | PO_NOUI,
     },
     {
       .type     = PT_U32,
       .id       = "tuning_ok_key",
       .name     = N_("Tuning confirmed (key)"),
       .off      = offsetof(dvb_mux_t, lm_tuning_ok_key),
-      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
+      .opts     = PO_STATE | PO_RDONLY | PO_HIDDEN | PO_NOUI,
     },
     {
       .type     = PT_INT,
       .id       = "tuning_ok_src",
       .name     = N_("Tuning confirmed (source)"),
       .off      = offsetof(dvb_mux_t, lm_tuning_ok_src),
-      .opts     = PO_RDONLY | PO_HIDDEN | PO_NOUI,
+      .opts     = PO_STATE | PO_RDONLY | PO_HIDDEN | PO_NOUI,
     },
     {
       .type     = PT_STR,
@@ -2149,6 +2624,13 @@ dvb_mux_create0
   lm->lm_tuning.dmc_fe_type = ln->ln_type;
   /* (the confirmation the configuration has) */
   lm->lm_tuning_ok_saved = lm->lm_tuning_ok;
+  /* (the C/N, the quality of the data and the MODCODs are those of the
+   * transponder: an older sub-mux holds a copy of them) */
+  if (mpegts_mux_is_submux(mm)) {
+    memset(lm->lm_cn, 0, sizeof(lm->lm_cn));
+    memset(lm->lm_q, 0, sizeof(lm->lm_q));
+    lm->lm_nmodcods = 0;
+  }
 
   /* a window a radio is tuned to is shown nowhere */
   mm->mm_hidden = ln->ln_type == DVB_TYPE_SDR && lm->lm_sdr_window;
@@ -2189,8 +2671,7 @@ dvb_mux_create0
       /* Update the satellite position for the mux setting */
       lm->lm_tuning.u.dmc_fe_qpsk.orbital_pos = ln->mn_satpos;
     }
-    /* (the MODCODs loaded are of the carrier that is loaded) */
-    dvb_mux_modcods_carrier(lm);
+    lm->lm_way_carrier = dvb_mux_carrier(lm);
   }
 
   return lm;
