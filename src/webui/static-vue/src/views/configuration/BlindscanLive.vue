@@ -48,9 +48,11 @@ interface Props {
   pol: Pol
   /* the symbol rate of the carrier there (symbols/s), 0 none known */
   srHz: number
+  /* the way to the position: '' any, the fixed dish, the rotor */
+  path: '' | 'fixed' | 'rotor'
   /* the polarisations of the network's last blindscan (levels and floor in
-   * 0.01 dB of the driver): the one of the window is drawn grey for
-   * comparison */
+   * 0.01 dB of the driver): the one of the window, when it was taken through
+   * the same way, is drawn grey for comparison */
   references: Partial<Record<Pol, BlindscanPol>> | null
 }
 const props = defineProps<Props>()
@@ -95,8 +97,9 @@ const windowProblem = computed(() => {
   return ''
 })
 
-const { running, status, failed, lockError, ...live } = useBlindscanLive({
+const { running, status, failed, lockError, path, ...live } = useBlindscanLive({
   networkUuid: props.networkUuid,
+  path: () => props.path,
   window: () => ({ centerMhz: centerMhz.value, spanMhz: spanMhz.value, pol: pol.value }),
   valid: () => !windowProblem.value,
   onLock: (l) => {
@@ -152,8 +155,13 @@ const peak = computed(() => {
   const s = sweep.value
   return s?.freq && s.level ? livePeak(s.freq, s.level) : null
 })
-/* what the last blindscan took of this polarisation */
-const reference = computed(() => props.references?.[pol.value] ?? null)
+/* what the last blindscan took of this polarisation - through the way of the
+ * live view: another dish has other levels, another floor */
+const reference = computed(() => {
+  const r = props.references?.[pol.value]
+  const way = path.value ?? (props.path || undefined)
+  return r && !(way && r.path && r.path !== way) ? r : null
+})
 /* the noise floor: the last blindscan's at the middle, else the window's */
 const floorRef = computed(() => {
   const r = reference.value

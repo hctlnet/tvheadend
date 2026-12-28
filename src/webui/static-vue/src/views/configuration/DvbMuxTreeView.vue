@@ -52,10 +52,13 @@
  * networks, the muxes and the services are the tabs after it (the grids:
  * sortable columns, a filter per column, phone layout).
  *
- * Scan: the button of a row queues a scan of its mux (`scan_state` =
- * pending, as the mux editor does); the button of a network row scans
- * all its muxes (`mpegts/network/scan`, as the networks grid does). The
- * network is then reloaded every 2 s until these scans are over.
+ * Scan: the button of a row queues a scan of its mux (`mpegts/mux/scan`);
+ * the button of a network row scans all its muxes (`mpegts/network/scan`,
+ * as the networks grid does). At a position a fixed dish and the rotor
+ * both reach, such a scan goes through the rotor when the dish stands
+ * there, else through the fixed dish; Scan of the toolbar can take one way
+ * for the selection, or both. The network is then reloaded every 2 s until
+ * these scans are over.
  *
  * Services: expanding a mux shows what it holds on one level below it -
  * its sub-muxes, groups and finds, then its services (type, SID, CA
@@ -120,6 +123,7 @@
  */
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   onUpdated,
@@ -129,6 +133,7 @@ import {
   watch,
 } from 'vue'
 import Button from 'primevue/button'
+import Popover from 'primevue/popover'
 import {
   Activity,
   ChevronDown,
@@ -177,6 +182,7 @@ import { apiErrorMessage } from '@/utils/apiErrorMessage'
 import { openPlay } from '@/utils/playUrl'
 import { serialized } from '@/utils/serialized'
 import { formatMuxFrequency } from './muxFrequency'
+import { allBothWays, hasBothWays, scanWayActions, type ScanWay } from './scanWays'
 import { offersBissKey } from './bissKey'
 import {
   columnLabel,
@@ -234,12 +240,12 @@ import {
   scanPending,
   scanQueued,
   scanResultText,
+  scanResultTitle,
   cnNeedText,
   cnNeedTitle,
   SCAN_RESULT_FAIL,
   SCAN_STATE_ACTIVE,
   SCAN_STATE_IPEND,
-  SCAN_STATE_PEND,
   SERVICE_FIELDS,
   servicesByMux,
   serviceDataName,
@@ -1624,14 +1630,39 @@ const selectedNets = computed(() =>
   selection.value.filter((x) => x.kind === 'network' && x.net.enabled && !scanningNets.value.has(x.net.uuid)),
 )
 
-function onScanSelection() {
+/* the networks of the selection to scan all have both ways: a scan of them
+ * can take one */
+const selectionBothWays = computed(() =>
+  allBothWays([...selectedMuxes.value, ...selectedNets.value].map((x) => x.net.row)),
+)
+
+function onScanSelection(path?: ScanWay) {
   const whole = new Set(selectedNets.value.map((x) => x.net))
-  for (const net of whole) void scanNetwork(net)
+  for (const net of whole) void scanNetwork(net, path)
   const byNet = new Map<NetworkEntry, string[]>()
   for (const x of selectedMuxes.value)
     if (!whole.has(x.net)) byNet.set(x.net, [...(byNet.get(x.net) ?? []), x.uuid])
-  if (byNet.size) void scanMuxes(byNet)
+  if (byNet.size) void scanMuxes(byNet, path)
 }
+
+/* Scan of the toolbar: any way, or the one chosen */
+const scanActions = computed<ActionDef[]>(() => {
+  const none = !selectedMuxes.value.length && !selectedNets.value.length
+  return [
+    {
+      id: 'scan',
+      label: t('Scan'),
+      icon: ScanSearch,
+      tooltip: t('Scan the muxes and networks selected'),
+      disabled: none,
+      children: scanWayActions(t, {
+        disabled: none,
+        both: selectionBothWays.value,
+        run: onScanSelection,
+      }),
+    },
+  ]
+})
 
 /* Scans started here: their muxes per network, and the reload timers */
 const SCAN_POLL_MS = 2000
@@ -1687,16 +1718,16 @@ async function scanRow(r: FlatRow) {
   await scanMuxes(new Map([[r.net, [r.node.row.uuid]]]))
 }
 
-/* Queue the scans of these muxes (by network): one save for all of them
- * (`scan_state` for a list of uuids, as the mux editor sets it), then
- * each network reloads until its scans are over - after a failed save
- * too, it may have queued some */
-async function scanMuxes(byNet: Map<NetworkEntry, string[]>) {
+/* Queue the scans of these muxes (by network): one request for all of
+ * them (through the way given, none: by where the dish stands), then each
+ * network reloads until its scans are over - after a failed request too,
+ * it may have queued some */
+async function scanMuxes(byNet: Map<NetworkEntry, string[]>, path?: ScanWay) {
   const uuids = [...byNet.values()].flat()
   if (!uuids.length) return
   scanStartedAt = Date.now()
   try {
-    await apiCall('idnode/save', { node: JSON.stringify({ uuid: uuids, scan_state: SCAN_STATE_PEND }) })
+    await apiCall('mpegts/mux/scan', { ...(path ? { path } : {}), uuid: JSON.stringify(uuids) })
   } catch (e) {
     toast.error(`${t('Failed to start scan')}: ${apiErrorMessage(e)}`)
   }
@@ -1719,12 +1750,37 @@ function openBlindscan(net: NetworkEntry) {
   blindscanVisible.value = true
 }
 
-/* the network row: all muxes of the network; followed after a failed
- * request too, as a scan of muxes */
-async function scanNetwork(net: NetworkEntry) {
+/* the network row: all muxes of the network (through the way given);
+ * followed after a failed request too, as a scan of muxes */
+/* the scan button of a network row: a network a fixed dish and the rotor
+ * both reach asks for the way first (as Scan of the toolbar) */
+const wayPopover = ref<InstanceType<typeof Popover> | null>(null)
+const wayNet = shallowRef<NetworkEntry | null>(null)
+async function onNetworkScan(net: NetworkEntry, ev: Event) {
+  if (!hasBothWays(net.row)) {
+    void scanNetwork(net)
+    return
+  }
+  const button = ev.currentTarget
+  /* (open for another network: at this one now, not only closed - the
+   * button keeps its click from the document, which would close it) */
+  if (wayNet.value && wayNet.value !== net) {
+    wayPopover.value?.hide()
+    await nextTick()
+  }
+  wayNet.value = net
+  wayPopover.value?.toggle(ev, button)
+}
+function scanNetworkWay(path?: ScanWay) {
+  const net = wayNet.value
+  wayPopover.value?.hide()
+  if (net) void scanNetwork(net, path)
+}
+
+async function scanNetwork(net: NetworkEntry, path?: ScanWay) {
   scanStartedAt = Date.now()
   try {
-    await apiCall('mpegts/network/scan', { uuid: net.uuid })
+    await apiCall('mpegts/network/scan', { ...(path ? { path } : {}), uuid: net.uuid })
   } catch (e) {
     toast.error(`${t('Failed to start scan')}: ${apiErrorMessage(e)}`)
   }
@@ -2368,18 +2424,9 @@ onMounted(() => {
         <Trash2 :size="14" :stroke-width="2" />
         {{ t('Delete') }}
       </Button>
-      <Button
-        severity="secondary"
-        outlined
-        size="small"
-        :disabled="!selectedMuxes.length && !selectedNets.length"
-        @click="onScanSelection"
-      >
-        <ScanSearch :size="14" :stroke-width="2" />
-        {{ t('Scan') }}
-      </Button>
-      <!-- what the services grid has for its rows: to channels, and the clearing out -->
-      <ActionMenu class="mux-tree__service-actions" :actions="serviceActions" />
+      <!-- Scan (any way, or one way), and what the services grid has for its
+           rows: to channels, and the clearing out -->
+      <ActionMenu class="mux-tree__service-actions" :actions="[...scanActions, ...serviceActions]" />
       <span class="mux-tree__sep" />
       <Button severity="secondary" outlined size="small" @click="expandAll">
         {{ t('Expand all') }}
@@ -2760,7 +2807,7 @@ onMounted(() => {
                 <span v-if="scanStateLabel(r.node.row)" class="mux-tree__busy">
                   {{ scanStateLabel(r.node.row) }}
                 </span>
-                <template v-else>{{ scanResultText(r.node.row) }}</template>
+                <span v-else :title="scanResultTitle(r.node.row) || undefined">{{ scanResultText(r.node.row) }}</span>
                 <span
                   v-if="r.node.row.scan_state === SCAN_STATE_IPEND"
                   class="mux-tree__muted"
@@ -2938,9 +2985,11 @@ onMounted(() => {
                 type="button"
                 class="mux-tree__scan"
                 :disabled="scanningNets.has(r.network.uuid) || !r.network.enabled"
-                :title="r.network.enabled ? t('Scan all muxes of this network') : t('The network is disabled: it scans no mux')"
+                :title="!r.network.enabled ? t('The network is disabled: it scans no mux')
+                  : hasBothWays(r.network.row) ? t('Scan all muxes of this network: through the fixed dish, the rotor or both')
+                  : t('Scan all muxes of this network')"
                 :aria-label="t('Scan the network')"
-                @click.stop="scanNetwork(r.network)"
+                @click.stop="onNetworkScan(r.network, $event)"
                 @dblclick.stop
               >
                 <ScanSearch :size="15" :stroke-width="2" />
@@ -2974,10 +3023,27 @@ onMounted(() => {
       <p v-else-if="nothingFound" class="mux-tree__empty mux-tree__nothing">{{ t('Nothing matches the filter.') }}</p>
     </div>
   </section>
+  <Popover ref="wayPopover">
+    <div class="mux-tree__ways" role="menu">
+      <span class="mux-tree__ways-title">{{ t('Scan {0} through', wayNet?.name ?? '') }}</span>
+      <button type="button" role="menuitem" @click="scanNetworkWay()">
+        {{ t('Any way') }}
+        <small>{{ t('the rotor when the dish stands there, else the fixed dish') }}</small>
+      </button>
+      <button type="button" role="menuitem" @click="scanNetworkWay('fixed')">{{ t('Fixed dish') }}</button>
+      <button type="button" role="menuitem" @click="scanNetworkWay('rotor')">
+        {{ t('Rotor') }} <small>{{ t('moves the dish') }}</small>
+      </button>
+      <button type="button" role="menuitem" @click="scanNetworkWay('both')">
+        {{ t('Both ways') }} <small>{{ t('the fixed dish, then the rotor') }}</small>
+      </button>
+    </div>
+  </Popover>
   <BlindscanDialog
     v-model:visible="blindscanVisible"
     :network-uuid="blindscanNet?.uuid ?? null"
     :network-name="blindscanNet?.name ?? ''"
+    :both-ways="!!blindscanNet && hasBothWays(blindscanNet.row)"
   />
   <IdnodePickEntityDialog
     :visible="pickerVisible"
@@ -3256,6 +3322,39 @@ onMounted(() => {
 .mux-tree__pids:disabled {
   opacity: 0.35;
   cursor: default;
+}
+
+/* the ways of a network's scan (its row's scan button) */
+.mux-tree__ways {
+  display: flex;
+  flex-direction: column;
+  min-width: 14rem;
+}
+.mux-tree__ways-title {
+  padding: 2px 8px 6px;
+  font-size: var(--tvh-text-sm);
+  color: var(--tvh-text-muted);
+}
+.mux-tree__ways button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--tvh-radius-sm, 4px);
+  background: none;
+  color: var(--tvh-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mux-tree__ways button:hover,
+.mux-tree__ways button:focus-visible {
+  background: color-mix(in srgb, var(--tvh-primary) var(--tvh-hover-strength), transparent);
+}
+.mux-tree__ways small {
+  font-size: var(--tvh-text-xs, 0.6875rem);
+  color: var(--tvh-text-muted);
 }
 
 .mux-tree__scan:focus-visible,

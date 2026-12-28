@@ -248,7 +248,8 @@ export function dvbMuxColumns(): ColumnDef[] {
     /* DVB-S/S2: the MODCODs seen on the transponder in the last 30 days
      * (an ACM/VCM carrier: the tuner's list with the shares of the last
      * tune) and the worst of them. (The C/N it needs stands after the
-     * provider in the tree: muxTree.ts) */
+     * provider in the tree, the C/N measured through each way in the scan
+     * result: muxTree.ts) */
     /* (their own labels: they are properties of the DVB-S mux, the tree
      * labels its columns by the mux class all muxes have) */
     { field: 'modcods', label: t('MODCODs'), sortable: false, width: 260, hiddenByDefault: true },

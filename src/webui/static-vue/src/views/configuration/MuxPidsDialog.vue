@@ -256,18 +256,20 @@ function playService(r: TreeRow) {
 }
 
 function playRawService(g: TreeGroup) {
-  const path = props.uuid ? rawServicePath(props.uuid, g, cur.value?.services) : null
+  const path = props.uuid ? rawServicePath(props.uuid, g, cur.value?.services, cur.value?.way) : null
   if (path) openPlay(path)
 }
 
 function playRawPid(pid: number) {
-  if (props.uuid) openPlay(rawPidPath(props.uuid, pid))
+  if (props.uuid) openPlay(rawPidPath(props.uuid, pid, cur.value?.way))
 }
 
 /* The capture of a find that gives IP datagrams - an MPE PID, a GSE stream:
  * a link the browser downloads, a pcap file of some seconds. '' none */
 function captureUrl(f: InsideFind): string {
-  const path = props.uuid ? capturePath(props.uuid, cur.value?.inside?.finds ?? [], f) : null
+  const path = props.uuid
+    ? capturePath(props.uuid, cur.value?.inside?.finds ?? [], f, undefined, cur.value?.way)
+    : null
   return path ? serverUrl(path) : ''
 }
 
@@ -275,7 +277,9 @@ function captureUrl(f: InsideFind): string {
  * carrier, a find that gives frames: what is left to look at where nothing
  * here unpacks a stream */
 function framesUrl(n: FindNode): string {
-  const path = props.uuid ? framesPath(props.uuid, cur.value?.inside?.finds ?? [], n) : null
+  const path = props.uuid
+    ? framesPath(props.uuid, cur.value?.inside?.finds ?? [], n, undefined, cur.value?.way)
+    : null
   return path ? serverUrl(path) : ''
 }
 

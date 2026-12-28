@@ -44,6 +44,7 @@ import { useBulkAction } from '@/composables/useBulkAction'
 import { useI18n } from '@/composables/useI18n'
 import { dvbNetworkColumns } from './dvbNetworkColumns'
 import { buildAddEditDeleteActions } from '../dvr/dvrToolbarHelpers'
+import { allBothWays, scanWayActions, type ScanWay } from './scanWays'
 
 const { t, tn } = useI18n()
 
@@ -94,6 +95,23 @@ const scan = useBulkAction({
     tn('Scan started on {0} network.', 'Scan started on {0} networks.', n),
 })
 
+/* Force Scan through one way of a position a fixed dish and the rotor
+ * both reach (scanWays.ts) */
+function scanThrough(path: ScanWay) {
+  return useBulkAction({
+    endpoint: 'mpegts/network/scan',
+    params: { path },
+    failPrefix: t('Failed to start scan'),
+    successText: (n) =>
+      n === 1 ? t('Scan started on 1 network.') : t('Scan started on {0} networks.', n),
+  })
+}
+const scanWay: Record<ScanWay, ReturnType<typeof useBulkAction>> = {
+  fixed: scanThrough('fixed'),
+  rotor: scanThrough('rotor'),
+  both: scanThrough('both'),
+}
+
 /* Add-class picker dialog state. Open when the user clicks Add;
  * Pick → openCreate(class); Cancel → just close. */
 const pickerVisible = ref(false)
@@ -126,6 +144,12 @@ function buildActions(selection: BaseRow[], clearSelection: () => void): ActionD
       icon: Radar,
       disabled: selection.length === 0 || scan.inflight.value,
       onClick: () => scan.run(selection, clearSelection),
+      children: scanWayActions(t, {
+        disabled:
+          selection.length === 0 || [scan, ...Object.values(scanWay)].some((s) => s.inflight.value),
+        both: allBothWays(selection),
+        run: (way) => (way ? scanWay[way] : scan).run(selection, clearSelection),
+      }),
     },
   ]
 }

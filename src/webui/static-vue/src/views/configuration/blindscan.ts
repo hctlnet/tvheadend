@@ -49,6 +49,10 @@ export interface BlindscanPol {
   /* seconds since 1970: when this polarisation was taken (a run replaces
    * only the polarisations it takes) */
   time?: number
+  /* the satconf element and way it was taken through (a position a fixed
+   * dish and the rotor both reach: a run of any way takes the rotor) */
+  element?: string
+  path?: 'fixed' | 'rotor'
   carriers?: BlindscanCarrier[]
 }
 
