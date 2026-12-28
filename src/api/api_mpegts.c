@@ -520,6 +520,7 @@ api_mpegts_network_blindscan_live
   if (r == 0) {
     htsmsg_add_u32(*resp, "run", run.id);
     htsmsg_add_str(*resp, "path", run.path == MM_PATH_ROTOR ? "rotor" : "fixed");
+    htsmsg_add_u32(*resp, "span_max", run.span_max);
   } else if (r == EINPROGRESS) {
     htsmsg_add_bool(*resp, "ending", 1);
   }

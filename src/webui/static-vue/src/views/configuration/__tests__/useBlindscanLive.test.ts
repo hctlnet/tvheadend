@@ -122,6 +122,20 @@ describe('BlindscanLive, its course', () => {
     w.unmount()
   })
 
+  it('takes a narrower window when the tuner cannot fill the one asked for', async () => {
+    server({ live: () => ({ started: true, run: 1, path: 'fixed', span_max: 45000 }) })
+    const w = await open()
+    const width = w.findAll('select')[0]
+    const widths = () => width.findAll('option').map((o) => o.text())
+    expect(widths()).toEqual(['10', '20', '40', '60', '100', '200'])
+    await width.setValue('100')
+    await click(w, 'Start')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(widths()).toEqual(['10', '20', '40'])
+    expect(calls(LIVE).map((c) => (c[1] as { span: number }).span)).toEqual([100000, 40000])
+    w.unmount()
+  })
+
   it('a start answered after the stop: its run is stopped, nothing asks again', async () => {
     server({ hold: true })
     const w = await open()
