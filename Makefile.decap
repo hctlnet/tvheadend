@@ -54,23 +54,23 @@ LIBDVBCSA_TB   = $(LIBDVBCSA).tar.gz
 LIBDVBCSA_URL  = https://github.com/oe-mirrors/libdvbcsa/archive/$(LIBDVBCSA_REF).tar.gz
 LIBDVBCSA_SHA1 = 56329166d20aa29e4ff178bf71ff3c361af87a80
 
-LIBDVBDAB_VER  = 2.13.1
+LIBDVBDAB_VER  = 2.14.0
 LIBDVBDAB      = libdvbdab-$(LIBDVBDAB_VER)
 LIBDVBDAB_TB   = $(LIBDVBDAB).tar.gz
 LIBDVBDAB_URL  = https://github.com/hctlnet/libdvbdab/archive/refs/tags/v$(LIBDVBDAB_VER).tar.gz
-LIBDVBDAB_SHA1 = 9689d976f1437123099bae46523a03af26e77844
+LIBDVBDAB_SHA1 = cceb684e2ae64fdb2b7b7583c66249467a2ea823
 
-TVHDECAP_VER   = 0.9.1
+TVHDECAP_VER   = 0.10.0
 TVHDECAP       = tvh-decap-$(TVHDECAP_VER)
 TVHDECAP_TB    = $(TVHDECAP).tar.gz
 TVHDECAP_URL   = https://github.com/hctlnet/tvh-decap/archive/refs/tags/v$(TVHDECAP_VER).tar.gz
-TVHDECAP_SHA1  = 91e126df896beabd7094762300ab86b2a2644fdd
+TVHDECAP_SHA1  = 52972521440f9e10b95d6c58fae9409017b63d99
 
-DECAPAIR_VER   = 0.1.0
+DECAPAIR_VER   = 0.1.1
 DECAPAIR       = tvh-decap-air-$(DECAPAIR_VER)
 DECAPAIR_TB    = $(DECAPAIR).tar.gz
 DECAPAIR_URL   = https://github.com/hctlnet/tvh-decap-air/archive/refs/tags/v$(DECAPAIR_VER).tar.gz
-DECAPAIR_SHA1  = 72bcdc1953d990e01dd573024aa822df30cbb049
+DECAPAIR_SHA1  = 5217d1bb9254b1414afa99d49828fe567d548c92
 
 # ###########################################################################
 # Library Config
