@@ -176,6 +176,7 @@ tvhlog_subsys_t tvhlog_subsystems[] = {
   [LS_PYEPG]         = { "pyepg",         N_("PyEPG Import") },
   [LS_XMLTV]         = { "xmltv",         N_("XMLTV EPG Import") },
   [LS_WEBUI]         = { "webui",         N_("Web User Interface") },
+  [LS_REMOTE]        = { "remote",        N_("Remote Control for TVs") },
   [LS_TIMESHIFT]     = { "timeshift",     N_("Timeshift") },
   [LS_SCANFILE]      = { "scanfile",      N_("Scanfile") },
   [LS_TSFILE]        = { "tsfile",        N_("MPEG-TS File") },

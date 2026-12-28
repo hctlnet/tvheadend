@@ -1,0 +1,30 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TV remote</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#12343b">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="preload" href="albert-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="remote.css">
+</head>
+<body>
+<div id="app">
+  <header id="head"></header>
+  <main id="view"></main>
+  <div id="msg" role="status"></div>
+  <nav id="tabs"></nav>
+</div>
+<div id="sheet"></div>
+<script src="hbbtv-keys.js"></script>
+<script src="text.js"></script>
+<script src="remote.js"></script>
+</body>
+</html>

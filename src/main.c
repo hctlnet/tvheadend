@@ -43,6 +43,7 @@
 #include "http.h"
 #include "upnp.h"
 #include "webui/webui.h"
+#include "remote.h"
 #include "epggrab.h"
 #include "spawn.h"
 #include "subscriptions.h"
@@ -187,6 +188,7 @@ const tvh_caps_t tvheadend_capabilities[] = {
 #if ENABLE_LIBAV
   { "libav",     NULL },
 #endif
+  { "remote", NULL }, /* remote control for TVs, see /remote/ */
   { "streamevents", (uint32_t *)&config.hbbtv }, /* HTSP: stream DSMCC */
   { NULL, NULL }
 };
@@ -1360,6 +1362,7 @@ main(int argc, char **argv)
   tvhftrace(LS_MAIN, dvbbuffer_init);
   tvhftrace(LS_MAIN, tcp_server_init);
   tvhftrace(LS_MAIN, webui_init, opt_xspf);
+  tvhftrace(LS_MAIN, remote_init);
 #if ENABLE_UPNP
   tvhftrace(LS_MAIN, upnp_server_init, opt_bindaddr);
 #endif
@@ -1426,6 +1429,7 @@ main(int argc, char **argv)
   tvhftrace(LS_MAIN, satip_server_done);
   tvhftrace(LS_MAIN, htsp_done);
   tvhftrace(LS_MAIN, http_server_done);
+  tvhftrace(LS_MAIN, remote_done);
   tvhftrace(LS_MAIN, webui_done);
   tvhftrace(LS_MAIN, fsmonitor_done);
   tvhftrace(LS_MAIN, http_client_done);
