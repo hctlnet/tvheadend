@@ -530,6 +530,57 @@ api_mpegts_network_blindscan_live
   return 0;
 }
 
+/* Starts the alignment of an LNB of this network. "lnb" is the uuid of a satconf
+ * element that uses the LNB, as returned by lnb_align_status; if it is missing,
+ * the server chooses an LNB. "low" and "high" are the muxes that serve as
+ * reference carriers of the two bands, "low_freq" and "high_freq" the
+ * frequencies at which they are transmitted (kHz). blindscan_stop cancels the
+ * alignment. */
+static int
+api_mpegts_network_lnb_align
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  mpegts_network_t *mn;
+  linuxdvb_lnb_ref_t refs[2];
+  const char *uuid, *err = NULL;
+  int r;
+
+  if (!(uuid = htsmsg_get_str(args, "uuid")))
+    return EINVAL;
+  refs[0].mux = htsmsg_get_str(args, "low");
+  refs[0].freq = htsmsg_get_u32_or_default(args, "low_freq", 0);
+  refs[1].mux = htsmsg_get_str(args, "high");
+  refs[1].freq = htsmsg_get_u32_or_default(args, "high_freq", 0);
+  tvh_mutex_lock(&global_lock);
+  if ((mn = mpegts_network_find(uuid)) == NULL) {
+    tvh_mutex_unlock(&global_lock);
+    return ENOENT;
+  }
+  r = linuxdvb_lnb_align_start(mn, htsmsg_get_str(args, "lnb"), refs, &err);
+  tvh_mutex_unlock(&global_lock);
+  *resp = htsmsg_create_map();
+  htsmsg_add_bool(*resp, "started", r == 0);
+  if (err)
+    htsmsg_add_str(*resp, "error", err);
+  return 0;
+}
+
+static int
+api_mpegts_network_lnb_align_status
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  mpegts_network_t *mn;
+  const char *uuid;
+
+  if (!(uuid = htsmsg_get_str(args, "uuid")))
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  if ((mn = mpegts_network_find(uuid)) != NULL)
+    *resp = linuxdvb_lnb_align_status(mn, htsmsg_get_str(args, "lnb"));
+  tvh_mutex_unlock(&global_lock);
+  return mn ? 0 : ENOENT;
+}
+
 static int
 api_mpegts_network_blindscan_result
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
@@ -821,6 +872,8 @@ api_mpegts_init ( void )
     { "mpegts/network/blindscan_tune", ACCESS_ADMIN, api_mpegts_network_blindscan_tune, NULL },
     { "mpegts/network/blindscan_result", ACCESS_ADMIN, api_mpegts_network_blindscan_result, NULL },
     { "mpegts/network/blindscan_live", ACCESS_ADMIN, api_mpegts_network_blindscan_live, NULL },
+    { "mpegts/network/lnb_align",  ACCESS_ADMIN, api_mpegts_network_lnb_align, NULL },
+    { "mpegts/network/lnb_align_status", ACCESS_ADMIN, api_mpegts_network_lnb_align_status, NULL },
 #endif
     { "mpegts/mux/grid",           ACCESS_ADMIN, api_idnode_grid,  api_mpegts_mux_grid },
     { "mpegts/mux/scan",           ACCESS_ADMIN, api_mpegts_mux_scan, NULL },

@@ -552,6 +552,8 @@ struct mpegts_mux
   /* ... and the samples of the scan that runs, for these means */
   struct {
     int     told;       ///< a receiver told of the mux at all
+    int     looked;     ///< for an unpacked sub-mux: the tuner received its
+                        ///< transponder, or found no signal there
     int     locked;     ///< ... and had a lock, in a sample at least
     int64_t signal_sum;
     int     signal_n;
@@ -1300,6 +1302,9 @@ int mpegts_mux_instance_weight ( mpegts_mux_instance_t *mmi );
  * or has no signal although it has had enough time to find one. Nobody gets any
  * data from it then, whoever holds it */
 int mpegts_mux_tune_dead ( mpegts_mux_t *mm );
+/* the same, but false for a tune that failed before the tuner could look for a
+ * signal, because the rotor did not turn or the RF input stayed busy */
+int mpegts_mux_tune_no_signal ( mpegts_mux_t *mm );
 /* whether the tune of mm (for a sub-mux, that of its transponder) has not begun
  * yet, because the input is still being set up. Its dish may be moving */
 int mpegts_mux_tune_waits ( mpegts_mux_t *mm );
@@ -1659,6 +1664,11 @@ void mpegts_submux_streams_result ( mpegts_mux_t *mm );
 int  mpegts_submux_isi_reachable ( mpegts_mux_t *mm );
 int  mpegts_submux_network_frames ( mpegts_network_t *mn );
 int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
+/* Called when the scan of a mux ends with a result. No receiver reports on an
+ * unpacked sub-mux itself, so this notes the way its transponder is tuned
+ * through, and whether the tuner received the transponder or found no signal
+ * there (global_lock) */
+void mpegts_submux_scan_ends ( mpegts_mux_t *mm );
 /* the sub-muxes of parent that run on the sub-mux input stop (parent is
  * deleted or stops for good) */
 void mpegts_submux_stop_children ( mpegts_mux_t *parent );

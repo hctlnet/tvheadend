@@ -679,6 +679,33 @@ linuxdvb_lnb_create0
                                     conf, lsc->ld_type, ls);
 }
 
+#if ENABLE_LINUXDVB_NEUMO
+/* Returns the nominal frequency of the local oscillator that the LNB uses for a
+ * band, and in *corr the correction that is set for it (both in kHz). The band
+ * is that of lnb_band(): 0 for the low one, 1 for the high one. A band-stacked
+ * LNB has one oscillator for each polarisation instead. */
+int
+linuxdvb_lnb_lo ( const linuxdvb_lnb_t *l, int band, int *corr )
+{
+  const linuxdvb_lnb_conf_t *lnb = (const linuxdvb_lnb_conf_t *)l;
+
+  *corr = band ? lnb->lnb_high_corr : lnb->lnb_low_corr;
+  return band ? lnb->lnb_high : lnb->lnb_low;
+}
+
+/* Sets the correction of that oscillator (kHz). */
+void
+linuxdvb_lnb_set_corr ( linuxdvb_lnb_t *l, int band, int corr )
+{
+  linuxdvb_lnb_conf_t *lnb = (linuxdvb_lnb_conf_t *)l;
+
+  if (band)
+    lnb->lnb_high_corr = corr;
+  else
+    lnb->lnb_low_corr = corr;
+}
+#endif
+
 void
 linuxdvb_lnb_destroy ( linuxdvb_lnb_t *lnb )
 {

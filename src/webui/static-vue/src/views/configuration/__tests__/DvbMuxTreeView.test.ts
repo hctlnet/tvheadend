@@ -1186,7 +1186,7 @@ describe('DvbMuxTreeView networks as rows to act on', () => {
     s.networks = s.networks.filter((n) => n.uuid !== 'n2')
     await button(w, 'Delete').trigger('click')
     await flushPromises()
-    expect(calls('idnode/delete').map((c) => JSON.parse(String(c.uuid)))).toEqual([['n2']])
+    expect(calls('idnode/delete')).toEqual([{ class: 'mpegts_network', uuid: '["n2"]' }])
     expect(calls('mpegts/network/grid').length).toBeGreaterThan(before)
     expect(shows(w, 'IPTV Automatic Network')).toBe(false)
     expect(w.find('.mux-tree__count').text()).not.toContain('selected')
@@ -2574,7 +2574,7 @@ describe('DvbMuxTreeView selection', () => {
     const before = calls('mpegts/mux/grid').length
     await button(w, 'Delete').trigger('click')
     await flushPromises()
-    expect(calls('idnode/delete')).toEqual([{ uuid: '["m1"]' }])
+    expect(calls('idnode/delete')).toEqual([{ class: 'mpegts_mux', uuid: '["m1"]' }])
     expect(calls('mpegts/mux/grid')).toHaveLength(before + 1)
     expect(selectedTexts(w)).toHaveLength(0)
   })
@@ -2759,7 +2759,52 @@ describe('DvbMuxTreeView selection and visible rows', () => {
     await state(w, 'failed')
     await expand(w, '11494H')
     await allShown(w)
-    expect(await deleted(w)).toEqual(['m1', 's1'])
+    expect(count(w)).toContain('2 selected')
+    /* (Delete takes the service first, see below) */
+    expect(await deleted(w)).toEqual(['s1'])
+    expect(asked()).toBe('Do you really want to delete 1 service? Also selected, but not deleted: 1 mux.')
+  })
+
+  it('deletes only the services selected, never a network or mux that was clicked before', async () => {
+    const w = await mountTree()
+    /* a click on their rows selects the network and the mux, the checkbox of the service adds to that */
+    await rowOf(w, 'Astra (1)').trigger('click')
+    await expand(w, 'Astra (1)')
+    await tick(w, '11494H')
+    await expand(w, '11494H')
+    await tick(w, 'Das Erste HD')
+    expect(count(w)).toContain('3 selected')
+    expect(await deleted(w)).toEqual(['s1'])
+    expect(calls('idnode/delete').pop()?.class).toBe('service')
+    expect(asked()).toBe('Do you really want to delete 1 service? Also selected, but not deleted: 1 mux, 1 network.')
+    /* nothing is left for another click on Delete */
+    expect(count(w)).not.toContain('selected')
+    expect(button(w, 'Delete').attributes('disabled')).toBeDefined()
+  })
+
+  it('deletes the muxes selected, but not the network, when no service is selected', async () => {
+    const w = await mountTree()
+    await rowOf(w, 'Astra (1)').trigger('click')
+    await expand(w, 'Astra (1)')
+    await tick(w, '11494H')
+    expect(await deleted(w)).toEqual(['m1'])
+    expect(calls('idnode/delete').pop()?.class).toBe('mpegts_mux')
+    expect(asked()).toBe('Do you really want to delete 1 mux? Also selected, but not deleted: 1 network.')
+    expect(count(w)).not.toContain('selected')
+  })
+
+  it('counts only the rows to delete among those in closed rows', async () => {
+    const w = await mountTree()
+    await expand(w, 'Astra (1)')
+    await expand(w, '11494H')
+    await tick(w, '11494H')
+    await tick(w, 'Das Erste HD')
+    /* the service is hidden by closing its mux, the mux itself stays visible */
+    await expand(w, '11494H')
+    expect(await deleted(w)).toEqual(['s1'])
+    expect(asked()).toBe(
+      'Do you really want to delete 1 service? 1 of them is in a closed row. Also selected, but not deleted: 1 mux.',
+    )
   })
 
   it('selects a mux that is only shown for a match below it when it is clicked, also at either end of a range', async () => {

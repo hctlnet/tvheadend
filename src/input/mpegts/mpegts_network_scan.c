@@ -690,7 +690,7 @@ mpegts_mux_scan_path_result ( mpegts_mux_t *mm, int result )
   /* A scan that failed before the tuner could look for the carrier says
    * nothing about the reception: the rotor did not turn, or the RF input
    * stayed busy. What is known of the way remains */
-  if (result == MM_SCAN_FAIL && !mm->mm_scan_rx.told) {
+  if (result == MM_SCAN_FAIL && !mm->mm_scan_rx.told && !mm->mm_scan_rx.looked) {
     mm->mm_scan_result = mpegts_network_scan_ways_result(mm, result);
     return;
   }
@@ -1037,6 +1037,8 @@ mpegts_network_scan_mux_done0
   int moved = 0;
 
 #if ENABLE_DECAP
+  if (state == MM_SCAN_STATE_ACTIVE && result != MM_SCAN_NONE)
+    mpegts_submux_scan_ends(mm);
   /* what the stages find in it counts too */
   result = mpegts_probe_scan_result(mm, result);
 #endif

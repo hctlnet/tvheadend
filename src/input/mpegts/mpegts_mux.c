@@ -100,21 +100,10 @@ mpegts_mux_scan_active
       mm->mm_scan_state == MM_SCAN_STATE_IPEND) {
     mpegts_network_scan_mux_active(mm);
     /* (the way it is received through: the input that tunes it now - it is
-     * not the mux's active one yet; for a sub-mux the tuner of its parent) */
-    if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE) {
-      mpegts_input_t *pi = mi;
-      mpegts_mux_t *tuned = mm;
-#if ENABLE_DECAP
-      mpegts_mux_t *parent = mpegts_mux_is_submux(mm) ? mpegts_submux_parent(mm) : NULL;
-      /* (asked for the mux that tuner tunes: the way is that of its tune) */
-      if (pi->mi_get_path == NULL && parent && parent->mm_active) {
-        pi = parent->mm_active->mmi_input;
-        tuned = parent;
-      }
-#endif
-      if (pi->mi_get_path)
-        mm->mm_scan_rx.path = pi->mi_get_path(pi, tuned);
-    }
+     * not the mux's active one yet. For an unpacked sub-mux, the way is noted
+     * when the scan ends, by mpegts_submux_scan_ends) */
+    if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE && mi->mi_get_path)
+      mm->mm_scan_rx.path = mi->mi_get_path(mi, mm);
 
     /* Get timeout */
     t = mpegts_input_grace(mi, mm);
@@ -419,6 +408,14 @@ int
 mpegts_mux_tune_dead ( mpegts_mux_t *mm )
 {
   return mpegts_mux_tune_state(mm) == MI_TUNE_DEAD;
+}
+
+int
+mpegts_mux_tune_no_signal ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *tuned = mpegts_mux_tuned(mm);
+
+  return tuned->mm_active != NULL && !tuned->mm_active->mmi_dead && mpegts_mux_tune_dead(tuned);
 }
 
 int
@@ -2490,6 +2487,7 @@ mpegts_mux_create0
   /* Configuration */
   if (conf) {
     htsmsg_t *c;
+    int i;
     mm->mm_in_load = 1;
     idnode_load(&mm->mm_id, conf);
     mm->mm_in_load = 0;
@@ -2502,10 +2500,12 @@ mpegts_mux_create0
       mm->mm_svc_onid = mm->mm_sdt_onid;
     }
 #endif
-    /* (only what a tuner receives itself comes through a way: older ones
-     * hold a copy of those of the transponder) */
+    /* (older versions gave a new sub-mux a copy of the results of its
+     * transponder for each way. These copies are older than the sub-mux) */
     if (mpegts_mux_is_submux(mm) && mpegts_submux_isi(mm) < 0)
-      memset(mm->mm_path, 0, sizeof(mm->mm_path));
+      for (i = 0; i < MM_PATHS; i++)
+        if (mm->mm_path[i].tried < mm->mm_created)
+          memset(&mm->mm_path[i], 0, sizeof(mm->mm_path[i]));
     if (mm->mm_sub_key_left)    /* (whatever order the fields load in) */
       mm->mm_enabled = MM_DISABLE;
     /* what the stages found in it at the last probe (saved by

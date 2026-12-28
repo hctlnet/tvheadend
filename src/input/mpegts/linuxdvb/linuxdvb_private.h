@@ -1062,6 +1062,19 @@ uint32_t linuxdvb_satconf_blindscan_ele_ref
   ( linuxdvb_satconf_ele_t *lse, uint32_t f, int vertical );
 uint32_t linuxdvb_satconf_blindscan_ref ( linuxdvb_satconf_t *ls, mpegts_mux_t *mm );
 
+/* LNB alignment. The first two functions read and set the correction of the
+ * local oscillator that an LNB uses for a band (lnb_band(): 0 low, 1 high); all
+ * frequencies are in kHz. The next two tell whether two switch settings select
+ * the same input and whether two satconf elements use the same LNB. The last one
+ * sets the correction at every element that uses the same LNB as lse and returns
+ * the number of these elements; it is called with global_lock held. */
+int  linuxdvb_lnb_lo ( const linuxdvb_lnb_t *l, int band, int *corr );
+void linuxdvb_lnb_set_corr ( linuxdvb_lnb_t *l, int band, int corr );
+int  linuxdvb_switch_same ( const linuxdvb_diseqc_t *a, const linuxdvb_diseqc_t *b );
+int  linuxdvb_satconf_same_lnb
+  ( const linuxdvb_satconf_ele_t *a, const linuxdvb_satconf_ele_t *b );
+int  linuxdvb_satconf_set_lnb_corr ( linuxdvb_satconf_ele_t *lse, int band, int corr );
+
 /* a frontend goes away: its blindscan ends first (global_lock) */
 void linuxdvb_blindscan_frontend_gone ( linuxdvb_frontend_t *lfe );
 #endif

@@ -696,11 +696,26 @@ api_idnode_delete_ (access_t *perm, idnode_t *in)
   return idnode_delete(in);
 }
 
+/*
+ * With "class", only objects of this class are deleted. The others in the list
+ * are left alone, so that a request to delete services can never delete the mux
+ * or the network that contains them.
+ */
 static int
 api_idnode_delete
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
 {
-  return api_idnode_handler(NULL, perm, args, resp, api_idnode_delete_, "delete", 1);
+  const idclass_t *idc = NULL;
+  const char *class;
+
+  if ((class = htsmsg_get_str(args, "class")) != NULL) {
+    tvh_mutex_lock(&global_lock);
+    idc = idclass_find(class);
+    tvh_mutex_unlock(&global_lock);
+    if (idc == NULL)
+      return EINVAL;
+  }
+  return api_idnode_handler(idc, perm, args, resp, api_idnode_delete_, "delete", 1);
 }
 
 static void

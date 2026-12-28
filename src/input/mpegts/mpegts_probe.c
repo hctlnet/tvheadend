@@ -935,24 +935,6 @@ probe_apply_missed ( mpegts_probe_t *pr )
   }
 }
 
-/* the mux has no signal through any of its ways: its sub-muxes have failed
- * with it, and it is not tuned once more for each of them to find that out */
-static void
-probe_submuxes_failed ( mpegts_mux_t *mm )
-{
-  mpegts_mux_t *sub;
-
-  MPEGTS_SUBMUX_FOREACH(sub, mm) {
-    if (!mpegts_mux_is_submux(sub) || sub->mm_enabled != MM_ENABLE || sub->mm_active ||
-        sub->mm_scan_state != MM_SCAN_STATE_IDLE)
-      continue;
-    sub->mm_scan_tried = gclk();
-    sub->mm_scan_result = MM_SCAN_FAIL;
-    idnode_changed(&sub->mm_id);
-    probe_submuxes_failed(sub);
-  }
-}
-
 #if ENABLE_SDR
 /* The window of a radio: a carrier of its network that was made by hand is a
  * frequency alone, with the window as its parent and no chain yet
@@ -1133,7 +1115,9 @@ probe_apply ( mpegts_probe_t *pr )
     found++;
     made += probe_apply_find(pr, pr->pr_finds[i]);
   }
-  /* (a mux without a signal says nothing about its sub-muxes) */
+  /* (a mux without a signal says nothing about its sub-muxes. They keep the
+   * results of their last scans, and the mux is not tuned once more for each
+   * of them) */
   if (!pr->pr_dead)
     probe_apply_missed(pr);
 #if ENABLE_SDR
@@ -1605,10 +1589,6 @@ probe_end ( mpegts_probe_t *pr, const char *why )
     }
     if (pr->pr_result) {
       probe_result(pr, pr->pr_nfinds);
-      /* (the scan may go on through its other way) */
-      if (pr->pr_dead && pr->pr_apply && mm->mm_scan_result == MM_SCAN_FAIL &&
-          mm->mm_scan_state == MM_SCAN_STATE_IDLE)
-        probe_submuxes_failed(mm);
       /* a blindscan that waits for what the tune found */
       mpegts_network_scan_blind_probed(mm, pr->pr_nfinds);
     } else {
