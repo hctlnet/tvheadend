@@ -2,6 +2,7 @@
 /*
  *  Remote control - TVF's JSON-RPC over HTTP and Wake-on-LAN
  */
+#define _GNU_SOURCE /* strcasestr() */
 #include <ctype.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
