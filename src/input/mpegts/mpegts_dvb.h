@@ -143,13 +143,15 @@ typedef struct dvb_mux
   time_t   lm_tuning_ok_saved;
 
   /*
-   * DVB-S: the orbital position its own entry in the NIT actual gives
-   * (lm_nit_pos_read: one was read since the start), and the timer that
-   * looks after a scan whether the mux is a transponder of a neighbouring
-   * satellite (dvb_network_twin_*) - outside the table callbacks, as that
-   * may set it to ignored
+   * DVB-S: the orbital position that the NIT actual gives for this mux.
+   * lm_nit_pos_read is set once a position has been read, lm_nit_pos_now
+   * only if that was during the last tune. After a scan, the timer checks
+   * whether the mux is a transponder of a neighbouring satellite
+   * (dvb_network_twin_*). This is done outside the table callbacks, because
+   * it may set the mux to ignored.
    */
   int       lm_nit_pos_read;
+  int       lm_nit_pos_now;
   int       lm_nit_pos;
   mtimer_t  lm_twin_timer;
 

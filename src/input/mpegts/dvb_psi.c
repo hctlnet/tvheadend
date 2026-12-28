@@ -1935,8 +1935,13 @@ dvberr:
  *
  * It is taken as the SDT of the stream when the PAT was read whole, no SDT
  * actual with the TSID of the PAT came, and its sections, all of them, name
- * exactly the services of the PAT. They are looked at once for that; then
- * the table starts anew and they are read as the SDT. 0: keep rolling.
+ * every service of the PAT. It may name more: a service that is no program
+ * of the stream (seen: PAT TSID 50 with the one program 1, SDT actual TSID
+ * 1 with the service 1 and a data service 3550 of an IP gateway), which is
+ * then a service the SDT lists and the PAT does not, as with any SDT. One
+ * that leaves out a service of the PAT is the SDT of another stream. The
+ * sections are looked at once for that; then the table starts anew and
+ * they are read as the SDT. 0: keep rolling.
  */
 static int
 dvb_sdt_other_tsid
@@ -1944,7 +1949,7 @@ dvb_sdt_other_tsid
    int sect, uint16_t tsid, const uint8_t *ptr, int len)
 {
   mpegts_service_t *s;
-  int r, llen, pat = 0;
+  int r, llen, pat = 0, named = 0, others;
 
   if (!(mm->mm_own_tables & MM_OWN_PAT) || (mm->mm_own_tables & MM_OWN_SDT_TSID))
     return 0;
@@ -1952,14 +1957,14 @@ dvb_sdt_other_tsid
     if (mm->mm_sdt_cand_tsid != MPEGTS_TSID_NONE)
       return 0;
     mm->mm_sdt_cand_tsid = tsid;
-    mm->mm_sdt_cand_in = mm->mm_sdt_cand_out = 0;
+    mm->mm_sdt_cand_out = 0;
   }
   if (st->complete)
     return 0;
   while (len >= 5) {
     s = mpegts_service_find(mm, extract_svcid(ptr), 0, 0, NULL);
     if (s && (s->s_dvb_own_listed & MM_OWN_PAT))
-      mm->mm_sdt_cand_in++;
+      s->s_dvb_sdt_cand = 1;
     else
       mm->mm_sdt_cand_out++;
     llen = ((ptr[3] & 0x0f) << 8) | ptr[4];
@@ -1969,16 +1974,22 @@ dvb_sdt_other_tsid
   r = dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
   if (!st->complete)
     return r;
-  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
-    if (s->s_dvb_own_listed & MM_OWN_PAT)
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
+    if (s->s_dvb_own_listed & MM_OWN_PAT) {
       pat++;
-  if (pat == 0 || mm->mm_sdt_cand_out || mm->mm_sdt_cand_in != pat) {
+      named += s->s_dvb_sdt_cand;
+    }
+    s->s_dvb_sdt_cand = 0;
+  }
+  others = mm->mm_sdt_cand_out;
+  mm->mm_sdt_cand_out = 0;
+  if (pat == 0 || named != pat) {
     tvhdebug(mt->mt_subsys, "%s: %s: an SDT actual with the TSID %d (PAT: %d) names %d of the %d services of the PAT and %d others: not its SDT",
-             mt->mt_name, mm->mm_nicename, tsid, mm->mm_tsid, mm->mm_sdt_cand_in, pat, mm->mm_sdt_cand_out);
+             mt->mt_name, mm->mm_nicename, tsid, mm->mm_tsid, named, pat, others);
     return r;
   }
-  tvhinfo(mt->mt_subsys, "%s: %s: the SDT actual has the TSID %d, the PAT %d; it names exactly the %d services of the PAT and is taken as the SDT of the stream",
-          mt->mt_name, mm->mm_nicename, tsid, mm->mm_tsid, pat);
+  tvhinfo(mt->mt_subsys, "%s: %s: the SDT actual has the TSID %d, the PAT %d; it names all %d services of the PAT and %d others, and is taken as the SDT of the stream",
+          mt->mt_name, mm->mm_nicename, tsid, mm->mm_tsid, pat, others);
   mm->mm_sdt_alias_tsid = tsid;
   /* (its sections are read again, as the SDT now) */
   dvb_table_reset((mpegts_psi_table_t *)mt);
@@ -2032,6 +2043,11 @@ dvb_sdt_callback
       idnode_changed(&mm->mm_id);
     }
     mpegts_mux_set_onid(mm, onid);
+    /* We are receiving the stream of its services again. */
+    if (mm->mm_svc_sure && mm->mm_svc_other && !mpegts_mux_other_stream(mm)) {
+      mm->mm_svc_other = 0;
+      idnode_changed(&mm->mm_id);
+    }
     psi_own_listing(mm, MM_OWN_SDT, &mm->mm_own_sdt_ver, ver);
     r = dvb_sdt_mux(mt, mm, ptr, len);
     if (r)

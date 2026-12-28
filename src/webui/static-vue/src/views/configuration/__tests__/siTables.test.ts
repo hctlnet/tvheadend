@@ -12,6 +12,7 @@ import {
   patPrograms,
   patTsid,
   runningText,
+  sdtActualIds,
   sectionsOf,
   utcText,
   type Sections,
@@ -146,6 +147,23 @@ describe('parseSdt', () => {
     const b = whole.split('')
     b.splice(2 * 14, 4, 'f', 'f', 'f', 'f')
     expect(parseSdt([b.join('')]).map((x) => x.name)).toEqual(['One'])
+  })
+})
+
+describe('sdtActualIds', () => {
+  it('tells the ids each SDT of the mux gives its transport stream, once, also of one without services', () => {
+    const sections = [
+      sdt(0x42, 3238, 5, [{ sid: 1, name: 'One' }], 1, 0),
+      sdt(0x42, 3238, 5, [{ sid: 2, name: 'Two' }], 1, 1),
+      sdt(0x42, 7, 1, []),
+      sdt(0x46, 1102, 1, [{ sid: 99, name: 'Elsewhere' }]),
+      pat([[0, 16]]),
+    ]
+    expect(sdtActualIds(sections)).toEqual([
+      { tsid: 7, onid: 1 },
+      { tsid: 3238, onid: 5 },
+    ])
+    expect(sdtActualIds([sdt(0x46, 1102, 1, [])])).toEqual([])
   })
 })
 

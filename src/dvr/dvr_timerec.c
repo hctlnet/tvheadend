@@ -65,7 +65,9 @@ dvr_timerec_purge_spawn(dvr_timerec_entry_t *dte, int delconf)
     dte->dte_spawn = NULL;
     de->de_timerec = NULL;
     if (delconf) {
-      if (de->de_sched_state == DVR_SCHEDULED)
+      /* An entry without a state has not started either, its channel is disabled. */
+      if (de->de_sched_state == DVR_SCHEDULED ||
+          (de->de_sched_state == DVR_NOSTATE && de->de_stop > gclk()))
         dvr_entry_cancel(de, 0);
       else
         idnode_changed(&de->de_id);
@@ -89,10 +91,53 @@ dvr_timerec_title(dvr_timerec_entry_t *dte, struct tm *start)
 }
 
 /**
- * handle the timerec entry
+ * The comment of the entries that this rule creates
  */
-void
-dvr_timerec_check(dvr_timerec_entry_t *dte)
+static const char *
+dvr_timerec_comment(const dvr_timerec_entry_t *dte, char *buf, size_t len)
+{
+  snprintf(buf, len, _("Time recording%s%s"),
+           dte->dte_comment ? ": " : "",
+           dte->dte_comment ?: "");
+  return buf;
+}
+
+/**
+ * Does the entry match all the settings of the rule? An entry that has already
+ * started is left alone.
+ */
+static int
+dvr_timerec_spawn_match
+  (dvr_timerec_entry_t *dte, const dvr_entry_t *de, struct tm *start)
+{
+  char buf[200];
+  int pri = dte->dte_pri;
+
+  if (de->de_sched_state != DVR_SCHEDULED && de->de_sched_state != DVR_NOSTATE)
+    return 1;
+  /* An entry cannot have any other priority, see dvr_entry_class_pri_set(). */
+  if (pri < 0 || pri == DVR_PRIO_NOTSET || pri > DVR_PRIO_DEFAULT)
+    pri = DVR_PRIO_DEFAULT;
+  return de->de_channel == dte->dte_channel &&
+         de->de_config == dte->dte_config &&
+         de->de_pri == pri &&
+         de->de_retention == dte->dte_retention &&
+         de->de_removal == dte->dte_removal &&
+         !strcmp(de->de_variant ?: "", dte->dte_variant ?: "") &&
+         !strcmp(de->de_directory ?: "", dte->dte_directory ?: "") &&
+         !strcmp(de->de_owner ?: "", dte->dte_owner ?: "") &&
+         !strcmp(de->de_creator ?: "", dte->dte_creator ?: "") &&
+         !strcmp(de->de_comment ?: "", dvr_timerec_comment(dte, buf, sizeof(buf))) &&
+         !strcmp(lang_str_get(de->de_title, NULL) ?: "", dvr_timerec_title(dte, start));
+}
+
+/**
+ * Handle the timerec entry. If its settings may have changed, the planned entry
+ * has to match all of them. Otherwise only the time is compared, so that manual
+ * changes to the planned entry are kept.
+ */
+static void
+dvr_timerec_check_entry(dvr_timerec_entry_t *dte, int changed)
 {
   dvr_entry_t *de;
   time_t clk, start, stop, limit;
@@ -134,15 +179,13 @@ dvr_timerec_check(dvr_timerec_entry_t *dte)
   /* purge the old entry */
   de = dte->dte_spawn;
   if (de) {
-    if (de->de_start == start && de->de_stop == stop)
+    if (de->de_start == start && de->de_stop == stop &&
+        (!changed || dvr_timerec_spawn_match(dte, de, &tm_start)))
       return;
     dvr_timerec_purge_spawn(dte, 1);
   }
 
   title = dvr_timerec_title(dte, &tm_start);
-  snprintf(buf, sizeof(buf), _("Time recording%s%s"),
-           dte->dte_comment ? ": " : "",
-           dte->dte_comment ?: "");
 
   conf = htsmsg_create_map();
   htsmsg_add_uuid(conf, "config_name", &dte->dte_config->dvr_id.in_uuid);
@@ -155,7 +198,7 @@ dvr_timerec_check(dvr_timerec_entry_t *dte)
   htsmsg_add_u32(conf, "removal", dte->dte_removal);
   htsmsg_add_str2(conf, "owner", dte->dte_owner);
   htsmsg_add_str2(conf, "creator", dte->dte_creator);
-  htsmsg_add_str(conf, "comment", buf);
+  htsmsg_add_str(conf, "comment", dvr_timerec_comment(dte, buf, sizeof(buf)));
   htsmsg_add_uuid(conf, "timerec", &dte->dte_id.in_uuid);
   htsmsg_add_str2(conf, "variant", dte->dte_variant);
   htsmsg_add_str2(conf, "directory", dte->dte_directory);
@@ -165,6 +208,12 @@ dvr_timerec_check(dvr_timerec_entry_t *dte)
 
 fail:
   dvr_timerec_purge_spawn(dte, 1);
+}
+
+void
+dvr_timerec_check(dvr_timerec_entry_t *dte)
+{
+  dvr_timerec_check_entry(dte, 0);
 }
 
 /**
@@ -270,7 +319,7 @@ static void
 dvr_timerec_entry_class_changed(idnode_t *self)
 {
   dvr_timerec_entry_t *dte = (dvr_timerec_entry_t *)self;
-  dvr_timerec_check(dte);
+  dvr_timerec_check_entry(dte, 1);
   htsp_timerec_entry_update(dte);
 }
 

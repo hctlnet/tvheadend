@@ -21,6 +21,7 @@
 #include "streaming.h"
 #include "parsers/parsers.h"
 #include "channels.h"
+#include "channel_variants.h"
 #include "service.h"
 #include "profile.h"
 #include "htsmsg.h"
@@ -888,6 +889,25 @@ subscription_create
   notify_reload("subscriptions");
 
   return s;
+}
+
+void
+subscription_variant_renamed
+  (channel_t *ch, const char **from, const char **to, int count)
+{
+  th_subscription_t *s;
+  const char *name;
+
+  lock_assert(&global_lock);
+
+  LIST_FOREACH(s, &ch->ch_subscriptions, ths_channel_link) {
+    if (s->ths_prch == NULL ||
+        (name = channel_variant_renamed_to(s->ths_prch->prch_variant,
+                                           from, to, count)) == NULL)
+      continue;
+    free(s->ths_prch->prch_variant);
+    s->ths_prch->prch_variant = tvh_strdup(name);
+  }
 }
 
 /**

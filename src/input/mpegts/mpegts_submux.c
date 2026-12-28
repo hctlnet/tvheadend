@@ -679,6 +679,46 @@ mpegts_submux_tree_has_services ( mpegts_mux_t *mm )
   return submux_tree_has_services(mm, 0);
 }
 
+/* Does the chain start in the BBFrames of a transponder ("bbf-ts stream=<n>",
+ * "gse stream=<n>")? If its first stage is unknown, because the plugin is not
+ * loaded, the answer is no. */
+static int
+submux_chain_of_frames ( const char *text )
+{
+  const decap_stage_t *st = NULL;
+  submux_chain_t c;
+
+  if (submux_chain_parse(&c, text) > 0)
+    st = decap_stage_find(c.sc_name[0]);
+  submux_chain_free(&c);
+  return st != NULL && st->in == DECAP_GS;
+}
+
+static int
+submux_tree_mapped ( mpegts_mux_t *mm, int depth )
+{
+  mpegts_service_t *s;
+  mpegts_mux_t *sub;
+
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    if (!LIST_EMPTY(&s->s_channels))
+      return 1;
+  if (depth >= 16)
+    return 0;
+  MPEGTS_SUBMUX_FOREACH(sub, mm)
+    if (!sub->mm_deleting && (depth > 0 || !submux_chain_of_frames(sub->mm_sub_chain)) &&
+        submux_tree_mapped(sub, depth + 1))
+      return 1;
+  return 0;
+}
+
+int
+mpegts_submux_ts_mapped ( mpegts_mux_t *mm )
+{
+  lock_assert(&global_lock);
+  return submux_tree_mapped(mm, 0);
+}
+
 mpegts_mux_t *
 mpegts_submux_find ( mpegts_mux_t *parent, const char *chain )
 {
@@ -1026,6 +1066,7 @@ mpegts_submux_create ( mpegts_mux_t *parent, const char *chain, const char *labe
     "parent", "parent_service", "chain", "label", "sub_given", "frames", "uuid", "name", "created",
     "network", "network_uuid",
     "pnetwork_name", "num_svc", "num_chn", "onid", "sdt_onid", "tsid", "cridauth",
+    "services_tsid", "services_onid", "services_other",
     "epg_module_id", "charset", "sid_filter", "sdr_window",
     /* a sub-mux comes out of its parent's stream: what the parent is
      * fetched by, its entry in a playlist and its SAT>IP frequencies are

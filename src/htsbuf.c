@@ -67,7 +67,7 @@ htsbuf_queue_free(htsbuf_queue_t *hq)
 void
 htsbuf_data_free(htsbuf_queue_t *hq, htsbuf_data_t *hd)
 {
-  hq->hq_size -= hd->hd_data_size - hd->hd_data_off;
+  hq->hq_size -= hd->hd_data_len - hd->hd_data_off;
   TAILQ_REMOVE(&hq->hq_q, hd, hd_link);
   free(hd->hd_data);
   free(hd);
@@ -82,10 +82,9 @@ htsbuf_queue_flush(htsbuf_queue_t *hq)
 {
   htsbuf_data_t *hd;
 
-  hq->hq_size = 0;
-
   while((hd = TAILQ_FIRST(&hq->hq_q)) != NULL)
     htsbuf_data_free(hq, hd);
+  hq->hq_size = 0;
 }
 
 /**

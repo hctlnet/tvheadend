@@ -91,14 +91,19 @@ service_class_channel_set
   r = idnode_list_set1(&svc->s_id, &svc->s_channels,
                        &channel_class, (htsmsg_t *)p,
                        service_mapper_create);
-  if (r) {
-    for (i = 0; i < n; i++)
+  /* (r only tells whether the service must be saved, and the links are saved
+   * with the channels) */
+  for (i = 0; i < n; i++) {
+    LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link)
+      if ((channel_t *)ilm->ilm_in2 == old[i])
+        break;
+    if (ilm == NULL)
       channel_variant_services_changed(old[i]);
-    LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link) {
-      for (i = 0; i < n && old[i] != (channel_t *)ilm->ilm_in2; i++);
-      if (i == n)
-        channel_variant_services_changed((channel_t *)ilm->ilm_in2);
-    }
+  }
+  LIST_FOREACH(ilm, &svc->s_channels, ilm_in1_link) {
+    for (i = 0; i < n && old[i] != (channel_t *)ilm->ilm_in2; i++);
+    if (i == n)
+      channel_variant_services_changed((channel_t *)ilm->ilm_in2);
   }
   free(old);
   return r;

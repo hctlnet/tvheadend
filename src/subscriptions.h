@@ -165,6 +165,11 @@ void subscription_set_weight(th_subscription_t *s, unsigned int weight);
 
 void subscription_delayed_reschedule(int64_t mono);
 
+/* Regional variants of the channel have other names now: its subscriptions keep
+ * their variant when they change to another service */
+void subscription_variant_renamed(struct channel *ch, const char **from,
+                                  const char **to, int count);
+
 th_subscription_t *
 subscription_create_from_channel(struct profile_chain *prch,
                                  struct tvh_input *ti,

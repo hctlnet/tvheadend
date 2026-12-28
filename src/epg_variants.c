@@ -203,7 +203,11 @@ epg_variant_event_store
     ev->age_rating = src->age_rating;
     changed = 1;
   }
-  ev->eid = src->eid;
+  /* (a timer that follows this event has to know its new ID) */
+  if (ev->eid != src->eid) {
+    ev->eid = src->eid;
+    changed = 1;
+  }
   ev->mod = mod;
   changed |= lang_str_set2(&ev->title, src->title);
 #define SET(f) \
@@ -640,25 +644,27 @@ epg_variant_broadcast_cmp(const epg_broadcast_t *a, const epg_broadcast_t *b)
   return a->start < b->start ? -1 : a->start > b->start;
 }
 
-/* Has the schedule this event as it is? */
-static int
+/* Returns the event of the schedule that is the same except for its ID, if any */
+static epg_broadcast_t *
 epg_variant_in_schedule(channel_t *ch, const epg_variant_event_t *ev)
 {
   epg_broadcast_t skel, *ebc;
 
   skel.start = ev->start;
   ebc = RB_FIND(&ch->ch_epg_schedule, &skel, sched_link, epg_variant_broadcast_cmp);
-  return ebc && ebc->stop == ev->stop &&
-         lang_str_compare(ebc->title, ev->title) == 0 &&
-         lang_str_compare(ebc->subtitle, ev->subtitle) == 0 &&
-         lang_str_compare(ebc->summary, ev->summary) == 0 &&
-         lang_str_compare(ebc->description, ev->description) == 0;
+  if (ebc && ebc->stop == ev->stop &&
+      lang_str_compare(ebc->title, ev->title) == 0 &&
+      lang_str_compare(ebc->subtitle, ev->subtitle) == 0 &&
+      lang_str_compare(ebc->summary, ev->summary) == 0 &&
+      lang_str_compare(ebc->description, ev->description) == 0)
+    return ebc;
+  return NULL;
 }
 
 /* An event of the variant into the schedule of the channel, as the EIT
- * module does it. One that the schedule has stays untouched: it knows more
- * of it than this list (episode, series link, HD, ...), and writing it
- * again would clear all that */
+ * module does it. An event that the schedule already has only gets the ID of this
+ * variant: the schedule knows more about it than this list (episode, series link,
+ * HD, ...), and writing it again would clear all that */
 static int
 epg_variant_to_schedule
   (channel_t *ch, epggrab_module_t *mod, const epg_variant_event_t *ev)
@@ -668,8 +674,8 @@ epg_variant_to_schedule
   epg_changes_t changes = 0;
   int save = 0;
 
-  if (epg_variant_in_schedule(ch, ev))
-    return 0;
+  if ((ebc = epg_variant_in_schedule(ch, ev)) != NULL)
+    return ev->eid ? epg_broadcast_set_dvb_eid(ebc, ev->eid, &changes) : 0;
   ebc = epg_broadcast_find_by_time(ch, mod, ev->start, ev->stop, 1,
                                    &save, &changes);
   if (ebc == NULL)            /* a grabber of higher priority was there */
@@ -764,6 +770,7 @@ epg_variant_renamed
     v[i]->name = tvh_strdup(to[i]);
   }
   free(v);
+  epg_variant_settle(ch);       /* (notifies the clients) */
 }
 
 /* **************************************************************************

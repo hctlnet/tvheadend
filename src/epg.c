@@ -727,7 +727,7 @@ static epg_broadcast_t *_epg_channel_add_broadcast
                gmtime2local(ebc->start, tm1, sizeof(tm1)),
                gmtime2local(ebc->stop, tm2, sizeof(tm2)));
       ret->stop = ebc->start;
-      _epg_object_set_updated(ebc);
+      _epg_object_set_updated(ret);
       continue;
     }
     tvhtrace(LS_EPG, "remove overlap (a) event %u (%s) on %s @ %s to %s",
@@ -756,6 +756,17 @@ static epg_broadcast_t *_epg_channel_add_broadcast
 void epg_channel_remove_broadcast ( channel_t *ch, epg_broadcast_t *ebc )
 {
   _epg_channel_rem_broadcast(ch, ebc, NULL);
+}
+
+void epg_broadcast_show_again ( epg_broadcast_t *ebc )
+{
+  const time_t updated = ebc->updated;
+  channel_t *ch = ebc->channel;
+
+  if (ch && RB_FIND(&ch->ch_epg_schedule, ebc, sched_link, _ebc_start_cmp) == ebc) {
+    _epg_object_set_updated(ebc);
+    ebc->updated = updated;     /* its contents have not changed */
+  }
 }
 
 void epg_channel_unlink ( channel_t *ch )
@@ -1374,9 +1385,14 @@ int epg_broadcast_set_star_rating
 int epg_broadcast_set_title
   ( epg_broadcast_t *b, const lang_str_t *title, epg_changes_t *changed )
 {
+  int save;
+
   if (!b) return 0;
-  return _epg_object_set_lang_str(b, &b->title, title,
+  save = _epg_object_set_lang_str(b, &b->title, title,
                                   changed, EPG_CHANGED_TITLE);
+  if (save)
+    b->title_updated = b->updated;
+  return save;
 }
 
 int epg_broadcast_set_subtitle
@@ -1863,8 +1879,11 @@ htsmsg_t *epg_broadcast_serialize ( epg_broadcast_t *broadcast )
   for (t = 0; t < EPG_IMAGE_TYPE_COUNT; t++)
     if (broadcast->typed_image[t])
       htsmsg_add_str(m, epg_image_types[t].db, broadcast->typed_image[t]);
-  if (broadcast->title)
+  if (broadcast->title) {
     lang_str_serialize(broadcast->title, m, "tit");
+    if (broadcast->title_updated != broadcast->updated)
+      htsmsg_add_s64(m, "titup", broadcast->title_updated);
+  }
   if (broadcast->subtitle)
     lang_str_serialize(broadcast->subtitle, m, "sti");
   if (broadcast->summary)
@@ -1992,6 +2011,8 @@ epg_broadcast_t *epg_broadcast_deserialize
     *save |= epg_broadcast_set_title(ebc, ls, &changes);
     lang_str_destroy(ls);
   }
+  if (!htsmsg_get_s64(m, "titup", &s64))
+    ebc->title_updated = s64;
   if ((ls = lang_str_deserialize(m, "sti"))) {
     *save |= epg_broadcast_set_subtitle(ebc, ls, &changes);
     lang_str_destroy(ls);

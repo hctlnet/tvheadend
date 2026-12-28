@@ -291,10 +291,15 @@ mpegts_mux_instance_start
   LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
     s->s_dvb_check_seen = s->s_dvb_last_seen;
     s->s_dvb_own_listed = 0;
+    s->s_dvb_sdt_cand = 0;
   }
   mm->mm_own_tables = 0;
   mm->mm_own_pat_ver = mm->mm_own_sdt_ver = -1;
   mm->mm_sdt_cand_tsid = mm->mm_sdt_alias_tsid = MPEGTS_TSID_NONE;
+#if ENABLE_MPEGTS_DVB
+  if (idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
+    ((dvb_mux_t *)mm)->lm_nit_pos_now = 0;
+#endif
 
   mm->mm_tsid_checks = 0;
 
@@ -1241,6 +1246,34 @@ const idclass_t mpegts_mux_class =
     },
     {
       .type     = PT_U32,
+      .id       = "services_tsid",
+      .name     = N_("Transport stream ID of its services"),
+      .desc     = N_("The transport stream ID under which the services of "
+                     "the mux were found."),
+      .opts     = PO_RDONLY | PO_NOUI,
+      .off      = offsetof(mpegts_mux_t, mm_svc_tsid),
+    },
+    {
+      .type     = PT_U32,
+      .id       = "services_onid",
+      .name     = N_("Original network ID of its services"),
+      .desc     = N_("The original network ID under which the services of "
+                     "the mux were found."),
+      .opts     = PO_RDONLY | PO_NOUI,
+      .off      = offsetof(mpegts_mux_t, mm_svc_onid),
+    },
+    {
+      .type     = PT_TIME,
+      .id       = "services_other",
+      .name     = N_("Possibly another transponder since"),
+      .desc     = N_("The time since when the transport stream has been "
+                     "reporting other IDs than those the services of the "
+                     "mux were found under, or listing other services."),
+      .opts     = PO_RDONLY | PO_NOUI,
+      .off      = offsetof(mpegts_mux_t, mm_svc_other),
+    },
+    {
+      .type     = PT_U32,
       .id       = "tsid",
       .name     = N_("Transport stream ID"),
       .desc     = N_("The transport stream ID of the mux within the "
@@ -1943,6 +1976,130 @@ mpegts_mux_close_table ( mpegts_mux_t *mm, mpegts_table_t *mt )
  * Scanning
  * *************************************************************************/
 
+/* May the stream that was received last be another one than the stream that the
+ * services of the mux come from? That is the case if it reports other IDs than
+ * those the services were found under. As long as no scan has confirmed these
+ * IDs, it is also the case if the stream lists other services. */
+int
+mpegts_mux_other_stream ( const mpegts_mux_t *mm )
+{
+  if (!mm->mm_svc_sure && mm->mm_svc_other)
+    return 1;
+  return mm->mm_svc_tsid != MPEGTS_TSID_NONE &&
+         (mm->mm_tsid != mm->mm_svc_tsid || mm->mm_sdt_onid != mm->mm_svc_onid);
+}
+
+/* A service that is mapped to a channel is left alone while this may not be the
+ * stream of the mux. */
+static int
+mpegts_mux_scan_keeps ( const mpegts_mux_t *mm, const mpegts_service_t *s )
+{
+  return !LIST_EMPTY(&s->s_channels) && mpegts_mux_other_stream(mm);
+}
+
+#if ENABLE_MPEGTS_DVB
+/* Is the service missing from the tables of the stream, and does the option of
+ * the network require something to be done about it? */
+static int
+mpegts_mux_scan_gone ( const mpegts_mux_t *mm, const mpegts_service_t *s )
+{
+  return !s->s_dvb_own_listed && s->s_auto != SERVICE_AUTO_OFF &&
+         (s->s_enabled || mm->mm_network->mn_unlisted != MN_UNLISTED_DISABLE);
+}
+
+/*
+ * Can the services of the mux be updated from the tables that this tune has
+ * read? Not if the stream reports another TSID or ONID than the one that the
+ * services were found under. It may be another transponder then, because a
+ * switch did not turn, a neighbouring satellite is received or the dish points
+ * elsewhere, and this can go on for days.
+ *
+ * The new IDs are accepted if the stream lists most of the known services and
+ * all of those that are mapped to a channel. Otherwise nothing is done until
+ * the stream has been reporting other IDs for a week without the known ones
+ * coming back in between. After that, the services are updated from the tables,
+ * but one that is mapped to a channel is not touched before the IDs have been
+ * confirmed. It is up to the user to delete it if it is really gone. (The other
+ * services come back by themselves when their stream is received again.)
+ *
+ * IDs that no scan has confirmed, as in a configuration from before they were
+ * stored, are not trusted either, because the last tune may have received
+ * another stream.
+ */
+#define MM_SVC_OTHER_TIME (7*24*3600)
+
+static int
+mpegts_mux_scan_own_stream ( mpegts_mux_t *mm )
+{
+  const int whole = (mm->mm_own_tables & (MM_OWN_PAT | MM_OWN_SDT)) == (MM_OWN_PAT | MM_OWN_SDT);
+  const int other = mpegts_mux_other_stream(mm);
+  mpegts_service_t *s;
+  int known = 0, listed = 0, others = 0, others_listed = 0, mapped = 0;
+  char under[64] = "";
+
+  /* The IDs changed during this tune, so the tables may come from both streams. */
+  if (mm->mm_own_tables & MM_OWN_CHANGED) {
+    tvhinfo(LS_MPEGTS, "%s - its transport stream reports another TSID or ONID than before, "
+            "so services that it does not list are left unchanged this time", mm->mm_nicename);
+    if (other && mm->mm_svc_other == 0) {
+      mm->mm_svc_other = gclk();
+      idnode_changed(&mm->mm_id);
+    }
+    return 0;
+  }
+  /* This is the known stream, or there is nothing that could confirm the IDs. */
+  if (!other && (mm->mm_svc_sure || !whole))
+    return 1;
+
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link) {
+    if (s->s_dvb_listed > MS_LISTED_NONE) {
+      known++;
+      listed += s->s_dvb_own_listed != 0;
+    } else if (s->s_dvb_listed == MS_LISTED_UNKNOWN && s->s_enabled) {
+      others++;
+      others_listed += s->s_dvb_own_listed != 0;
+    }
+    if (!LIST_EMPTY(&s->s_channels) && mpegts_mux_scan_gone(mm, s))
+      mapped++;
+  }
+  /* The known services are those that were listed when a scan last updated
+   * them, or all of them if that never happened. */
+  if (known == 0) {
+    known = others;
+    listed = others_listed;
+  }
+
+  if (!whole || mapped || (known && listed * 2 <= known)) {
+    if (mm->mm_svc_other == 0) {
+      mm->mm_svc_other = gclk();
+      idnode_changed(&mm->mm_id);
+    }
+    if (other)
+      snprintf(under, sizeof(under), " found under TSID %04X ONID %04X", mm->mm_svc_tsid, mm->mm_svc_onid);
+    if (mm->mm_svc_other + MM_SVC_OTHER_TIME > gclk()) {
+      tvhinfo(LS_MPEGTS, "%s - this may be another transponder: it reports TSID %04X ONID %04X "
+              "and lists %d of %d services%s, the others are left unchanged", mm->mm_nicename,
+              mm->mm_tsid, mm->mm_sdt_onid, listed, known, under);
+      return 0;
+    }
+    if (mapped)
+      tvhinfo(LS_MPEGTS, "%s - this may have been another transponder for a week: it reports TSID "
+              "%04X ONID %04X and does not list %d services%s that are mapped to a channel. They are "
+              "left unchanged, please delete them by hand if they are gone", mm->mm_nicename,
+              mm->mm_tsid, mm->mm_sdt_onid, mapped, under);
+    if (!whole || mapped)
+      return 1;
+  }
+
+  mm->mm_svc_tsid = mm->mm_tsid;
+  mm->mm_svc_onid = mm->mm_sdt_onid;
+  mm->mm_svc_sure = 1;
+  mm->mm_svc_other = 0;
+  idnode_changed(&mm->mm_id);
+  return 1;
+}
+#endif
+
 /*
  * The services the transport stream of the mux lists no more. A tune that
  * read the PAT and the SDT of the stream itself whole knows what the stream
@@ -1951,10 +2108,9 @@ mpegts_mux_close_table ( mpegts_mux_t *mm, mpegts_table_t *mt )
  * again when the stream lists it again). A service in the SDT only stays: a
  * channel that is on air at times is in the PAT only then.
  *
- * Nothing is concluded from a tune in which the stream told another TSID or
- * ONID than it did the last time: that may be another transponder than the
- * one meant (a switch that did not turn, a neighbour). A service whose automatic
- * checking is off is left alone, as by the rule of the time last seen.
+ * Nothing is done if this may not be the stream of the mux
+ * (mpegts_mux_scan_own_stream). Services with automatic checking disabled are
+ * left alone, just like in the check of the time when they were last seen.
  *
  * And the other way round: a service the PAT or the SDT of this tune lists
  * is not missing. One that was disabled as missing is enabled again, and it
@@ -1963,7 +2119,8 @@ mpegts_mux_close_table ( mpegts_mux_t *mm, mpegts_table_t *mt )
  * nothing that did, and was disabled as "missing in PAT/SDT" at its first
  * scan.
  *
- * 1: the tables told what there is (the rule by the time is not needed).
+ * Returns 1 if the check of the time last seen has to be skipped for this scan,
+ * because the tables were sufficient or because they cannot be trusted.
  */
 static int
 mpegts_mux_scan_unlisted ( mpegts_mux_t *mm )
@@ -1972,24 +2129,23 @@ mpegts_mux_scan_unlisted ( mpegts_mux_t *mm )
 #if ENABLE_MPEGTS_DVB
   const int whole = MM_OWN_PAT | MM_OWN_SDT;
   mpegts_network_t *mn = mm->mm_network;
+  const int dvb = idnode_is_instance(&mn->mn_id, &dvb_network_class);
   mpegts_service_t *snext;
+
+  if (dvb && !mpegts_mux_scan_own_stream(mm))
+    return 1;
+#else
+  const int dvb = 0;
 #endif
 
-  if (!(mm->mm_own_tables & MM_OWN_CHANGED))
+  if (dvb || !(mm->mm_own_tables & MM_OWN_CHANGED))
     LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
       if (s->s_dvb_own_listed)
         mpegts_service_autoenable(s, "PAT/SDT");
 
 #if ENABLE_MPEGTS_DVB
-  if (!idnode_is_instance(&mn->mn_id, &dvb_network_class))
+  if (!dvb || (mm->mm_own_tables & whole) != whole)
     return 0;
-  if ((mm->mm_own_tables & whole) != whole)
-    return 0;
-  if (mm->mm_own_tables & MM_OWN_CHANGED) {
-    tvhinfo(LS_MPEGTS, "%s - its transport stream tells another TSID or ONID than before: "
-            "the services it does not list are left as they are this time", mm->mm_nicename);
-    return 0;
-  }
   for (s = LIST_FIRST(&mm->mm_services); s; s = snext) {
     const int listed = MS_LISTED_NONE + (s->s_dvb_own_listed & (MM_OWN_PAT | MM_OWN_SDT));
     snext = LIST_NEXT(s, s_dvb_mux_link);
@@ -1999,11 +2155,9 @@ mpegts_mux_scan_unlisted ( mpegts_mux_t *mm )
       s->s_dvb_listed = listed;
       idnode_changed(&s->s_id);
     }
-    if (s->s_dvb_own_listed || s->s_auto == SERVICE_AUTO_OFF)
+    if (!mpegts_mux_scan_gone(mm, s) || mpegts_mux_scan_keeps(mm, s))
       continue;
     if (mn->mn_unlisted == MN_UNLISTED_DISABLE) {
-      if (!s->s_enabled)
-        continue;
       tvhinfo(LS_MPEGTS, "disabling service %s [sid %04X/%d] (missing in PAT/SDT)",
               s->s_nicename ?: "<unknown>", service_id16(s), service_id16(s));
       service_set_enabled((service_t *)s, 0, SERVICE_AUTO_PAT_MISSING);
@@ -2043,7 +2197,8 @@ mpegts_mux_scan_service_check ( mpegts_mux_t *mm )
   for (s = LIST_FIRST(&mm->mm_services); s; s = snext) {
     snext = LIST_NEXT(s, s_dvb_mux_link);
     if (s->s_enabled && s->s_auto != SERVICE_AUTO_OFF &&
-        s->s_dvb_check_seen + 24 * 3600 < last_seen) {
+        s->s_dvb_check_seen + 24 * 3600 < last_seen &&
+        !mpegts_mux_scan_keeps(mm, s)) {
       tvhinfo(LS_MPEGTS, "disabling service %s [sid %04X/%d] (missing in PAT/SDT)",
               s->s_nicename ?: "<unknown>",
               service_id16(s), service_id16(s));
@@ -2240,6 +2395,8 @@ mpegts_mux_create0
   mm->mm_onid                = onid;
   mm->mm_tsid                = tsid;
   mm->mm_sdt_onid            = MPEGTS_ONID_NONE;
+  mm->mm_svc_tsid            = MPEGTS_TSID_NONE;
+  mm->mm_svc_onid            = MPEGTS_ONID_NONE;
   mm->mm_sdt_cand_tsid       = MPEGTS_TSID_NONE;
   mm->mm_sdt_alias_tsid      = MPEGTS_TSID_NONE;
 
@@ -2280,6 +2437,15 @@ mpegts_mux_create0
     mm->mm_in_load = 1;
     idnode_load(&mm->mm_id, conf);
     mm->mm_in_load = 0;
+    mm->mm_svc_sure = mm->mm_svc_tsid != MPEGTS_TSID_NONE;
+#if ENABLE_MPEGTS_DVB
+    /* Not confirmed by a scan: use the IDs that its own tables had last time. */
+    if (!mm->mm_svc_sure && mm->mm_sdt_onid != MPEGTS_ONID_NONE &&
+        idnode_is_instance(&mn->mn_id, &dvb_network_class)) {
+      mm->mm_svc_tsid = mm->mm_tsid;
+      mm->mm_svc_onid = mm->mm_sdt_onid;
+    }
+#endif
     /* (only what a tuner receives itself comes through a way: older ones
      * hold a copy of those of the transponder) */
     if (mpegts_mux_is_submux(mm) && mpegts_submux_isi(mm) < 0)
@@ -2338,6 +2504,10 @@ mpegts_mux_save ( mpegts_mux_t *mm, htsmsg_t *c, int refs )
   char ubuf[UUID_HEX_SIZE];
 
   idnode_save(&mm->mm_id, root);
+  if (!mm->mm_svc_sure) {
+    htsmsg_delete_field(root, "services_tsid");
+    htsmsg_delete_field(root, "services_onid");
+  }
   LIST_FOREACH(mmi, &mm->mm_instances, mmi_mux_link) {
     mmi->mmi_tune_failed = 0;
   }

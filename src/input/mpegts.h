@@ -495,15 +495,19 @@ struct mpegts_mux
   uint32_t                mm_tsid;
   uint32_t                mm_sdt_onid;      /* the ONID its own SDT told the last time, MPEGTS_ONID_NONE: none
                                              * yet (mm_onid is also what a NIT says of the mux) */
+  uint32_t                mm_svc_tsid;      /* the IDs in its own PAT and SDT when a scan last updated its services */
+  uint32_t                mm_svc_onid;      /* (mpegts_mux_scan_own_stream), ..._NONE if that never happened */
+  int                     mm_svc_sure;      /* confirmed by a scan (0: taken from the last tune before the start) */
+  time_t                  mm_svc_other;     /* since when we may be receiving another stream (0: we are not) */
   int                     mm_tsid_checks;
   int                     mm_own_tables;    /* MM_OWN_...: what this tune read of the stream's own PAT and SDT */
   int                     mm_own_pat_ver;   /* the versions the services were listed by, -1 none yet */
   int                     mm_own_sdt_ver;
   /* an SDT actual under another TSID than the PAT has (dvb_sdt_other_tsid):
-   * the one that is looked at, what its sections named so far, and the one
+   * the one that is looked at, what its sections named so far beside the
+   * services of the PAT (those are marked: s_dvb_sdt_cand), and the one
    * that is taken as the SDT of the stream; MPEGTS_TSID_NONE none */
   uint32_t                mm_sdt_cand_tsid;
-  int                     mm_sdt_cand_in;   /* services of the PAT it named */
   int                     mm_sdt_cand_out;  /* services it named that the PAT has not */
   uint32_t                mm_sdt_alias_tsid;
   int                     mm_tsid_accept_zero_value;
@@ -833,6 +837,7 @@ struct mpegts_service
   time_t   s_dvb_last_seen;
   time_t   s_dvb_check_seen;
   uint8_t  s_dvb_own_listed;                // MM_OWN_PAT, MM_OWN_SDT: the tables of this tune that list it
+  uint8_t  s_dvb_sdt_cand;                  // named by the SDT actual of another TSID that is looked at (dvb_sdt_other_tsid)
   int      s_dvb_listed;                    // MS_LISTED_...: what the last scan with both tables whole found
   char    *s_stream_logo;                   // the file of the station logo its stream sent (mpegts_logo.c)
 
@@ -1263,6 +1268,7 @@ void mpegts_mux_restart ( mpegts_mux_t *mm );
 int mpegts_mux_set_network_name ( mpegts_mux_t *mm, const char *name );
 int mpegts_mux_set_tsid ( mpegts_mux_t *mm, uint32_t tsid, int force );
 int mpegts_mux_set_onid ( mpegts_mux_t *mm, uint32_t onid );
+int mpegts_mux_other_stream ( const mpegts_mux_t *mm );
 int mpegts_mux_set_crid_authority ( mpegts_mux_t *mm, const char *defauth );
 int mpegts_mux_set_epg_module ( mpegts_mux_t *mm, const char *modid );
 
@@ -1602,6 +1608,10 @@ void mpegts_submux_delete_children ( mpegts_mux_t *parent );
 mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 /* mm or a sub-mux below it has services */
 int  mpegts_submux_tree_has_services ( mpegts_mux_t *mm );
+/* Is a service from the transport stream of mm mapped to a channel? This
+ * includes the sub-muxes in that stream on all levels, but not those that are
+ * extracted from the BBFrames of mm. */
+int  mpegts_submux_ts_mapped ( mpegts_mux_t *mm );
 #else
 static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_service_t *mpegts_submux_carrier ( const mpegts_mux_t *mm ) { return NULL; }
