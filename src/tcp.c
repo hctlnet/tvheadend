@@ -20,6 +20,8 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <sys/resource.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
@@ -1097,8 +1099,36 @@ tcp_server_delete(void *server)
   tvh_write(tcp_server_pipe.wr, &c, 1);
 }
 
+/*
+ * The address of the first network interface that is up
+ */
+static int
+tcp_first_ip_addr ( struct sockaddr_storage *addr, int family )
+{
+  struct ifaddrs *list, *ifa;
+  int r = -1;
+
+  if (getifaddrs(&list))
+    return -1;
+  for (ifa = list; ifa != NULL && r != 0; ifa = ifa->ifa_next) {
+    if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != family ||
+        (ifa->ifa_flags & (IFF_UP | IFF_LOOPBACK)) != IFF_UP)
+      continue;
+    memset(addr, 0, sizeof(*addr));
+    memcpy(addr, ifa->ifa_addr, family == AF_INET6 ? sizeof(struct sockaddr_in6) :
+                                                     sizeof(struct sockaddr_in));
+    if (family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&IP_AS_V6(addr, addr)))
+      continue;
+    r = 0;
+  }
+  freeifaddrs(list);
+  return r;
+}
+
 /**
- *
+ * Find out which address this host uses to reach the rest of the network. This
+ * is a UDP socket, so connect() only looks up the route and does not send
+ * anything.
  */
 int
 tcp_default_ip_addr ( struct sockaddr_storage *deflt, int family )
@@ -1119,13 +1149,14 @@ tcp_default_ip_addr ( struct sockaddr_storage *deflt, int family )
 
   IP_PORT_SET(ss, htons(53));
 
-  sock = tvh_socket(ss.ss_family, SOCK_STREAM, 0);
+  sock = tvh_socket(ss.ss_family, SOCK_DGRAM, 0);
   if (sock < 0)
     return -1;
 
   if (connect(sock, (struct sockaddr *)&ss, IP_IN_ADDRLEN(ss)) < 0) {
     close(sock);
-    return -1;
+    /* there is no default route */
+    return tcp_first_ip_addr(deflt, ss.ss_family);
   }
 
   ss_len = sizeof(ss);
@@ -1153,20 +1184,14 @@ int
 tcp_server_bound ( void *server, struct sockaddr_storage *bound, int family )
 {
   tcp_server_t *ts = server;
-  int i, len, port;
-  uint8_t *ptr;
+  int port;
 
   if (server == NULL) {
     memset(bound, 0, sizeof(*bound));
     return 0;
   }
 
-  len = IP_IN_ADDRLEN(ts->bound);
-  ptr = (uint8_t *)IP_IN_ADDR(ts->bound);
-  for (i = 0; i < len; i++)
-    if (ptr[0])
-      break;
-  if (i < len) {
+  if (!ip_check_is_any(&ts->bound)) {
     *bound = ts->bound;
     return 0;
   }
@@ -1189,17 +1214,19 @@ int
 tcp_server_onall ( void *server )
 {
   tcp_server_t *ts = server;
-  int i, len;
-  uint8_t *ptr;
 
-  if (server == NULL) return 0;
+  return ts != NULL && ip_check_is_any(&ts->bound);
+}
 
-  len = IP_IN_ADDRLEN(ts->bound);
-  ptr = (uint8_t *)IP_IN_ADDR(ts->bound);
-  for (i = 0; i < len; i++)
-    if (ptr[0])
-      break;
-  return i >= len;
+/**
+ *
+ */
+int
+tcp_server_port ( void *server )
+{
+  tcp_server_t *ts = server;
+
+  return ts != NULL ? ntohs(IP_PORT(ts->bound)) : 0;
 }
 
 /*

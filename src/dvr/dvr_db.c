@@ -284,7 +284,7 @@ static void
 dvr_entry_dont_rerecord(dvr_entry_t *de, int dont_rerecord)
 {
   dont_rerecord = dont_rerecord ? 1 : 0;
-  if (de->de_dont_rerecord ? 1 : 0 != dont_rerecord) {
+  if ((de->de_dont_rerecord ? 1 : 0) != dont_rerecord) {
     dvr_entry_trace(de, "don't rerecord change %d", dont_rerecord);
     de->de_dont_rerecord = dont_rerecord;
     dvr_entry_changed(de);
@@ -760,6 +760,10 @@ dvr_entry_retention_timer(dvr_entry_t *de)
   uint32_t removal = dvr_entry_get_removal_days(de);
   uint32_t retention = dvr_entry_get_retention_days(de);
   int save;
+
+  /* Until the recording is over, de_timer is for its start or its end. */
+  if (de->de_sched_state == DVR_SCHEDULED || de->de_sched_state == DVR_RECORDING)
+    return;
 
   if ((removal > 0 || retention == 0) && removal < DVR_REM_SPACE && dvr_get_filesize(de, 0) > 0) {
     stop = time_t_out_of_range((int64_t)de->de_stop + removal * (int64_t)86400);
@@ -1610,14 +1614,68 @@ dvr_entry_clone(dvr_entry_t *de)
   return n == NULL ? de : n;
 }
 
+/* Deletes the worse of two recordings of a programme. This is done later, because
+ * the callers of dvr_entry_rerecord() still use the entry and may be iterating
+ * over a list that also contains the other one. */
+static void
+dvr_rerecord_delete_cb(void *aux)
+{
+  dvr_entry_cancel_delete(aux, 1);
+}
+
+static void
+dvr_rerecord_delete(dvr_entry_t *de)
+{
+  mtimer_arm_rel(&de->de_deferred_timer, dvr_rerecord_delete_cb, de, 0);
+}
+
+typedef struct dvr_rerecord_event {
+  const dvr_entry_t *de;
+  const char *variant;
+  time_t after;                         /* it must not start earlier */
+  const epg_variant_event_t *ev;        /* the first one that fits */
+} dvr_rerecord_event_t;
+
+static void
+dvr_rerecord_variant_event
+  (channel_t *ch, const char *variant, const epg_variant_event_t *ev, void *aux)
+{
+  dvr_rerecord_event_t *f = aux;
+  const time_t len = f->de->de_stop - f->de->de_start;
+
+  if (strcmp(variant, f->variant) || ev->start < f->after ||
+      (f->ev && f->ev->start <= ev->start) ||
+      labs((long)(ev->stop - ev->start - len)) > len / 5 ||
+      dvr_entry_title_cmp(f->de, ev->title) <= 0)
+    return;
+  f->ev = ev;
+}
+
+/* Finds the next showing of the programme among the events that only the
+ * regional variant of the entry has */
+static const epg_variant_event_t *
+dvr_rerecord_find_variant_event(const dvr_entry_t *de, time_t after)
+{
+  dvr_rerecord_event_t f = { .de = de, .after = after };
+
+  if (!dvr_entry_other_variant(de))
+    return NULL;
+  f.variant = channel_variant_resolve(de->de_channel, de->de_variant, NULL);
+  epg_variant_foreach(de->de_channel, dvr_rerecord_variant_event, &f);
+  return f.ev;
+}
+
 /**
- *
+ * Plans another recording of a programme if this one has too many errors. Returns
+ * 1 if the entry is such a repeated recording and has failed as well. It will be
+ * deleted, and its parent then tries the next showing.
  */
 static int
 dvr_entry_rerecord(dvr_entry_t *de)
 {
   uint32_t rerecord;
   epg_broadcast_t *e, *ev;
+  const epg_variant_event_t *vev;
   dvr_entry_t *de2;
   char buf[512];
   int64_t fsize1, fsize2;
@@ -1632,6 +1690,7 @@ dvr_entry_rerecord(dvr_entry_t *de)
     return 0;
   if ((de2 = de->de_parent) != NULL) {
     if (de->de_sched_state == DVR_COMPLETED &&
+        de->de_last_error == SM_CODE_OK &&      /* (it has not been aborted) */
         de->de_errors == 0 &&
         de->de_data_errors < de2->de_data_errors) {
       fsize1 = dvr_get_filesize(de, DVR_FILESIZE_TOTAL);
@@ -1639,13 +1698,12 @@ dvr_entry_rerecord(dvr_entry_t *de)
       if (fsize1 / 5 < fsize2 / 6) {
         goto not_so_good;
       } else {
-        dvr_entry_cancel_delete(de2, 1);
+        dvr_rerecord_delete(de2);
       }
     } else if (de->de_sched_state == DVR_COMPLETED) {
       if (dvr_get_filesize(de, 0) < 0) {
 delete_me:
-        dvr_entry_cancel_delete(de, 0);
-        dvr_entry_rerecord(de2);
+        dvr_rerecord_delete(de);
         return 1;
       }
 not_so_good:
@@ -1681,22 +1739,41 @@ not_so_good:
   RB_FOREACH(ev, &de->de_channel->ch_epg_schedule, sched_link) {
     if (de->de_bcast == ev) continue;
     if (ev->start - pre - warm < gclk()) continue;
+    if (!dvr_entry_follows_schedule(de, ev->start)) continue;
     if (dvr_entry_fuzzy_match(de, ev, INT64_MAX))
       if (!e || e->start > ev->start)
         e = ev;
   }
+  vev = dvr_rerecord_find_variant_event(de, gclk() + pre + warm);
+  if (vev && e && e->start <= vev->start)
+    vev = NULL;
 
-  if (e == NULL)
+  if (e == NULL && vev == NULL)
     return 0;
 
-  dvr_entry_trace_time2(de, "start", e->start, "stop", e->stop,
+  dvr_entry_trace_time2(de, "start", vev ? vev->start : e->start,
+                        "stop", vev ? vev->stop : e->stop,
                         "rerecord event %s on %s",
-                        epg_broadcast_get_title(e, NULL),
-                        channel_get_name(e->channel, channel_blank_name));
+                        lang_str_get(vev ? vev->title : e->title, NULL),
+                        DVR_CH_NAME(de));
 
   snprintf(buf, sizeof(buf), _("Re-record%s%s"),
            de->de_comment ? ": " : "", de->de_comment ?: "");
   conf = htsmsg_create_map();
+  if (vev) {
+    e = NULL;
+    htsmsg_set_uuid(conf, "channel", &de->de_channel->ch_id.in_uuid);
+    htsmsg_add_u32(conf, "dvb_eid", vev->eid);
+    htsmsg_add_s64(conf, "start", vev->start);
+    htsmsg_add_s64(conf, "stop", vev->stop);
+    lang_str_serialize(vev->title, conf, "title");
+    if (vev->subtitle)
+      lang_str_serialize(vev->subtitle, conf, "subtitle");
+    if (vev->summary)
+      lang_str_serialize(vev->summary, conf, "summary");
+    if (vev->description ?: vev->summary)
+      lang_str_serialize(vev->description ?: vev->summary, conf, "description");
+  }
   htsmsg_add_uuid(conf, "config_name", &de->de_config->dvr_id.in_uuid);
   htsmsg_add_s64(conf, "start_extra", de->de_start_extra);
   htsmsg_add_s64(conf, "stop_extra", de->de_stop_extra);
@@ -1949,6 +2026,25 @@ static int _dvr_duplicate_unique_match(dvr_entry_t *de1, dvr_entry_t *de2, void 
   return NOT_DUP;
 }
 
+/* Does the entry record a programme that only its own regional variant shows? Such
+ * an entry has the ID of that event, but no event of the schedule. It keeps the ID
+ * after the recording. */
+static int
+dvr_entry_regional(const dvr_entry_t *de)
+{
+  return de->de_bcast == NULL && de->de_dvb_eid && dvr_entry_other_variant(de);
+}
+
+/* Do the entries record different regional programmes of the same channel? These
+ * may have the same title. */
+static int
+dvr_entry_differs_by_variant(const dvr_entry_t *de, const dvr_entry_t *de2)
+{
+  return de->de_channel && de->de_channel == de2->de_channel &&
+         !channel_variant_same(de->de_channel, de->de_variant, de2->de_variant) &&
+         (dvr_entry_regional(de) || dvr_entry_regional(de2));
+}
+
 /**
  *
  */
@@ -2053,6 +2149,9 @@ static dvr_entry_t *_dvr_duplicate_event(dvr_entry_t *de)
       // if we are going on to check CRIDs, ignore any title mismatch
       // otherwise if titles are not defined or do not match, don't dedup
       if (record != DVR_AUTOREC_RECORD_UNIQUE && lang_str_compare(de->de_title, de2->de_title))
+        continue;
+
+      if (dvr_entry_differs_by_variant(de, de2))
         continue;
 
       if (match(de, de2, &aux)) {
@@ -3717,6 +3816,19 @@ dvr_channel_merged
     }
     idnode_changed(&de->de_id);
   }
+}
+
+void
+dvr_channel_enabled(channel_t *ch)
+{
+  dvr_entry_t *de, *next;
+
+  for (de = LIST_FIRST(&ch->ch_dvrs); de; de = next) {
+    next = LIST_NEXT(de, de_channel_link);
+    if (de->de_sched_state == DVR_NOSTATE && dvr_entry_is_valid(de))
+      dvr_entry_set_timer(de);
+  }
+  dvr_autorec_async_reschedule();       /* (the rules have skipped the channel) */
 }
 
 int
@@ -6426,14 +6538,19 @@ dvr_entry_cancel(dvr_entry_t *de, int rerecord)
 {
   dvr_entry_t *parent = de->de_parent;
 
+  /* Cancel is not valid for finished recordings */
+  if (de->de_sched_state == DVR_COMPLETED || de->de_sched_state == DVR_MISSED_TIME)
+    return de;
+
+  /* The parent plans the next showing as soon as this entry is gone, so it has to
+   * know beforehand that no other recording is wanted. */
+  if (parent && !rerecord)
+    dvr_entry_dont_rerecord(parent, 1);
+
   switch(de->de_sched_state) {
   case DVR_RECORDING:
     dvr_stop_recording(de, SM_CODE_ABORTED, 1, 0);
     break;
-  /* Cancel is not valid for finished recordings */
-  case DVR_COMPLETED:
-  case DVR_MISSED_TIME:
-    return de;
   case DVR_SCHEDULED:
   case DVR_NOSTATE:
     dvr_entry_destroy(de, 1);
@@ -6444,12 +6561,8 @@ dvr_entry_cancel(dvr_entry_t *de, int rerecord)
     abort();
   }
 
-  if (parent) {
-    if (!rerecord)
-      dvr_entry_dont_rerecord(parent, 1);
-    else
-      dvr_entry_rerecord(parent);
-  }
+  if (parent && rerecord)
+    dvr_entry_rerecord(parent);
 
   return de;
 }
@@ -6503,6 +6616,9 @@ dvr_entry_cancel_delete_remove(dvr_entry_t *de, int rerecord, int _delete)
   dvr_autorec_entry_t *dae = de->de_autorec;
   int save;
 
+  if (parent && !rerecord)      /* (see dvr_entry_cancel()) */
+    dvr_entry_dont_rerecord(parent, 1);
+
   switch(de->de_sched_state) {
   case DVR_RECORDING:
     dvr_stop_recording(de, SM_CODE_ABORTED, 1, 0);
@@ -6525,12 +6641,8 @@ dvr_entry_cancel_delete_remove(dvr_entry_t *de, int rerecord, int _delete)
     abort();
   }
 
-  if (parent) {
-    if (!rerecord)
-      dvr_entry_dont_rerecord(parent, 1);
-    else
-      dvr_entry_rerecord(parent);
-  }
+  if (parent && rerecord)
+    dvr_entry_rerecord(parent);
 
   // Trigger autorec update in case of max sched count limit
   if (dae && dae->dae_max_sched_count > 0)

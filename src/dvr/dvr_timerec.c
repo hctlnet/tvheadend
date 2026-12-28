@@ -30,27 +30,19 @@ struct dvr_timerec_entry_queue timerec_entries;
 static mtimer_t dvr_timerec_timer;
 
 /**
- *
+ * Returns this time of the day, a number of days after the day of clk. The clocks
+ * may change in between, so a day does not always have 24 hours.
  */
 static time_t
-dvr_timerec_timecorrection(time_t clk, int hm, struct tm *tm)
+dvr_timerec_timecorrection(time_t clk, int days, int hm, struct tm *tm)
 {
-  time_t r;
-  int isdst;
-
   localtime_r(&clk, tm);
+  tm->tm_mday += days;
   tm->tm_min = hm % 60;
   tm->tm_hour = hm / 60;
   tm->tm_sec = 0;
-  isdst = tm->tm_isdst;
-  r = mktime(tm);
-  if (tm->tm_isdst != isdst) {
-    tm->tm_min = hm % 60;
-    tm->tm_hour = hm / 60;
-    tm->tm_sec = 0;
-    r = mktime(tm);
-  }
-  return r;
+  tm->tm_isdst = -1;
+  return mktime(tm);
 }
 
 /**
@@ -141,6 +133,7 @@ dvr_timerec_check_entry(dvr_timerec_entry_t *dte, int changed)
 {
   dvr_entry_t *de;
   time_t clk, start, stop, limit;
+  int day = 0;
   struct tm tm_start, tm_stop;
   const char *title;
   char buf[200];
@@ -156,18 +149,18 @@ dvr_timerec_check_entry(dvr_timerec_entry_t *dte, int changed)
 
   clk   = gclk();
   limit = clk - 600;
-  start = dvr_timerec_timecorrection(clk, dte->dte_start, &tm_start);
-  stop  = dvr_timerec_timecorrection(clk, dte->dte_stop,  &tm_stop);
+  start = dvr_timerec_timecorrection(clk, day, dte->dte_start, &tm_start);
+  stop  = dvr_timerec_timecorrection(clk, day, dte->dte_stop,  &tm_stop);
   if (start < limit && stop < limit) {
     /* next day */
-    clk += 24*60*60;
-    start = dvr_timerec_timecorrection(clk, dte->dte_start, &tm_start);
-    stop  = dvr_timerec_timecorrection(clk, dte->dte_stop, &tm_stop);
+    day++;
+    start = dvr_timerec_timecorrection(clk, day, dte->dte_start, &tm_start);
+    stop  = dvr_timerec_timecorrection(clk, day, dte->dte_stop, &tm_stop);
   }
   /* day boundary correction */
   while (start > stop) {
-    clk += 24*60*60;
-    stop = dvr_timerec_timecorrection(clk, dte->dte_stop, &tm_stop);
+    day++;
+    stop = dvr_timerec_timecorrection(clk, day, dte->dte_stop, &tm_stop);
   }
 
   if(dte->dte_weekdays != 0x7f) {

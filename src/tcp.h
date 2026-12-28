@@ -136,6 +136,8 @@ int tcp_server_bound(void *server, struct sockaddr_storage *bound, int family);
 
 int tcp_server_onall(void *server);
 
+int tcp_server_port(void *server);
+
 int tcp_read(int fd, void *buf, size_t len);
 
 char *tcp_read_line(int fd, htsbuf_queue_t *spill);

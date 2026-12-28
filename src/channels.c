@@ -127,7 +127,9 @@ static void
 channel_class_notify_enabled ( void *obj, const char *lang )
 {
   channel_t *ch = (channel_t *)obj;
-  if (!ch->ch_enabled)
+  if (ch->ch_enabled)
+    dvr_channel_enabled(ch);
+  else
     channel_remove_subscriber(ch, SM_CODE_CHN_NOT_ENABLED);
 }
 

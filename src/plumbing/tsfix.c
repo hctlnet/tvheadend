@@ -18,6 +18,7 @@
 
 #include "tvheadend.h"
 #include "streaming.h"
+#include "service.h"
 #include "tsfix.h"
 
 #define REF_OK       0
@@ -80,6 +81,7 @@ typedef struct tsfix {
   int64_t tf_early;   /* without audio/video: reference from another stream
                          this long after the start, no wait for the video size */
   int64_t tf_started;
+  int tf_status;      /* of the last SMT_SERVICE_STATUS (TSS_*) */
   int tf_av_seen;     /* an audio/video packet came: the usual reference */
   int tf_early_ref;   /* the reference came from another stream (tf_early) */
 
@@ -365,7 +367,11 @@ normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
     d = ((pkt->pkt_pts & PTS_MASK) - pkt->pkt_dts) & PTS_MASK;
     pkt->pkt_pts = dts + d;
   }
-  if(pkt->pkt_pcr != PTS_UNSET) {
+  if (tfs->tfs_own_clock) {
+    /* The PCR belongs to the clock of the session, not to that of the stream.
+     * The distance between them says nothing and may be hours. */
+    pkt->pkt_pcr = dts;
+  } else if(pkt->pkt_pcr != PTS_UNSET) {
     /* Compute delta between PCR and DTS (and watch out for 33 bit wrap) */
     d = ((pkt->pkt_pcr & PTS_MASK) - pkt->pkt_dts) & PTS_MASK;
     if (d > PTS_MASK / 2)
@@ -411,6 +417,48 @@ txfix_need_to_update_ref(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
 }
 
 /**
+ * How far a stream may be from the clock of the session and still use it. Zero
+ * for the types that always use it.
+ */
+static int64_t
+tsfix_max_diff(const tfstream_t *tfs)
+{
+  if (tfs->tfs_audio)
+    return 3 * 90000;
+  if (tfs->tfs_type == SCT_TELETEXT)
+    return 2 * 90000;
+  if (tfs->tfs_type == SCT_DVBSUB || tfs->tfs_type == SCT_TEXTSUB)
+    return 6 * 90000;
+  return 0;
+}
+
+/**
+ * The clock of the session at the time of a packet: the PCR, unless it is
+ * missing or later than the packet itself
+ */
+static int64_t
+tsfix_pkt_clock(const th_pkt_t *pkt)
+{
+  if (pts_is_greater_or_equal(pkt->pkt_pcr, pkt->pkt_dts) > 0)
+    return pkt->pkt_pcr & PTS_MASK;
+  return pkt->pkt_dts & PTS_MASK;
+}
+
+/**
+ * Give a stream a clock of its own. ref is the timestamp of the stream that
+ * belongs to the current position of the session.
+ */
+static void
+tsfix_set_own_clock(tsfix_t *tf, tfstream_t *tfs, int64_t ref, int64_t diff)
+{
+  tvhwarn(LS_TSFIX, "The timediff for %s is big (%"PRId64"), using current dts",
+          streaming_component_type2txt(tfs->tfs_type), diff);
+  tfs->tfs_local_ref = ref;
+  tfs->tfs_local_base = tf->tf_last_dts_norm;
+  tfs->tfs_own_clock = 1;
+}
+
+/**
  *
  */
 static int
@@ -438,21 +486,16 @@ tsfix_update_ref(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
     tfs->tfs_local_ref = tf->tf_tsref;
   } else if (tfs->tfs_audio) {
     diff = tsfix_ts_diff(now, in);
-    if (diff > 3 * 90000) {
-      tvhwarn(LS_TSFIX, "The timediff for %s is big (%"PRId64"), using current dts",
-              streaming_component_type2txt(tfs->tfs_type), diff);
-      tfs->tfs_local_ref = in;
-      tfs->tfs_local_base = tf->tf_last_dts_norm;
-      tfs->tfs_own_clock = 1;
-    } else {
+    if (diff > tsfix_max_diff(tfs))
+      tsfix_set_own_clock(tf, tfs, in, diff);
+    else
       tfs->tfs_local_ref = tf->tf_tsref;
-    }
   } else if (tfs->tfs_type == SCT_DVBSUB || tfs->tfs_type == SCT_TEXTSUB) {
     /* find first valid audio stream and check the dts timediffs */
     LIST_FOREACH(tfs2, &tf->tf_streams, tfs_link)
       if (tfs2->tfs_audio && tfs2->tfs_last_dts_in != PTS_UNSET) {
         diff = tsfix_ts_diff(tfs2->tfs_last_dts_in, pkt->pkt_dts);
-        if (diff > 6 * 90000) {
+        if (diff > tsfix_max_diff(tfs)) {
           tvhwarn(LS_TSFIX, "The timediff for %s is big (%"PRId64"), using audio dts",
                   streaming_component_type2txt(tfs->tfs_type), diff);
           tfs->tfs_parent = tfs2;
@@ -468,27 +511,84 @@ tsfix_update_ref(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
       return REF_DROP;
   } else if (tfs->tfs_type == SCT_TELETEXT) {
     diff = tsfix_ts_diff(now, in);
-    if (diff > 2 * 90000) {
-      tvhwarn(LS_TSFIX, "The timediff for TELETEXT is big (%"PRId64"), using current dts", diff);
-      tfs->tfs_local_ref = in;
-      tfs->tfs_local_base = tf->tf_last_dts_norm;
-      tfs->tfs_own_clock = 1;
-    } else {
+    if (diff > tsfix_max_diff(tfs))
+      tsfix_set_own_clock(tf, tfs, in, diff);
+    else
       tfs->tfs_local_ref = tf->tf_tsref;
-    }
   }
   return REF_OK;
+}
+
+/**
+ * Choose the clock of the streams in the backlog. now is the input clock at the
+ * packet that the reference was taken from.
+ *
+ * The backlog reaches back to the start of the subscription. If the video has a
+ * long time between its I-frames, that is much further than the distance that
+ * tsfix_update_ref() accepts, although nothing is wrong with the timestamps. The
+ * stream would get a clock of its own from its first packet. It would no longer
+ * be in sync with the video, and it would pass on the whole backlog. For
+ * globalheaders, that is long enough to give up waiting for the headers of the
+ * video, which it then switches off for good.
+ *
+ * So the newest packet of a stream counts here. A stream that has not sent
+ * anything for a while (subtitles) is compared with the audio or video packet
+ * that arrived before its own.
+ */
+static void
+tsfix_backlog_refs(tsfix_t *tf, int64_t now)
+{
+  const int64_t behind = tsfix_ts_diff(now, tf->tf_tsref);
+  const th_pkt_t *pkt;
+  th_pktref_t *pr;
+  tfstream_t *tfs;
+  int64_t clock = PTS_UNSET, ref, max;
+
+  LIST_FOREACH(tfs, &tf->tf_streams, tfs_link) {
+    max = tsfix_max_diff(tfs);
+    if (max > 0 && tfs->tfs_local_ref == PTS_UNSET &&
+        tfs->tfs_last_dts_in != PTS_UNSET &&
+        tsfix_ts_diff(now, tfs->tfs_last_dts_in) <= max)
+      tfs->tfs_local_ref = tf->tf_tsref;
+  }
+
+  PKTREF_FOREACH(pr, &tf->tf_backlog) {
+    pkt = pr->pr_pkt;
+    if (pkt->pkt_dts == PTS_UNSET || pkt->pkt_err)
+      continue;
+    tfs = tfs_find(tf, pr->pr_pkt);
+    max = tsfix_max_diff(tfs);
+    if (tfs->tfs_video || (tfs->tfs_audio && tfs->tfs_local_ref == tf->tf_tsref))
+      clock = tsfix_pkt_clock(pkt);
+    else if (max > 0 && !tfs->tfs_audio && tfs->tfs_local_ref == PTS_UNSET &&
+             clock != PTS_UNSET && tsfix_ts_diff(clock, pkt->pkt_dts) <= max)
+      tfs->tfs_local_ref = tf->tf_tsref;
+  }
+
+  /* What is left has a different clock. Its newest packet belongs to now, and
+   * the reference is a little behind that. */
+  LIST_FOREACH(tfs, &tf->tf_streams, tfs_link)
+    if ((tfs->tfs_audio || tfs->tfs_type == SCT_TELETEXT) &&
+        tfs->tfs_local_ref == PTS_UNSET && tfs->tfs_last_dts_in != PTS_UNSET) {
+      ref = tfs->tfs_last_dts_in - behind;
+      if (tf->dts_offset_apply)
+        ref += tf->dts_offset;
+      tsfix_set_own_clock(tf, tfs, ref & PTS_MASK,
+                          tsfix_ts_diff(now, tfs->tfs_last_dts_in));
+    }
 }
 
 /**
  *
  */
 static void
-tsfix_backlog(tsfix_t *tf)
+tsfix_backlog(tsfix_t *tf, int64_t now)
 {
   th_pkt_t *pkt;
   tfstream_t *tfs;
   int r;
+
+  tsfix_backlog_refs(tf, now);
 
   while((pkt = pktref_get_first(&tf->tf_backlog)) != NULL) {
     tfs = tfs_find(tf, pkt);
@@ -645,7 +745,7 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
 {
   th_pkt_t *pkt;
   tfstream_t *tfs, *tfs2;
-  int64_t diff, diff2, threshold;
+  int64_t diff, diff2, threshold, now;
   int r;
 
   pkt = pkt_copy_shallow(sm->sm_data);
@@ -673,35 +773,35 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
         threshold = 90000;
         break;
       }
-    tf->tf_tsref = pkt->pkt_dts & PTS_MASK;
-    if (pts_is_greater_or_equal(pkt->pkt_pcr, pkt->pkt_dts) > 0)
-      tf->tf_tsref = pkt->pkt_pcr & PTS_MASK;
+    tf->tf_tsref = tsfix_pkt_clock(pkt);
+    now = tf->tf_tsref;
     diff = diff2 = tsfix_backlog_diff(tf);
     if (diff > threshold) {
       if (diff > 160000)
         diff = 160000;
       tf->tf_tsref = (tf->tf_tsref - diff) % PTS_MASK;
       tvhtrace(LS_TSFIX, "reference clock set to %"PRId64" (dts %"PRId64" pcr %"PRId64" backlog %"PRId64")", tf->tf_tsref, pkt->pkt_dts, pkt->pkt_pcr, diff2);
-      tsfix_backlog(tf);
+      tsfix_backlog(tf, now);
     } else {
       tvhtrace(LS_TSFIX, "reference clock set to %"PRId64" (dts %"PRId64" pcr %"PRId64" backlog %"PRId64")", tf->tf_tsref, pkt->pkt_dts, pkt->pkt_pcr, diff2);
     }
   } else if (tf->tf_tsref == PTS_UNSET && tf->tf_early && !tf->tf_av_seen &&
+             (tf->tf_status & (TSS_NO_ACCESS | TSS_NO_DESCRAMBLER)) &&
              pkt->pkt_dts != PTS_UNSET && !pkt->pkt_err &&
              mclk() - tf->tf_started >= tf->tf_early) {
-    /* no audio/video so far (scrambled, no key): the clear streams start
-     * without them, audio/video follow on the same clock - audio without
-     * the rule for a big distance (tsfix_update_ref), video from its first
-     * I frame; once one of them came (the key) before this, the reference
-     * waits for it as usual (an I frame), it is not taken from audio or a
-     * P/B frame */
+    /* The service is scrambled and there is no key for it, so the clear streams
+     * start without audio and video. These follow on the same clock: audio
+     * without the rule for a big distance (tsfix_update_ref()), video from its
+     * first I-frame. If one of them has already arrived (there is a key), the
+     * reference waits for an I-frame as usual and is not taken from audio or
+     * from a P or B-frame. The same goes for a clear service, whose first
+     * packets can come later than tf_early after the start. The condition is
+     * the one of gh_early_due(). */
     tf->tf_early_ref = 1;
-    tf->tf_tsref = pkt->pkt_dts & PTS_MASK;
-    if (pts_is_greater_or_equal(pkt->pkt_pcr, pkt->pkt_dts) > 0)
-      tf->tf_tsref = pkt->pkt_pcr & PTS_MASK;
+    tf->tf_tsref = tsfix_pkt_clock(pkt);
     tvhdebug(LS_TSFIX, "reference clock set without audio/video to %"PRId64" (%s)",
              tf->tf_tsref, streaming_component_type2txt(tfs->tfs_type));
-    tsfix_backlog(tf);
+    tsfix_backlog(tf, tf->tf_tsref);
   } else if (tf->tf_early_ref && tfs->tfs_video && tfs->tfs_local_ref == PTS_UNSET) {
     /* video after a reference from another stream: from an I frame on */
     if (pkt->pkt_err || pkt->pkt_dts == PTS_UNSET || pkt->v.pkt_frametype != PKT_I_FRAME) {
@@ -792,9 +892,11 @@ tsfix_input(void *opaque, streaming_message_t *sm)
       tf->tf_last_dts_norm += tf->dts_offset;
     }
     break;
+  case SMT_SERVICE_STATUS:
+    tf->tf_status = sm->sm_code;
+    break;
   case SMT_GRACE:
   case SMT_EXIT:
-  case SMT_SERVICE_STATUS:
   case SMT_SIGNAL_STATUS:
   case SMT_DESCRAMBLE_INFO:
   case SMT_NOSTART:

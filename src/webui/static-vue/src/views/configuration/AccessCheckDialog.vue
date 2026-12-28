@@ -55,6 +55,7 @@ interface CheckResult {
   streaming: string[]
   dvr: string[]
   htsp_anonymize: boolean
+  htsp_internal_tags: boolean
   uilevel?: number
   profile?: string[]
   dvr_config?: string[]
@@ -214,6 +215,11 @@ const rows = computed<Row[]>(() => {
   ]
   if (r.htsp_anonymize)
     out.push({ label: caption('htsp_anonymize', t('Anonymize HTSP access')), value: yes })
+  if (r.htsp_internal_tags)
+    out.push({
+      label: caption('htsp_internal_tags', t('Internal channel tags for HTSP')),
+      value: yes,
+    })
   if (r.uilevel != null)
     out.push({
       label: caption('uilevel', t('User interface level')),

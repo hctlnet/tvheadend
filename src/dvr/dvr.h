@@ -690,6 +690,9 @@ void dvr_timerec_channel_merged
    const char **old, const char **new, int count);
 
 /* Is something being recorded from the channel? */
+/* The channel was enabled: schedule the entries that lost their state meanwhile */
+void dvr_channel_enabled(channel_t *ch);
+
 int dvr_channel_in_use(channel_t *ch);
 
 void dvr_event_running(epg_broadcast_t *e, epg_running_t running);
