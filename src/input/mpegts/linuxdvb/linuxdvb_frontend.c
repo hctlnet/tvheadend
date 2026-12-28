@@ -805,10 +805,7 @@ linuxdvb_frontend_get_weight ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, 
         !linuxdvb_satconf_match_mux(master->lfe_satconf, mm,
                                     linuxdvb_path_intended(mi, mm, flags, weight))) {
       int rw = linuxdvb_frontend_rf_input_weight(master, mm, flags, weight);
-      /* (INT_MAX, being set up: not enabled anyway, and weights are
-       * subtracted from each other) */
-      if (rw != INT_MAX)
-        w = MAX(w, rw);
+      w = MAX(w, rw);
     }
   }
   return w;
@@ -822,8 +819,6 @@ linuxdvb_frontend_get_priority ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags
   int r = mpegts_input_get_priority(mi, mm, flags);
   if (ls)
     r += linuxdvb_satconf_get_priority(ls, mm);
-  if (mm)
-    r += linuxdvb_path_fixed_first(mi, mm);
   return r;
 }
 
@@ -933,7 +928,6 @@ linuxdvb_frontend_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
   return r;
 }
 
-#if ENABLE_LINUXDVB_NEUMO
 /* the tuner setting up the RF input of the master tuner (the master or one
  * of its slaves, ls_drive) has not tuned yet: the driver lets a tuner join
  * the input as a slave only after that (DTV_SET_SEC_CONFIGURED) */
@@ -944,7 +938,6 @@ linuxdvb_frontend_rf_input_in_setup ( linuxdvb_frontend_t *master )
 
   return ((linuxdvb_frontend_t *)(ls->ls_drive ?: ls->ls_frontend))->lfe_in_setup;
 }
-#endif
 
 #if ENABLE_LINUXDVB_NEUMO
 /* lfe and lfe2 are master and slave, or slaves of one master: the loop of
@@ -1087,7 +1080,7 @@ linuxdvb_frontend_on_rf_input ( linuxdvb_frontend_t *master, linuxdvb_frontend_t
 }
 
 /* the weight of what uses the RF input of the master tuner (the master and
- * its slaves); a tuner being set up is not to be taken (INT_MAX) */
+ * its slaves), or of what the input is being set up for */
 static int
 linuxdvb_frontend_rf_input_weight
   ( linuxdvb_frontend_t *master, mpegts_mux_t *mm, int flags, int weight )
@@ -1097,14 +1090,23 @@ linuxdvb_frontend_rf_input_weight
   linuxdvb_frontend_t *lfe2;
   int w = 0;
 
-  LINUXDVB_FOREACH_FRONTEND(th, la, lfe2) {
-    if (!linuxdvb_frontend_on_rf_input(master, lfe2))
-      continue;
-    if (lfe2->lfe_in_setup)
-      return INT_MAX;
-    w = MAX(w, mpegts_input_get_weight((mpegts_input_t *)lfe2, mm, flags, weight));
-  }
+  LINUXDVB_FOREACH_FRONTEND(th, la, lfe2)
+    if (linuxdvb_frontend_on_rf_input(master, lfe2))
+      w = MAX(w, mpegts_input_get_weight((mpegts_input_t *)lfe2, mm, flags, weight));
   return w;
+}
+
+/* the weight of what the RF path of a tuner is being set up for: whatever
+ * uses the input, because a slave counts on the setup of its master */
+static int
+linuxdvb_frontend_setup_weight
+  ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int flags, int weight )
+{
+  linuxdvb_frontend_t *master = lfe->lfe_master ? linuxdvb_frontend_master(lfe) : lfe;
+
+  if (lfe->lfe_type != DVB_TYPE_S || master == NULL)
+    return mpegts_input_get_weight((mpegts_input_t *)lfe, mm, flags, weight);
+  return linuxdvb_frontend_rf_input_weight(master, mm, flags, weight);
 }
 
 int
@@ -1113,15 +1115,15 @@ linuxdvb_frontend_rf_input_path
 {
   linuxdvb_frontend_t *master = lfe->lfe_master ? linuxdvb_frontend_master(lfe) : lfe;
   linuxdvb_satconf_t *ls;
-  int path, w;
+  int path;
 
   if (lfe->lfe_type != DVB_TYPE_S || master == NULL || master->lfe_type != DVB_TYPE_S ||
       (ls = master->lfe_satconf) == NULL || master->lfe_refcount <= 0 ||
       ls->ls_mmi == NULL || ls->ls_mmi_lse == NULL)
     return MM_PATH_NONE;
-  /* (INT_MAX: the input is being set up and cannot be joined yet) */
-  w = linuxdvb_frontend_rf_input_weight(master, mm, flags, weight);
-  if (w == INT_MAX || weight > w)
+  /* (while the input is being set up, it cannot be joined yet) */
+  if (linuxdvb_frontend_rf_input_in_setup(master) ||
+      weight > linuxdvb_frontend_rf_input_weight(master, mm, flags, weight))
     return MM_PATH_NONE;
   path = linuxdvb_path_of_ele(ls->ls_mmi_lse);
   return linuxdvb_satconf_match_mux(ls, mm, path) ? path : MM_PATH_NONE;
@@ -1241,21 +1243,26 @@ linuxdvb_frontend_usable
     return w;
   if (access(lfe->lfe_fe_path, R_OK | W_OK))
     return MI_IS_ENABLED_NEVER;
+#if ENABLE_LINUXDVB_NEUMO
+  if (linuxdvb_frontend_blindscan_busy(lfe))
+    return MI_IS_ENABLED_RETRY;
+#endif
   if (mm == NULL)
     return MI_IS_ENABLED_OK;
   /* a mux tuned for its BBFrames: only a frontend whose driver puts them out */
   if (idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) && ((dvb_mux_t *)mm)->lm_frames &&
       !lfe->lfe_supports_bbframes)
     return MI_IS_ENABLED_NEVER;
-  /* (it is set up for this mux - its dish may be on its way for a minute:
-   * what joins it meanwhile waits with it, as its first client does) */
+  /* The tuner is being set up for another mux, which takes up to a minute if
+   * the dish has to move. An equal or lighter subscription waits for that. A
+   * heavier one takes the tuner, just as it takes one that receives: a viewer
+   * who zaps away from a moving dish does not wait for its arrival because
+   * the mux is kept warm. What joins the tuner for the mux that it is set up
+   * for waits with it, as its first client does. */
   if (lfe->lfe_in_setup &&
-      !(mm->mm_active && mm->mm_active->mmi_input == (mpegts_input_t *)lfe))
+      !(mm->mm_active && mm->mm_active->mmi_input == (mpegts_input_t *)lfe) &&
+      weight <= linuxdvb_frontend_setup_weight(lfe, mm, flags, weight))
     return MI_IS_ENABLED_RETRY;
-#if ENABLE_LINUXDVB_NEUMO
-  if (linuxdvb_frontend_blindscan_busy(lfe))
-    return MI_IS_ENABLED_RETRY;
-#endif
   return MI_IS_ENABLED_OK;
 }
 
@@ -1319,26 +1326,29 @@ linuxdvb_frontend_is_enabled
         }
         return MI_IS_ENABLED_RETRY; /* prefer master */
       }
+      if (linuxdvb_satconf_match_mux(lfe2->lfe_satconf, mm, path)) {
 #if ENABLE_LINUXDVB_NEUMO
-      /* not while the input is being set up (rotor, RF input busy) */
-      if (linuxdvb_frontend_rf_port(lfe) && linuxdvb_frontend_rf_input_in_setup(lfe2))
-        return MI_IS_ENABLED_RETRY;
+        /* it can only join the input once that has been set up (rotor, RF input
+         * busy), unless it is the tuner that is doing so, which then starts
+         * again */
+        if (linuxdvb_frontend_rf_port(lfe) && !lfe->lfe_in_setup &&
+            linuxdvb_frontend_rf_input_in_setup(lfe2))
+          return MI_IS_ENABLED_RETRY;
 #endif
-      if (linuxdvb_satconf_match_mux(lfe2->lfe_satconf, mm, path))
         goto ok;
-      /* the input is set up for another mux */
+      }
+      /* the input is set up for another mux, or being set up for one */
       return linuxdvb_frontend_rf_input_take(lfe, lfe2, mm, flags, weight, fallback);
     }
     if (linuxdvb_frontend_slave_of(lfe2, lfe) && lfe2->lfe_refcount > 0) {
       if (lfe->lfe_satconf == NULL)
         return MI_IS_ENABLED_NEVER;
-#if ENABLE_LINUXDVB_NEUMO
-      /* the master joins a slave's input: not while it is being set up */
-      if (linuxdvb_frontend_rf_port(lfe) && linuxdvb_frontend_rf_input_in_setup(lfe))
-        return MI_IS_ENABLED_RETRY;
-#endif
-      if (linuxdvb_satconf_match_mux(lfe->lfe_satconf, mm, path))
+      if (linuxdvb_satconf_match_mux(lfe->lfe_satconf, mm, path)) {
+        /* the master joins a slave's input: not while it is being set up */
+        if (linuxdvb_frontend_rf_input_in_setup(lfe))
+          return MI_IS_ENABLED_RETRY;
         goto ok;
+      }
       return linuxdvb_frontend_rf_input_take(lfe, lfe, mm, flags, weight, fallback);
     }
   }
@@ -1362,8 +1372,6 @@ linuxdvb_frontend_weight_but ( linuxdvb_frontend_t *lfe, const mpegts_mux_t *mm 
   const th_subscription_t *ths;
   int w = 0;
 
-  if (lfe->lfe_in_setup)
-    return INT_MAX;
   tvh_mutex_lock(&mi->mi_output_lock);
   LIST_FOREACH(mmi, &mi->mi_mux_active, mmi_active_link)
     if (mmi->mmi_mux != mm)
@@ -1601,12 +1609,71 @@ linuxdvb_frontend_live_close ( linuxdvb_frontend_t *lfe )
 }
 #endif
 
+/*
+ * What has become of the tune of mm. It has failed if it did not find the
+ * carrier in its time, or if it lost the carrier and has not got it back. A
+ * tune that has not had its time yet says nothing (a viewer may zap away at
+ * once), nor does a blind tune at another frequency than that of the mux.
+ */
+enum {
+  LINUXDVB_TUNE_OPEN,       /* it has a lock, or still has time to find one */
+  LINUXDVB_TUNE_NO_LOCK,    /* it never had one */
+  LINUXDVB_TUNE_LOST_LOCK,  /* it had one */
+};
+
+/* The RF path of the tuner is still being set up, its dish may be on the way.
+ * A slave has the path of its master. Without the Neumo driver it tunes at
+ * once and does not wait for the master, but it cannot receive anything yet */
+static int
+linuxdvb_frontend_path_waits ( linuxdvb_frontend_t *lfe )
+{
+  linuxdvb_satconf_t *ls = linuxdvb_frontend_rf_satconf(lfe);
+
+  return lfe->lfe_in_setup ||
+         (ls != NULL && ls->ls_mmi != NULL && ls->ls_mmi->mmi_input == (mpegts_input_t *)lfe &&
+          ((linuxdvb_frontend_t *)(ls->ls_drive ?: ls->ls_frontend))->lfe_in_setup);
+}
+
+static int
+linuxdvb_frontend_tune_state ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
+{
+  int grace;
+
+  if (!lfe->lfe_ready || linuxdvb_frontend_path_waits(lfe) ||
+      !dvb_mux_own_tune(mm) || lfe->lfe_blind_moved)
+    return LINUXDVB_TUNE_OPEN;
+  if (lfe->lfe_locked)
+    return lfe->lfe_lost && mclk() - lfe->lfe_lost >= sec2mono(LINUXDVB_LOST_LOCK) ?
+           LINUXDVB_TUNE_LOST_LOCK : LINUXDVB_TUNE_OPEN;
+  /* (BBFrames flow as soon as the demodulator has its lock) */
+  if (lfe->lfe_tune_start <= 0 || (lfe->lfe_bbframes && (lfe->lfe_status & FE_HAS_LOCK)))
+    return LINUXDVB_TUNE_OPEN;
+  grace = lfe->mi_get_grace((mpegts_input_t *)lfe, mm);
+  grace = MAX(grace - LINUXDVB_TUNE_LATE, (grace + 1) / 2);
+  return mclk() - lfe->lfe_tune_start >= sec2mono(grace) ? LINUXDVB_TUNE_NO_LOCK :
+                                                           LINUXDVB_TUNE_OPEN;
+}
+
+/* (mi_tune_state) */
+static int
+linuxdvb_frontend_get_tune_state ( mpegts_input_t *mi, mpegts_mux_t *mm )
+{
+  linuxdvb_frontend_t *lfe = (linuxdvb_frontend_t *)mi;
+
+  if (linuxdvb_frontend_path_waits(lfe))
+    return MI_TUNE_WAITS;
+  return linuxdvb_frontend_tune_state(lfe, mm) == LINUXDVB_TUNE_OPEN ? MI_TUNE_RUNS : MI_TUNE_DEAD;
+}
+
 static void
 linuxdvb_frontend_stop_mux
   ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi )
 {
   char buf1[256];
   linuxdvb_frontend_t *lfe = (linuxdvb_frontend_t*)mi, *lfe2, *counted;
+#if ENABLE_MPEGTS_DVB
+  int state, path;
+#endif
 
   if (lfe->lfe_master)
     assert(lfe->lfe_type == DVB_TYPE_S);
@@ -1615,17 +1682,18 @@ linuxdvb_frontend_stop_mux
   tvhdebug(LS_LINUXDVB, "%s - stopping %s", buf1, mmi->mmi_mux->mm_nicename);
 
 #if ENABLE_LINUXDVB_NEUMO
-  /* (the C/N of this start of the mux: its last word; none at all in a
-   * while: no carrier through that way, or one the demodulator did not
-   * lock on - but not where a blind tune looked at another frequency than
-   * the mux had) */
-  if (lfe->lfe_cn_next && lfe->lfe_cn_n == 0 && lfe->lfe_cn_start &&
-      mclk() - lfe->lfe_cn_start >= sec2mono(LINUXDVB_CN_NOCARRIER) &&
-      !(lfe->lfe_blind_moved && !lfe->lfe_locked))
+  /* The C/N at the end of the tune. If there was none at all in a tune that
+   * took long enough, there is no carrier through this way, or one the
+   * demodulator did not lock on. That does not apply if it did lock: then the
+   * tuner just does not report the C/N in dB. Nor does it apply to a blind tune
+   * at another frequency than that of the mux. */
+  if (lfe->lfe_cn_n > 0) {
+    linuxdvb_frontend_cn_tell(lfe, mmi->mmi_mux, 1);
+  } else if (lfe->lfe_cn_next && lfe->lfe_cn_start && !lfe->lfe_locked && !lfe->lfe_blind_moved &&
+             mclk() - lfe->lfe_cn_start >= sec2mono(LINUXDVB_CN_NOCARRIER)) {
     dvb_mux_cn_seen(mmi->mmi_mux, mmi->mmi_mux->mm_path_tune, 0,
                     lfe->lfe_cn_carrier ? DVB_MUX_CN_NOLOCK : DVB_MUX_CN_NOCARRIER, 0);
-  else
-    linuxdvb_frontend_cn_tell(lfe, mmi->mmi_mux, 1);
+  }
   lfe->lfe_cn_next = 0;
 #endif
 
@@ -1639,20 +1707,22 @@ linuxdvb_frontend_stop_mux
   }
 
 #if ENABLE_MPEGTS_DVB
-  /* a tune that did not lock in its grace time failed with these
-   * parameters - for a viewer, a recording or the EPG as for a scan (the
-   * NIT may change them after a day of such, dvb_mux_tuning_trusted());
-   * one stopped sooner tells nothing (a zap away), nor does a blind tune at
-   * another frequency than the mux had */
-  if (lfe->lfe_ready && !lfe->lfe_locked && lfe->lfe_tune_start > 0 &&
-      mclk() - lfe->lfe_tune_start >= sec2mono(mi->mi_get_grace(mi, mmi->mmi_mux)) &&
-      dvb_mux_own_tune(mmi->mmi_mux) && !lfe->lfe_blind_moved &&
-      idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class)) {
-    int path = linuxdvb_frontend_get_path(mi, mmi->mmi_mux);
-    dvb_mux_tuning_failed((dvb_mux_t *)mmi->mmi_mux);
-    /* ... through its way: the other one is taken while this failed */
-    if (path != MM_PATH_NONE)
-      mmi->mmi_mux->mm_path_nolock[path] = mclk();
+  /* A tune that found no carrier failed with these parameters, for a viewer,
+   * a recording or the EPG as for a scan (after a day of such tunes the NIT
+   * may change them, dvb_mux_tuning_trusted()), and it failed through its
+   * way: the other one is taken in the next minutes. If the reception was
+   * lost in the course of the tune (rain, say), that is no fault of the
+   * parameters, but the other way is taken then, too. */
+  if (idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class) &&
+      (state = linuxdvb_frontend_tune_state(lfe, mmi->mmi_mux)) != LINUXDVB_TUNE_OPEN) {
+    path = linuxdvb_frontend_get_path(mi, mmi->mmi_mux);
+    if (state == LINUXDVB_TUNE_NO_LOCK)
+      dvb_mux_tuning_failed((dvb_mux_t *)mmi->mmi_mux);
+    if (path != MM_PATH_NONE) {
+      mmi->mmi_mux->mm_path_nolock[path] = getmonoclock();
+      if (state == LINUXDVB_TUNE_NO_LOCK)
+        mmi->mmi_mux->mm_path_locked[path] = 0;
+    }
   }
 #endif
   /* (no tune of it runs: no way of one either) */
@@ -1662,6 +1732,7 @@ linuxdvb_frontend_stop_mux
   /* Not locked */
   lfe->lfe_ready   = 0;
   lfe->lfe_locked  = 0;
+  lfe->lfe_lost    = 0;
   lfe->lfe_status  = 0;
   lfe->lfe_status2 = 0;
 
@@ -1869,8 +1940,6 @@ linuxdvb_frontend_start_mux
   linuxdvb_frontend_t *lfe = (linuxdvb_frontend_t*)mi, *lfe2, *master = NULL;
   int res, f;
 
-  assert(lfe->lfe_in_setup == 0);
-
   /* an input stream tuned directly: the tuning of its transponder */
   dvb_mux_isi_follow(mmi->mmi_mux);
 
@@ -1878,6 +1947,9 @@ linuxdvb_frontend_start_mux
    * heavier subscription */
   if (linuxdvb_frontend_rf_input_make_room(lfe, mmi, weight))
     return SM_CODE_NO_FREE_ADAPTER;
+
+  /* (a master counted as being set up while its slave set the input up) */
+  assert(lfe->lfe_in_setup == 0);
 
   /* the way this tune takes: the satconf tunes through its element */
   {
@@ -1892,15 +1964,16 @@ linuxdvb_frontend_start_mux
 #if ENABLE_LINUXDVB_NEUMO
   /* the C/N of this start of the mux (DVB-S): its tunes - a search anew
    * tunes again - count together */
-  lfe->lfe_cn_sum = 0;
+  memset(lfe->lfe_cn_part, 0, sizeof(lfe->lfe_cn_part));
+  lfe->lfe_cn_now = 0;
   lfe->lfe_cn_n = 0;
-  lfe->lfe_cn_fec = 0;
   lfe->lfe_cn_from = 0;
   lfe->lfe_cn_carrier = 0;
   lfe->lfe_cn_start = 0;
   lfe->lfe_cn_next = idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class)
                      ? mclk() + sec2mono(LINUXDVB_MODCOD_EVERY) : 0;
 #endif
+  lfe->lfe_lost = 0;
   /* the data of this start of the mux: windows from the lock on */
   memset(&lfe->lfe_q, 0, sizeof(lfe->lfe_q));
   lfe->lfe_blind_moved = idnode_is_instance(&mmi->mmi_mux->mm_id, &dvb_mux_dvbs_class) &&
@@ -1953,6 +2026,7 @@ linuxdvb_frontend_start_mux
 
 end:
   if (res) {
+    linuxdvb_path_tune_failed(mmi, mmi->mmi_mux->mm_path_tune);
     mmi->mmi_mux->mm_path_tune = MM_PATH_NONE;
     lfe->lfe_in_setup = 0;
     lfe->lfe_refcount--;
@@ -2337,34 +2411,54 @@ linuxdvb_frontend_modcods ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm )
 }
 
 /*
- * The C/N of the tune through its way (mm_path_tune: the fixed dish or
- * the rotor), to the transponder (dvb_mux_cn_seen): the mean of what the
- * demodulator estimates from a moment after it found the carrier - also
- * while the FEC does not lock, which tells a way too weak for the MODCOD
- * (that is told with it). Not on another carrier than the mux's
+ * Reports the C/N of the tune through its way (mm_path_tune: the fixed dish or
+ * the rotor) to the transponder (dvb_mux_cn_seen). This is the mean of what the
+ * demodulator has estimated in the last seconds (lfe_cn_part), beginning a
+ * moment after it has found the carrier. The time without a lock of the FEC is
+ * included, as it shows that the way is too weak for the MODCOD. The state of
+ * the FEC at the end is reported as well.
+ *
+ * Nothing is reported for another carrier than that of the mux.
  */
 static void
 linuxdvb_frontend_cn_tell ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int last )
 {
-  if (lfe->lfe_cn_n == 0 || mm == NULL)
+  const char *way, *fec_text;
+  int64_t sum = 0;
+  int i, part, n = 0, fec = 0;
+  double cn;
+
+  if (mm == NULL)
     return;
   /* (a blind tune at another frequency than the mux had, without a lock
    * there, does not measure the C/N of the mux) */
   if (lfe->lfe_blind_moved && !lfe->lfe_locked)
     return;
-  const char *way = mm->mm_path_tune == MM_PATH_ROTOR ? "rotor" : "fixed dish";
-  const char *fec = lfe->lfe_cn_fec ? "" : ", no FEC lock";
-  double cn = lfe->lfe_cn_sum / lfe->lfe_cn_n / 1000.0;
+  /* (from the newest part back to the oldest one) */
+  for (i = 0; i < LINUXDVB_CN_PARTS; i++) {
+    part = (lfe->lfe_cn_now + LINUXDVB_CN_PARTS - i) % LINUXDVB_CN_PARTS;
+    if (lfe->lfe_cn_part[part].n == 0)
+      continue;
+    if (n == 0)
+      fec = lfe->lfe_cn_part[part].fec;
+    sum += lfe->lfe_cn_part[part].sum;
+    n   += lfe->lfe_cn_part[part].n;
+  }
+  if (n == 0)
+    return;
+  way = mm->mm_path_tune == MM_PATH_ROTOR ? "rotor" : "fixed dish";
+  fec_text = fec ? "" : ", no FEC lock";
+  cn = sum / n / 1000.0;
 
   /* (logged at the end of the tune, not each time a running one tells) */
   if (last)
     tvhdebug(LS_LINUXDVB, "%s - C/N through the %s: %.2f dB, %d samples%s",
-             mm->mm_nicename, way, cn, lfe->lfe_cn_n, fec);
+             mm->mm_nicename, way, cn, n, fec_text);
   else
     tvhtrace(LS_LINUXDVB, "%s - C/N through the %s: %.2f dB, %d samples%s",
-             mm->mm_nicename, way, cn, lfe->lfe_cn_n, fec);
-  dvb_mux_cn_seen(mm, mm->mm_path_tune, (int)(lfe->lfe_cn_sum / lfe->lfe_cn_n / 10),
-                  lfe->lfe_cn_fec ? DVB_MUX_CN_FEC : DVB_MUX_CN_NOFEC, lfe->lfe_cn_n);
+             mm->mm_nicename, way, cn, n, fec_text);
+  dvb_mux_cn_seen(mm, mm->mm_path_tune, (int)(sum / n / 10),
+                  fec ? DVB_MUX_CN_FEC : DVB_MUX_CN_NOFEC, n);
 }
 
 static void
@@ -2373,11 +2467,24 @@ linuxdvb_frontend_cn_sample
 {
   if (lfe->lfe_cn_next == 0 || mm == NULL || mm->mm_path_tune <= MM_PATH_NONE)
     return;
-  if (other || !(fe_status & FE_HAS_CARRIER) || scale != SIGNAL_STATUS_SCALE_DECIBEL) {
+  /* A part is full. The mean is reported, and the next part replaces the oldest
+   * one. This also happens while there is no carrier, because the old samples
+   * would stay otherwise */
+  if (mclk() >= lfe->lfe_cn_next) {
+    linuxdvb_frontend_cn_tell(lfe, mm, 0);
+    lfe->lfe_cn_next = mclk() + sec2mono(LINUXDVB_MODCOD_EVERY);
+    lfe->lfe_cn_now = (lfe->lfe_cn_now + 1) % LINUXDVB_CN_PARTS;
+    memset(&lfe->lfe_cn_part[lfe->lfe_cn_now], 0, sizeof(lfe->lfe_cn_part[0]));
+  }
+  if (other || !(fe_status & FE_HAS_CARRIER)) {
     lfe->lfe_cn_from = 0;
     return;
   }
   lfe->lfe_cn_carrier = 1;
+  if (scale != SIGNAL_STATUS_SCALE_DECIBEL) {
+    lfe->lfe_cn_from = 0;
+    return;
+  }
   /* (no estimate of the driver: no definite lock of the demodulator - its
    * placeholder through the multiplier of the setting, as snr came) */
   if (snr <= sig_multiply(LINUXDVB_CN_NONE, lfe->lfe_snr_multiplier))
@@ -2386,14 +2493,11 @@ linuxdvb_frontend_cn_sample
     lfe->lfe_cn_from = mclk() + sec2mono(LINUXDVB_CN_SETTLE);
   if (mclk() < lfe->lfe_cn_from)
     return;
-  lfe->lfe_cn_sum += snr;
-  lfe->lfe_cn_n++;
+  lfe->lfe_cn_part[lfe->lfe_cn_now].sum += snr;
+  lfe->lfe_cn_part[lfe->lfe_cn_now].n++;
   if (fe_status & FE_HAS_LOCK)
-    lfe->lfe_cn_fec = 1;
-  if (mclk() >= lfe->lfe_cn_next) {
-    lfe->lfe_cn_next = mclk() + sec2mono(LINUXDVB_MODCOD_EVERY);
-    linuxdvb_frontend_cn_tell(lfe, mm, 0);
-  }
+    lfe->lfe_cn_part[lfe->lfe_cn_now].fec = 1;
+  lfe->lfe_cn_n++;
 }
 
 /*
@@ -2699,29 +2803,32 @@ linuxdvb_frontend_search_again ( linuxdvb_frontend_t *lfe, fe_status_t fe_status
 
 /*
  * The data of a tune through its way (DVB-S, a position a fixed dish and
- * a rotor both reach, or one of them): its errors - the continuity and
- * transport errors of the transponder and of its running sub-muxes (they
- * count what their stages lose as transport errors, submux_monitor_cb) -
- * and the packets of its streams go to the meter (dvb_path_meter.h), and
- * its windows to the transponder (dvb_mux_quality_seen)
+ * a rotor both reach, or one of them): the errors of the reception, on the
+ * transponder and on its running sub-muxes (mmi_rx_errors), and the packets
+ * of its streams go to the meter (dvb_path_meter.h), and its windows to the
+ * transponder (dvb_mux_quality_seen)
  */
 
 /* by how much the errors of mm and of its running sub-muxes grew since the
  * last look, and the packets of mm. Each by itself: the counters live as
  * long as the instance, a sub-mux that starts brings those of earlier (the
- * first look at a start only takes them; fewer than before: cleared) */
+ * first look at a start only takes them). dropped is set if this computer
+ * has lost data of one of them since */
 static void
-linuxdvb_frontend_q_count ( mpegts_mux_t *mm, int depth, uint32_t *errors, uint32_t *packets )
+linuxdvb_frontend_q_count
+  ( mpegts_mux_t *mm, int depth, uint32_t *errors, uint32_t *packets, int *dropped )
 {
   mpegts_mux_instance_t *mmi = mm->mm_active;
   mpegts_mux_t *sub;
   uint32_t e, p;
 
   if (mmi) {
-    e = (uint32_t)atomic_get(&mmi->tii_stats.cc) + (uint32_t)atomic_get(&mmi->tii_stats.te);
+    if (atomic_exchange(&mmi->mmi_rx_dropped, 0))
+      *dropped = 1;
+    e = (uint32_t)atomic_get(&mmi->mmi_rx_errors);
     p = (uint32_t)atomic_get(&mmi->mmi_es_packets);
     if (mmi->mmi_q_seen) {
-      *errors += e > mmi->mmi_q_errors ? e - mmi->mmi_q_errors : 0;
+      *errors += e - mmi->mmi_q_errors;
       if (depth == 0)
         *packets += p - mmi->mmi_q_packets;
     }
@@ -2732,7 +2839,7 @@ linuxdvb_frontend_q_count ( mpegts_mux_t *mm, int depth, uint32_t *errors, uint3
   if (depth < 3)
     MPEGTS_SUBMUX_FOREACH(sub, mm)
       if (sub->mm_active)
-        linuxdvb_frontend_q_count(sub, depth + 1, errors, packets);
+        linuxdvb_frontend_q_count(sub, depth + 1, errors, packets, dropped);
 }
 
 /* the way whose data are bad just now, MM_PATH_NONE else */
@@ -2740,12 +2847,17 @@ static int
 linuxdvb_frontend_q_sample ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int locked )
 {
   uint32_t errors = 0, packets = 0;
-  int path;
+  int path, dropped = 0;
 
   if (mm == NULL || (path = mm->mm_path_tune) <= MM_PATH_NONE || path >= MM_PATHS ||
       !idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class))
     return MM_PATH_NONE;
-  linuxdvb_frontend_q_count(mm, 0, &errors, &packets);
+  linuxdvb_frontend_q_count(mm, 0, &errors, &packets, &dropped);
+  /* (what this computer has lost says nothing about the way) */
+  if (dropped) {
+    dvb_path_meter_drop(&lfe->lfe_q, mono2sec(mclk()));
+    return MM_PATH_NONE;
+  }
   if (dvb_path_meter_feed(&lfe->lfe_q, mono2sec(mclk()), locked, errors, packets) &&
       dvb_mux_quality_seen(mm, path, &lfe->lfe_q))
     return path;
@@ -2942,6 +3054,14 @@ linuxdvb_frontend_monitor ( void *aux )
     other = linuxdvb_frontend_other_carrier(lfe, mm, &other_freq);
 #endif
 
+  /* since when a tune that had its lock is without one (BBFrames flow
+   * without the packet delineator: for them the demodulator counts) */
+  if (!lfe->lfe_locked ||
+      (!other && (lfe->lfe_bbframes ? (fe_status & FE_HAS_LOCK) != 0 : status == SIGNAL_GOOD)))
+    lfe->lfe_lost = 0;
+  else if (lfe->lfe_lost == 0)
+    lfe->lfe_lost = mclk();
+
   /* a scan of the mux runs: whether the tuner has a lock now (on its carrier)
    * is one thing the scan keeps (its level and its SNR follow below, once
    * they are read) */
@@ -2972,11 +3092,19 @@ linuxdvb_frontend_monitor ( void *aux )
 #endif
       tvhdebug(LS_LINUXDVB, "%s - locked", buf);
       lfe->lfe_locked = 1;
-      /* its way works again */
+      /* its way works again: neither a tune that failed counts any longer,
+       * nor a scan that found no carrier (it has no SNR) */
       {
         int path = linuxdvb_frontend_get_path((mpegts_input_t *)lfe, mm);
-        if (path != MM_PATH_NONE)
+        if (path != MM_PATH_NONE) {
           mm->mm_path_nolock[path] = 0;
+          mm->mm_path_locked[path] = 1;
+          if (mm->mm_path[path].result == MM_SCAN_FAIL &&
+              mm->mm_path[path].snr_scale == SIGNAL_STATUS_SCALE_UNKNOWN) {
+            mm->mm_path[path].result = MM_SCAN_NONE;
+            idnode_changed(&mm->mm_id);
+          }
+        }
       }
       int params_read = 0, blind = 0;
 #if ENABLE_LINUXDVB_NEUMO
@@ -3275,8 +3403,13 @@ linuxdvb_frontend_monitor ( void *aux )
   }
 
   /* (the last thing here: the tune may be over then) */
-  if (bad_path != MM_PATH_NONE)
+  if (bad_path != MM_PATH_NONE) {
+#if ENABLE_LINUXDVB_NEUMO
+    /* the C/N may decide between the ways, so it is brought up to date first */
+    linuxdvb_frontend_cn_tell(lfe, mm, 0);
+#endif
     linuxdvb_path_move(lfe, mm, bad_path);
+  }
 }
 
 typedef struct linuxdvb_pid {
@@ -3514,6 +3647,7 @@ linuxdvb_frontend_input_thread ( void *aux )
         continue;
       if (errno == EOVERFLOW) {
         tvhwarn(LS_LINUXDVB, "%s - read() EOVERFLOW", name);
+        mpegts_input_data_lost(mmi);
         continue;
       }
       tvherror(LS_LINUXDVB, "%s - read() error %d (%s)",
@@ -4545,7 +4679,9 @@ linuxdvb_frontend_create
   lfe->mi_get_weight   = linuxdvb_frontend_get_weight;
   lfe->mi_get_priority = linuxdvb_frontend_get_priority;
   lfe->mi_get_path     = linuxdvb_frontend_get_path;
+  lfe->mi_tune_path    = linuxdvb_path_next;
   lfe->mi_join_ok      = linuxdvb_path_join_ok;
+  lfe->mi_tune_state   = linuxdvb_frontend_get_tune_state;
   lfe->mi_get_grace    = linuxdvb_frontend_get_grace;
   lfe->mi_get_grace_locked = linuxdvb_frontend_get_grace_locked;
 

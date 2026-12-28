@@ -181,6 +181,15 @@ linuxdvb_satconf_class_orbitalpos_get ( void *p )
   return &n;
 }
 
+/* it is not known yet whether the new command confirms an arrival */
+static void
+linuxdvb_satconf_class_extcmd_notify ( void *o, const char *lang )
+{
+  linuxdvb_satconf_t *ls = o;
+
+  ls->ls_ext_tells = 0;
+}
+
 static int
 linuxdvb_satconf_class_orbitalpos_set
   ( void *p, const void *v )
@@ -861,8 +870,21 @@ const idclass_t linuxdvb_satconf_advanced_class =
       .type     = PT_STR,
       .id       = "external_cmd",
       .name     = N_("External rotor command"),
-      .desc     = N_("Command to move the dish with an external command."),
+      .desc     = N_("Command that moves the dish. It is run with the position, "
+                     "the longitude of the satellite and the motor angle, and "
+                     "prints how many seconds the move takes, or 0 if the dish "
+                     "is already there. It has 10 seconds to answer, and an "
+                     "answer that is not a number means that the dish cannot go "
+                     "there. When the time of the move is over it is run again: "
+                     "if the dish has not arrived, the command should send it "
+                     "off again and print the time that is left. A command that "
+                     "never prints 0 is not asked again after a few moves, and "
+                     "only the time it prints counts. Run with the word 'where' "
+                     "alone, the command must not move the dish; it prints the "
+                     "position the dish stands at, or -1 if it stands at none "
+                     "of them."),
       .off      = offsetof(linuxdvb_satconf_t, ls_rotor_extcmd),
+      .notify   = linuxdvb_satconf_class_extcmd_notify,
       .opts     = PO_ADVANCED,
       .def.i    = 0
     },
@@ -1020,6 +1042,20 @@ linuxdvb_satconf_cancel_diseqc ( linuxdvb_satconf_t *ls )
   ls->ls_diseqc_lse = NULL;
   ls->ls_diseqc_again = 0;
   ls->ls_diseqc_orphan = 0;
+}
+
+/* where the dish of the satconf stands is not known: the next tune through
+ * a rotor sends it to its position (an external command finds it there,
+ * or drives it back) */
+void
+linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls )
+{
+  ls->ls_last_orbital_pos = 0;
+  ls->ls_last_rotor_slot = 0;
+  ls->ls_last_queued_pos = 0;
+  ls->ls_last_queued_slot = 0;
+  ls->ls_rotor_arrival = 0;
+  ls->ls_ext_check = 0;
 }
 
 /* ... because the device it was sent through goes: a rotor fed by the LNB
@@ -1345,12 +1381,12 @@ linuxdvb_satconf_ele_tune ( linuxdvb_satconf_ele_t *lse )
     if (r < 0) return r;
 
     /* Pending: the next device after the wait, or this one again (its
-     * command did not answer yet) */
+     * command did not answer yet, or is to say whether the dish has arrived) */
     if (r != 0) {
       ls->ls_active_diseqc = lds[i];
       ls->ls_diseqc_lse = lse;
       ls->ls_diseqc_fe = (mpegts_input_t *)lfe;
-      if (lds[i] == lse->lse_rotor && !ls->ls_diseqc_again)
+      if (lds[i] == lse->lse_rotor && ls->ls_diseqc_again != LINUXDVB_AGAIN_ANSWER)
         ls->ls_rotor_arrival = mclk() + sec2mono(r);
       /* the time the polarizer asks for is known only now: the grace time
        * had its answer only (linuxdvb_lnb_polarizer_grace) */
@@ -1572,9 +1608,10 @@ linuxdvb_satconf_blindscan_rf_input
  * sends it. With global_lock. The ms the move takes, the blindscan waits
  * them without the lock; 0: no rotor, or the dish stands there; -1: it
  * could not be sent. *again: called again after the time told, waited
- * without the lock - the RF input is still busy, or the external rotor
+ * without the lock - the RF input is still busy, the external rotor
  * command has not answered yet (then its answer is looked for; the switch
- * is not sent again). st: zero at the first call.
+ * is not sent again), or it is to say whether the dish has arrived. st:
+ * zero at the first call.
  *
  * Every blindscan begins here, with or without a rotor, as the start of a
  * mux begins (linuxdvb_satconf_start_mux): a wait a stopped mux left ends -
@@ -1593,18 +1630,23 @@ linuxdvb_satconf_blindscan_rotor
 {
   linuxdvb_satconf_t *ls = lse->lse_parent;
   dvb_mux_t *lm;
-  int r = 0, vol, pol, band, f, pending;
+  int r = 0, vol, pol, band, f, pending, check;
 
   *again = 0;
-  pending = lse->lse_rotor && linuxdvb_rotor_extcmd_pending(lse->lse_rotor, ls);
-  if (!pending) {
+  if (!st->started) {
     linuxdvb_satconf_end_wait(ls, lfe);
     if (lse->lse_rotor)
       lse->lse_rotor->ld_start(lse->lse_rotor, NULL, ls, lse);
+    st->started = 1;
+  } else if (lse->lse_rotor && ls->ls_active_diseqc == lse->lse_rotor) {
+    /* (the blindscan itself has waited for the move it sent) */
+    linuxdvb_satconf_cancel_diseqc(ls);
   }
   if (lse->lse_rotor == NULL)
     return 0;
-  if (!pending && linuxdvb_rotor_positioned(lse->lse_rotor, ls))
+  pending = linuxdvb_rotor_extcmd_pending(lse->lse_rotor, ls);
+  check = linuxdvb_rotor_unconfirmed(lse->lse_rotor, ls);
+  if (!pending && !check && linuxdvb_rotor_positioned(lse->lse_rotor, ls))
     return 0;
   if (lse->lse_lnb == NULL)
     return -1;
@@ -1626,22 +1668,23 @@ linuxdvb_satconf_blindscan_rotor
   f    = lse->lse_lnb->lnb_freq(lse->lse_lnb, lm);
   vol  = pol;
   /* (a switch asks for no wait: linuxdvb_switch_tune) */
-  if (!pending && ls->ls_switch_rotor && lse->lse_switch)
+  if (!pending && !check && ls->ls_switch_rotor && lse->lse_switch)
     r = lse->lse_switch->ld_tune(lse->lse_switch, lm, ls, lse, vol, pol, band, f) < 0 ? -1 : 0;
   if (r >= 0) {
     ls->ls_diseqc_again = 0;
     r = lse->lse_rotor->ld_tune(lse->lse_rotor, lm, ls, lse, vol, pol, band, f);
     *again = r > 0 && ls->ls_diseqc_again;
-    ls->ls_diseqc_again = 0;
     /* (as linuxdvb_satconf_ele_tune: without a mux the end of the timer
      * books the position) */
-    if (r > 0 && !*again) {
+    if (r > 0 && ls->ls_diseqc_again != LINUXDVB_AGAIN_ANSWER) {
+      tvhinfo(LS_DISEQC, "blindscan: the dish moves to its position, %d s", r);
       ls->ls_rotor_arrival = mclk() + sec2mono(r);
       ls->ls_active_diseqc = lse->lse_rotor;
       ls->ls_diseqc_lse = lse;
       ls->ls_diseqc_fe = (mpegts_input_t *)lfe;
       mtimer_arm_rel(&ls->ls_diseqc_timer, linuxdvb_satconf_ele_tune_cb, lse, sec2mono(r));
     }
+    ls->ls_diseqc_again = 0;
   }
   free(lm);
   return r > 0 ? r * 1000 : r;
@@ -1657,19 +1700,6 @@ linuxdvb_satconf_blindscan_rotor_done ( linuxdvb_satconf_ele_t *lse )
   linuxdvb_satconf_cancel_diseqc(lse->lse_parent);
   if (lse->lse_rotor)
     lse->lse_rotor->ld_post(lse->lse_rotor, lse->lse_parent, lse);
-}
-
-/* where the dish of the satconf stands is not known: the next tune through
- * a rotor sends it to its position (an external command finds it there,
- * or drives it back) */
-void
-linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls )
-{
-  ls->ls_last_orbital_pos = 0;
-  ls->ls_last_rotor_slot = 0;
-  ls->ls_last_queued_pos = 0;
-  ls->ls_last_queued_slot = 0;
-  ls->ls_rotor_arrival = 0;
 }
 
 /*
@@ -1814,9 +1844,32 @@ linuxdvb_satconf_tune_failed ( linuxdvb_satconf_t *ls, int oneshot )
   if (mmi == NULL || mmi->mmi_input == NULL)
     return;
   mm = mmi->mmi_mux;
+  /* (the clients take the other way next, if there is one. This does not
+   * apply when the element of the mux is being removed) */
+  if (oneshot)
+    linuxdvb_path_tune_failed(mmi, mm->mm_path_tune);
   mmi->mmi_input->mi_error(mmi->mmi_input, mm, TSS_TUNING);
   if (oneshot)
     mpegts_mux_tune_failed(mm);
+}
+
+/* A tuner has set its RF path up after a wait, usually for the dish. Tuners
+ * that share the RF input could not join it until now. The scan queue of the
+ * network is told, as it would only learn of it when the first scan ends, and
+ * the other tuners would stand still until then */
+static void
+linuxdvb_satconf_setup_done ( linuxdvb_satconf_t *ls )
+{
+  const linuxdvb_frontend_t *lfe = (linuxdvb_frontend_t *)(ls->ls_drive ?: ls->ls_frontend);
+  linuxdvb_frontend_t *lfe2;
+
+  if (ls->ls_mmi == NULL || lfe->lfe_in_setup)
+    return;
+  /* (a slave that tuned at the start: its time to find a signal begins now) */
+  lfe2 = (linuxdvb_frontend_t *)ls->ls_mmi->mmi_input;
+  if (lfe2 != lfe && lfe2->lfe_tune_start > 0)
+    lfe2->lfe_tune_start = mclk();
+  mpegts_network_scan_soon(ls->ls_mmi->mmi_mux->mm_network, 0);
 }
 
 static void
@@ -1826,6 +1879,8 @@ linuxdvb_satconf_ele_tune_cb ( void *o )
 
   if (linuxdvb_satconf_ele_tune(lse))
     linuxdvb_satconf_tune_failed(lse->lse_parent, 1);
+  else
+    linuxdvb_satconf_setup_done(lse->lse_parent);
 }
 
 #if ENABLE_LINUXDVB_NEUMO
@@ -1842,6 +1897,8 @@ linuxdvb_satconf_rf_retry_cb ( void *o )
   lse = ls->ls_mmi_lse ?: linuxdvb_satconf_find_ele(ls, ls->ls_mmi->mmi_mux, MM_PATH_NONE);
   if (lse == NULL || linuxdvb_satconf_ele_tune(lse))
     linuxdvb_satconf_tune_failed(ls, 1);
+  else
+    linuxdvb_satconf_setup_done(ls);
 }
 #endif
 
@@ -1920,8 +1977,13 @@ linuxdvb_satconf_start_mux
 
   /* Diseqc: a wait of the mux before ends (the rotor of this one, if it is
    * on its way to the same position, is waited for, not sent again:
-   * linuxdvb_rotor_tune()) */
+   * linuxdvb_rotor_tune()). So does an external rotor command that has not
+   * answered yet, unless this mux waits for its answer too: a mux through an
+   * element without a rotor would leave it open, and the dish that it sends
+   * away would still count as standing at its old place */
   linuxdvb_satconf_end_wait(ls, lfe);
+  if (lse->lse_rotor == NULL || !linuxdvb_rotor_extcmd_pending(lse->lse_rotor, ls))
+    linuxdvb_rotor_extcmd_cancel(ls);
   ls->ls_mmi        = mmi;
   ls->ls_mmi_lse    = lse;
   ls->ls_diseqc_idx = 0;
@@ -2346,7 +2408,12 @@ linuxdvb_satconf_ele_class_rotortype_set ( void *o, const void *p )
   const char             *str = p; 
   if (ls->lse_rotor && !strcmp(str ?: "", ls->lse_rotor->ld_type))
     return 0;
-  if (ls->lse_rotor) linuxdvb_rotor_destroy(ls->lse_rotor);
+  if (ls->lse_rotor) {
+    /* (nobody would wait for the answer of its command any more) */
+    if (linuxdvb_rotor_extcmd_pending(ls->lse_rotor, ls->lse_parent))
+      linuxdvb_rotor_extcmd_cancel(ls->lse_parent);
+    linuxdvb_rotor_destroy(ls->lse_rotor);
+  }
   ls->lse_rotor = linuxdvb_rotor_create0(str, NULL, ls);
   return 1;
 }

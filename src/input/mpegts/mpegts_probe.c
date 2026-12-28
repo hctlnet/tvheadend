@@ -135,6 +135,7 @@ struct mpegts_probe {
   char                 pr_name[256];  /* of the mux at the start, for the thread */
   decap_kind_t         pr_kind;
   int                  pr_apply;      /* make the sub-muxes of what is found */
+  int                  pr_result;     /* it decides the scan result of the mux (probe_result) */
   int                  pr_held;       /* it holds the mux for its sub-muxes (probe_hold) */
   int                  pr_queued;     /* sub-muxes it put in the scan queue */
   int                  pr_scan_weight; /* and scan them so */
@@ -152,6 +153,8 @@ struct mpegts_probe {
   probe_node_t        *pr_root;
   mtimer_t             pr_timer;
   int64_t              pr_start;
+  int64_t              pr_waits;      /* when its mux was tuned and the wait for data began */
+  int                  pr_dead;       /* it ends because the mux has no signal */
   /* with pr_lock: what the thread found and got, for the timer */
   tvh_mutex_t          pr_lock;
   int64_t              pr_first_data; /* mono, 0 none yet */
@@ -287,13 +290,51 @@ probe_node_feed ( probe_node_t *n, const decap_unit_t *u )
       n->pn_open[i]->pf_stage->feed(n->pn_open[i]->pf_inst, u);
 }
 
+/* A copy of a text that a stage reports, which may come straight out of the
+ * stream: valid UTF-8 (RFC 3629), with a "?" for each byte that is not part of
+ * a character. The names of the muxes go to the web interface in the frames of
+ * a WebSocket, and a browser closes the connection if one of them is not valid
+ * (RFC 6455 8.1). NULL if there is no text */
+static char *
+probe_text_dup ( const char *text )
+{
+  unsigned char *p, lo, hi;
+  char *r;
+  int i, n;
+
+  if (text == NULL || text[0] == '\0')
+    return NULL;
+  r = strdup(text);
+  for (p = (unsigned char *)r; *p; ) {
+    /* the bytes that follow the first one, and the range of the next */
+    n = *p < 0x80 ? 0 : *p < 0xc2 ? -1 : *p < 0xe0 ? 1 : *p < 0xf0 ? 2 : *p < 0xf5 ? 3 : -1;
+    lo = *p == 0xe0 ? 0xa0 : *p == 0xf0 ? 0x90 : 0x80;
+    hi = *p == 0xed ? 0x9f : *p == 0xf4 ? 0x8f : 0xbf;
+    for (i = 1; i <= n && p[i] >= lo && p[i] <= hi; i++) {
+      lo = 0x80;
+      hi = 0xbf;
+    }
+    if (n < 0 || i <= n)
+      *p++ = '?';
+    else
+      p += n + 1;
+  }
+  return r;
+}
+
 /* a text of a find that its probe tells anew */
 static void
 probe_find_text ( char **text, const char *now )
 {
-  if (now && now[0] && strcmp(*text ?: "", now)) {
+  char *t = probe_text_dup(now);
+
+  if (t == NULL)
+    return;
+  if (strcmp(*text ?: "", t)) {
     free(*text);
-    *text = strdup(now);
+    *text = t;
+  } else {
+    free(t);
   }
 }
 
@@ -338,30 +379,27 @@ probe_find_again ( mpegts_probe_t *pr, const probe_node_t *n, const decap_stage_
 /* a name a probe read for another stream of the mux: kept for the sub-mux
  * of that stream (the last one told for a stream holds) */
 static void
-probe_named ( mpegts_probe_t *pr, const decap_stage_t *st, const char *at, const char *name )
+probe_named ( mpegts_probe_t *pr, const decap_stage_t *st, const char *at, const char *told )
 {
+  char *name;
   int i;
 
-  if (name == NULL || name[0] == '\0' || strpbrk(name, "\t\n\r"))
+  if (told == NULL || strpbrk(told, "\t\n\r") || (name = probe_text_dup(told)) == NULL)
     return;
   tvh_mutex_lock(&pr->pr_lock);
   for (i = 0; i < pr->pr_nnames; i++)
     if (!strcmp(pr->pr_name_at[i], at))
       break;
-  if (i < pr->pr_nnames && !strcmp(pr->pr_name_is[i], name)) {
+  if (i < pr->pr_nnames ? !strcmp(pr->pr_name_is[i], name) : i == PROBE_FINDS_MAX) {
     tvh_mutex_unlock(&pr->pr_lock);
+    free(name);
     return;
   }
-  if (i == pr->pr_nnames) {
-    if (i == PROBE_FINDS_MAX) {
-      tvh_mutex_unlock(&pr->pr_lock);
-      return;
-    }
+  if (i == pr->pr_nnames)
     pr->pr_name_at[pr->pr_nnames++] = strdup(at);
-  } else {
+  else
     free(pr->pr_name_is[i]);
-  }
-  pr->pr_name_is[i] = strdup(name);
+  pr->pr_name_is[i] = name;
   /* (as a find: the probe goes on for what may come after it) */
   pr->pr_last_find = mclk();
   tvh_mutex_unlock(&pr->pr_lock);
@@ -403,6 +441,7 @@ probe_carrier ( mpegts_probe_t *pr, const decap_stage_t *st, const char *key, co
 {
   const decap_carrier_t *c = f->carrier;
   probe_carrier_t *pc;
+  char *provider;
   int i;
 
   if (c == NULL || key[0] == '\0' || strlen(key) >= sizeof(pc->key) || c->system == NULL ||
@@ -421,7 +460,10 @@ probe_carrier ( mpegts_probe_t *pr, const decap_stage_t *st, const char *key, co
   pc = pr->pr_carriers[i];
   pc->c = *c;
   strlcpy(pc->key, key, sizeof(pc->key));
-  strlcpy(pc->provider, f->label ? f->label : "", sizeof(pc->provider));
+  provider = probe_text_dup(f->label);
+  strlcpy(pc->provider, provider ?: "", sizeof(pc->provider));
+  utf8_validate_inplace(pc->provider);
+  free(provider);
   strlcpy(pc->system, c->system, sizeof(pc->system));
   strlcpy(pc->modulation, c->modulation ? c->modulation : "", sizeof(pc->modulation));
   strlcpy(pc->fec, c->fec ? c->fec : "", sizeof(pc->fec));
@@ -478,8 +520,8 @@ probe_found ( void *opaque, const decap_found_t *f )
   pf->pf_node = n;
   pf->pf_stage = st;
   pf->pf_address = strdup(address);
-  pf->pf_label = f->label && f->label[0] ? strdup(f->label) : NULL;
-  pf->pf_info = f->info && f->info[0] ? strdup(f->info) : NULL;
+  pf->pf_label = probe_text_dup(f->label);
+  pf->pf_info = probe_text_dup(f->info);
   pf->pf_content = probe_found_content(f) ? strdup(probe_found_content(f)) : NULL;
   pf->pf_told = (f->flags & DECAP_FOUND_TOLD) != 0;
   pf->pf_wrap = (f->flags & DECAP_FOUND_WRAP) != 0 && st->out == DECAP_TS;
@@ -824,10 +866,11 @@ probe_apply_find ( mpegts_probe_t *pr, const probe_find_t *pf )
     free(sub->mm_sub_given);
     sub->mm_sub_given = strdup(given);
     idnode_changed(&sub->mm_id);
-    /* one that runs was opened under the name it had: its stages are opened
-     * anew (what uses it starts it again, as the scan below does) */
+    /* One that runs was opened under the name it had, so its stages are opened
+     * anew. Its clients are moved to the new start instead of being told that
+     * the sub-mux ended, which would end their streams and recordings */
     if (sub->mm_active)
-      sub->mm_stop(sub, 1, SM_CODE_SOURCE_RECONFIGURED);
+      mpegts_mux_restart(sub);
     anew = 1;
   }
   /* in a stream a service of the mux has: its PIDs are taken through it */
@@ -872,7 +915,9 @@ probe_found_chain ( const mpegts_probe_t *pr, const char *chain )
 }
 
 /* a sub-mux of the mux that was not found: scanned, it ends as its own scan
- * does (gone, it fails; only missed by the probe, it is read) */
+ * does (gone, it fails; only missed by the probe, it is read). Its scan may
+ * have run while the probe looked, as in probe_apply_find(): then its result is
+ * known already */
 static void
 probe_apply_missed ( mpegts_probe_t *pr )
 {
@@ -881,12 +926,30 @@ probe_apply_missed ( mpegts_probe_t *pr )
 
   MPEGTS_SUBMUX_FOREACH(sub, mm) {
     if (!mpegts_mux_is_submux(sub) || sub->mm_enabled != MM_ENABLE ||
-        probe_found_chain(pr, sub->mm_sub_chain))
+        sub->mm_scan_ended >= pr->pr_start || probe_found_chain(pr, sub->mm_sub_chain))
       continue;
     tvhinfo(LS_DECAP, "%s - the sub-mux \"%s\" was not found: it is scanned", pr->pr_name,
             sub->mm_sub_chain);
     mpegts_network_scan_queue_add(sub, pr->pr_scan_weight, pr->pr_scan_flags, 0);
     pr->pr_queued++;
+  }
+}
+
+/* the mux has no signal through any of its ways: its sub-muxes have failed
+ * with it, and it is not tuned once more for each of them to find that out */
+static void
+probe_submuxes_failed ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *sub;
+
+  MPEGTS_SUBMUX_FOREACH(sub, mm) {
+    if (!mpegts_mux_is_submux(sub) || sub->mm_enabled != MM_ENABLE || sub->mm_active ||
+        sub->mm_scan_state != MM_SCAN_STATE_IDLE)
+      continue;
+    sub->mm_scan_tried = gclk();
+    sub->mm_scan_result = MM_SCAN_FAIL;
+    idnode_changed(&sub->mm_id);
+    probe_submuxes_failed(sub);
   }
 }
 
@@ -1014,10 +1077,12 @@ probe_apply_pmts ( mpegts_probe_t *pr )
       if (j != i && pr->pr_pmts[j].sid == pr->pr_pmts[i].sid)
         break;
     if (j < npmts) {
-      if (j > i && !pr->pr_pmts[j].done)
+      /* (this is checked once a second, but only logged once) */
+      if (!pr->pr_pmts[j].done)
         tvhwarn(LS_DECAP, "%s - maps of the service %d, which the PAT does not list, are "
                 "in more than one PID (%d, %d): none is taken", pr->pr_name,
                 pr->pr_pmts[i].sid, pr->pr_pmts[i].pid, pr->pr_pmts[j].pid);
+      pr->pr_pmts[i].done = pr->pr_pmts[j].done = 1;
       continue;
     }
     save = 0;
@@ -1068,7 +1133,9 @@ probe_apply ( mpegts_probe_t *pr )
     found++;
     made += probe_apply_find(pr, pr->pr_finds[i]);
   }
-  probe_apply_missed(pr);
+  /* (a mux without a signal says nothing about its sub-muxes) */
+  if (!pr->pr_dead)
+    probe_apply_missed(pr);
 #if ENABLE_SDR
   probe_apply_carriers(pr, 1);
 #endif
@@ -1229,6 +1296,7 @@ probe_result ( mpegts_probe_t *pr, int found )
 {
   mpegts_mux_t *mm = pr->pr_mm;
   const int scan_failed = mm->mm_probe_scan_fail;
+  int moved;
 
   mm->mm_probe_scan_fail = 0;
   /* (a mux ignored or disabled meanwhile keeps the result that says so) */
@@ -1244,13 +1312,20 @@ probe_result ( mpegts_probe_t *pr, int found )
     mpegts_network_scan_next_way(mm);
     idnode_changed(&mm->mm_id);
   } else if (scan_failed || (found == 0 && pr->pr_kind != DECAP_TS)) {
-    /* (failed again: tried again) */
-    mm->mm_scan_tried = gclk();
-    mm->mm_scan_result = MM_SCAN_FAIL;
-    mpegts_mux_scan_signal_done(mm);
+    /* (a blind tune at another frequency than that of the mux has found
+     * nothing. The mux goes back to its own frequency and keeps its last
+     * result) */
+    moved = idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) &&
+            dvb_mux_blind_moved((dvb_mux_t *)mm);
+    if (!moved) {
+      /* (failed again: tried again) */
+      mm->mm_scan_tried = gclk();
+      mm->mm_scan_result = MM_SCAN_FAIL;
+      mpegts_mux_scan_signal_done(mm);
+      idnode_changed(&mm->mm_id);
+    }
     mpegts_mux_scan_path_result(mm, MM_SCAN_FAIL);
     mpegts_network_scan_next_way(mm);
-    idnode_changed(&mm->mm_id);
     /* the failure of the scan it waited for: what one leads to (frames
      * without a find had a lock - that scan did not fail) */
     if (scan_failed)
@@ -1505,7 +1580,7 @@ probe_end ( mpegts_probe_t *pr, const char *why )
      * one found stays, the frames on trial wait for the next one
      * (probe_frames_verdict), the mux gets no result of its own. A
      * blindscan that waits hears what the scan had */
-    if (pr->pr_apply) {
+    if (pr->pr_result) {
       probe_result(pr, -1);
       mpegts_network_scan_blind_probed(mm, -1);
     } else
@@ -1522,19 +1597,23 @@ probe_end ( mpegts_probe_t *pr, const char *why )
     mm->mm_probe_finds = probe_finds_msg(pr);
     mm->mm_probe_fresh = 1;
     idnode_changed(&mm->mm_id);
-    if (pr->pr_apply) {
-      /* (nothing is made of a mux disabled or ignored meanwhile, as it gets
-       * no result: probe_result()) */
-      if (mm->mm_enabled == MM_ENABLE) {
-        probe_apply(pr);
-        probe_drop_services(pr);
-      }
+    /* (nothing is made of a mux disabled or ignored meanwhile, as it gets
+     * no result: probe_result()) */
+    if (pr->pr_apply && mm->mm_enabled == MM_ENABLE) {
+      probe_apply(pr);
+      probe_drop_services(pr);
+    }
+    if (pr->pr_result) {
       probe_result(pr, pr->pr_nfinds);
+      /* (the scan may go on through its other way) */
+      if (pr->pr_dead && pr->pr_apply && mm->mm_scan_result == MM_SCAN_FAIL &&
+          mm->mm_scan_state == MM_SCAN_STATE_IDLE)
+        probe_submuxes_failed(mm);
       /* a blindscan that waits for what the tune found */
       mpegts_network_scan_blind_probed(mm, pr->pr_nfinds);
-    }
-    else
+    } else {
       mm->mm_probe_scan_fail = 0;
+    }
   }
   probe_hold_drop(pr);
   probe_free(pr);
@@ -1809,8 +1888,14 @@ probe_timer_cb ( void *aux )
     return;
   }
   if (first == 0) {
-    if (now - pr->pr_start >= sec2mono(PROBE_TIME_NODATA)) {
-      probe_end(pr, "no data");
+    /* (the dish may be on its way for a minute. Nothing can come before the
+     * mux is tuned, so the time does not count) */
+    if (mpegts_mux_tune_waits(pr->pr_mm))
+      pr->pr_waits = now;
+    if (pr->pr_dead || now - pr->pr_waits >= sec2mono(PROBE_TIME_NODATA)) {
+      if (mpegts_mux_tune_dead(pr->pr_mm))
+        pr->pr_dead = 1;
+      probe_end(pr, pr->pr_dead ? "no lock" : "no data");
       return;
     }
     mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));
@@ -1826,6 +1911,16 @@ probe_timer_cb ( void *aux )
     return;
   }
   mtimer_arm_rel(&pr->pr_timer, probe_timer_cb, pr, sec2mono(1));
+}
+
+/* A transponder that is tuned for its BBFrames, for good or on trial. It has no
+ * tables, so only its probe can tell whether it is received. This also applies
+ * to a network that does not look for sub-muxes, where nothing is made of the
+ * finds */
+static int
+probe_of_frames ( mpegts_mux_t *mm )
+{
+  return idnode_is_instance(&mm->mm_id, &dvb_mux_dvbs_class) && ((dvb_mux_t *)mm)->lm_frames != 0;
 }
 
 /* a probe of a mux: 0 started (or already running), else why not */
@@ -1845,6 +1940,7 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
   strlcpy(pr->pr_name, mm->mm_nicename ?: "", sizeof(pr->pr_name));
   pr->pr_kind = mpegts_decap_mux_kind(mm);
   pr->pr_apply = apply;
+  pr->pr_result = apply || (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE && probe_of_frames(mm));
   pr->pr_pmt_find = apply && mm->mm_network->mn_pmt_find;
   /* the sub-muxes are scanned as the mux is, or by hand */
   if (mm->mm_scan_state == MM_SCAN_STATE_ACTIVE) {
@@ -1860,7 +1956,7 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
    * other way - a tune of the fixed dish after one of the rotor, or the
    * reverse */
   pr->pr_path_flags = mpegts_mux_path_tuned_flags(mm);
-  pr->pr_start = mclk();
+  pr->pr_start = pr->pr_waits = mclk();
   tvh_mutex_init(&pr->pr_lock, NULL);
   streaming_queue_init_ctrl(&pr->pr_sq, 0, PROBE_QUEUE_SIZE);
 
@@ -1879,6 +1975,12 @@ mpegts_probe_start ( mpegts_mux_t *mm, int weight, int apply )
              streaming_code2txt(error ?: SM_CODE_TUNING_FAILED));
     probe_free(pr);
     return error ?: SM_CODE_TUNING_FAILED;
+  }
+  /* (without a scan, the result belongs to the way through which the mux is
+   * tuned now, and how it is received is collected from here on) */
+  if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE) {
+    memset(&mm->mm_scan_rx, 0, sizeof(mm->mm_scan_rx));
+    mm->mm_scan_rx.path = mpegts_mux_path_tuned(mm);
   }
   if (pr->pr_kind == DECAP_GS)
     pr->pr_gs = decap_gs_source_create(probe_source_out, pr);
@@ -1912,11 +2014,12 @@ mpegts_probe_stop ( mpegts_mux_t *mm )
   mpegts_network_scan_blind_probed(mm, -1);
 }
 
-/* whether a probe looks at a mux alongside its scan (and makes its sub-muxes) */
+/* whether a probe looks at a mux alongside its scan (and has a say in the
+ * result) */
 int
 mpegts_probe_scanning ( mpegts_mux_t *mm )
 {
-  return mm->mm_probe != NULL && mm->mm_probe->pr_apply;
+  return mm->mm_probe != NULL && mm->mm_probe->pr_result;
 }
 
 /*
@@ -1932,8 +2035,9 @@ probe_scan_cb ( void *aux )
   mm->mm_probe_scan_pending = 0;
   if (mm->mm_scan_state != MM_SCAN_STATE_ACTIVE)
     return;
-  /* (where the network finds no sub-muxes only for the verdict on its
-   * frames: nothing is made) */
+  /* (if the network does not look for sub-muxes, only a transponder that is
+   * tuned for its BBFrames is probed. That gives its scan a result and shows
+   * whether it has BBFrames at all, but nothing is made of the finds) */
   if (mpegts_probe_start(mm, mm->mm_scan_weight, mm->mm_network->mn_submux_find) !=
       SM_CODE_NO_FREE_ADAPTER)
     return;
@@ -1968,7 +2072,7 @@ probe_has_stages ( decap_kind_t kind )
 void
 mpegts_probe_scan ( mpegts_mux_t *mm )
 {
-  if ((!mm->mm_network->mn_submux_find && !probe_frames_on_trial(mm)) ||
+  if ((!mm->mm_network->mn_submux_find && !probe_of_frames(mm)) ||
       mm->mm_probe || mm->mm_probe_scan_pending)
     return;
   /* (a probe with no stage would only hold the input; one of frames on
@@ -2012,6 +2116,12 @@ probe_frames_wanted ( mpegts_mux_t *mm, int result )
     return 0;
   if ((lm->lm_matype & 0x20) &&
       ((lm->lm_matype >> 6) == 3 || result != MM_SCAN_FAIL))
+    return 0;
+  /* In a network that does not look for sub-muxes, nothing is made of the input
+   * streams. A transponder whose TS is or was readable stays tuned for it,
+   * because its services would get nothing any more otherwise */
+  if (!mm->mm_network->mn_submux_find &&
+      (result != MM_SCAN_FAIL || LIST_FIRST(&mm->mm_services) != NULL))
     return 0;
   /* a client reads its TS (SAT>IP, a stream of the whole mux): it would get
    * none from the frames */
@@ -2213,9 +2323,14 @@ mpegts_probe_scan_result ( mpegts_mux_t *mm, int result )
   if (result != MM_SCAN_FAIL)
     return result;
   if (mpegts_probe_scanning(mm)) {
-    /* (it keeps looking: a narrow carrier may lock only after the scan
-     * gave up - the probe waits for data longer) */
+    /* (it keeps looking: the first data may come only after the scan gave
+     * up, so the probe waits longer. That does not apply if the tuner found
+     * no signal: the probe would only hold it, and then try the others) */
     mm->mm_probe_scan_fail = 1;
+    if (mpegts_mux_tune_dead(mm)) {
+      mm->mm_probe->pr_dead = 1;
+      mtimer_arm_rel(&mm->mm_probe->pr_timer, probe_timer_cb, mm->mm_probe, 0);
+    }
     return MM_SCAN_NONE;
   }
   return probe_found_any(mm) ? MM_SCAN_OK : result;

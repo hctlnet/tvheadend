@@ -213,6 +213,8 @@ iptv_input_is_enabled
     tvhtrace(LS_IPTV_SUB, "enabled[%p]: generic %d", mm, r);
     return r;
   }
+  if (mm == NULL)
+    return MI_IS_ENABLED_OK;
   if (iptv_input_thread_balance((iptv_input_t *)mi)) {
     tvhtrace(LS_IPTV_SUB, "enabled[%p]: balance", mm);
     return MI_IS_ENABLED_RETRY;

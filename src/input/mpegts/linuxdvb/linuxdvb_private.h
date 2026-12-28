@@ -90,6 +90,12 @@ struct linuxdvb_adapter
   int (*la_is_enabled) ( linuxdvb_adapter_t *la );
 };
 
+/* The C/N of a tune is reported as the mean over this many parts of
+ * LINUXDVB_MODCOD_EVERY seconds each. That is as long as it takes to rate the
+ * data of a way as bad (DVB_MUX_Q_MIN windows, dvb_path_meter.h), because both
+ * are used together */
+#define LINUXDVB_CN_PARTS     3
+
 struct linuxdvb_frontend
 {
   mpegts_input_t;
@@ -156,6 +162,8 @@ struct linuxdvb_frontend
   int                       lfe_freq;
   int64_t                   lfe_monitor;
   int64_t                   lfe_tune_start;     /* mclk() of the tune (after DiSEqC) */
+  int64_t                   lfe_lost;           /* mclk() since when a tune that had its lock is
+                                                 * without one (0: it has one, or never had) */
   mtimer_t                  lfe_monitor_timer;
   tvhlog_limit_t            lfe_status_log;
 
@@ -198,11 +206,16 @@ struct linuxdvb_frontend
   int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
   int64_t                   lfe_modcod_next;        /* mclk: the MODCODs read next (0: not at this tune) */
   /* the C/N of this tune (DVB-S, a way of a satconf), for dvb_mux_cn_seen:
-   * its samples (0.001 dB) since the demodulator found the carrier and a
-   * moment after, whether the FEC locked in one, when it goes on next */
-  int64_t                   lfe_cn_sum;
-  int                       lfe_cn_n;
-  int                       lfe_cn_fec;
+   * the samples of the last seconds, in parts of LINUXDVB_MODCOD_EVERY
+   * seconds each. They count from a moment after the demodulator has found
+   * the carrier */
+  struct {
+    int64_t                 sum;                    /* 0.001 dB */
+    int                     n;
+    int                     fec;                    /* the FEC was locked in one of them */
+  }                         lfe_cn_part[LINUXDVB_CN_PARTS];
+  int                       lfe_cn_now;             /* the part that is being filled */
+  int                       lfe_cn_n;               /* the samples of the whole tune */
   int64_t                   lfe_cn_from;            /* mclk: samples count from then (0: no carrier yet) */
   int64_t                   lfe_cn_next;            /* mclk: told next (0: not at this tune) */
   int64_t                   lfe_cn_start;           /* mclk: its first tune (0: none yet) */
@@ -337,7 +350,8 @@ struct linuxdvb_satconf
    */
   mtimer_t               ls_diseqc_timer;
   int                    ls_diseqc_idx;
-  int                    ls_diseqc_again;  /* a device asks to be called again after its wait */
+  int                    ls_diseqc_again;  /* a device asks to be called again after its wait
+                                              (LINUXDVB_AGAIN_...) */
   linuxdvb_satconf_ele_t *ls_diseqc_lse;   /* the element ls_diseqc_timer goes on with */
   mpegts_input_t        *ls_diseqc_fe;     /* the tuner the commands of that wait went
                                               through (ls_drive then, or ls_frontend):
@@ -392,7 +406,20 @@ struct linuxdvb_satconf
   pid_t                  ls_ext_pid;          /* its process (group), until it answered */
   uint32_t               ls_ext_cmd_position; /* started for this position */
   int64_t                ls_ext_started;      /* mclk() it started */
+  /* the arrival of the dish, which the external command confirms */
+  int                    ls_ext_check;        /* the command has sent the dish to the position that
+                                                 the satconf assumes, but has not confirmed its
+                                                 arrival yet; while a command runs: it only has to
+                                                 confirm the arrival */
+  int                    ls_ext_tells;        /* > 0: it has answered 0 (the dish is there) before;
+                                                 < 0: the number of arrivals at which it did not */
+  int                    ls_ext_waits;        /* how often the running tune has waited for the dish */
+  int                    ls_ext_left;         /* ... the seconds it was to wait the last time */
 };
+
+/* ls_diseqc_again: why a device wants to be called again */
+#define LINUXDVB_AGAIN_ANSWER  1  /* its command has not answered yet */
+#define LINUXDVB_AGAIN_ARRIVED 2  /* the dish has had the time it needs: is it there? */
 
 /*
  * Elementary satconf entry
@@ -662,13 +689,17 @@ void linuxdvb_lnb_polarizer_cancel ( linuxdvb_lnb_t *lnb );
 void linuxdvb_switch_destroy  ( linuxdvb_diseqc_t *ld );
 void linuxdvb_rotor_destroy   ( linuxdvb_diseqc_t *ld );
 int linuxdvb_rotor_positioned ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
+/* ... it should be there by now, but the external command has not confirmed it */
+int linuxdvb_rotor_unconfirmed ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
 /* the external rotor command of the satconf started for the position of
  * this rotor has not answered yet */
 int linuxdvb_rotor_extcmd_pending ( linuxdvb_diseqc_t *ld, linuxdvb_satconf_t *lsp );
 int linuxdvb_rotor_ext_where ( const char *cmd );
 int linuxdvb_rotor_ext_slot ( linuxdvb_diseqc_t *ld );
 void linuxdvb_rotor_ext_seen ( linuxdvb_satconf_t *ls, int slot );
-/* ... it is not waited for any more: where the dish stops is not known */
+/* ... it is no longer waited for, and it is not known where the dish stops
+ * (unless the command only had to confirm that the dish is where it should
+ * be) */
 void linuxdvb_rotor_extcmd_cancel ( linuxdvb_satconf_t *lsp );
 void linuxdvb_en50494_destroy ( linuxdvb_diseqc_t *ld );
 
@@ -710,6 +741,9 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_ele_create0
 
 void linuxdvb_satconf_ele_destroy ( linuxdvb_satconf_ele_t *ls );
 
+/* from now on it is not known where the dish of the satconf stands */
+void linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls );
+
 htsmsg_t *linuxdvb_satconf_type_list ( void *o, const char *lang );
 
 linuxdvb_satconf_t *linuxdvb_satconf_create
@@ -726,8 +760,18 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
 /*
  * The way to a transponder (linuxdvb_path.c)
  */
-#define LINUXDVB_PATH_NOLOCK  600   /* seconds a way that did not lock counts as failed */
-#define LINUXDVB_FIXED_FIRST  100   /* priority the fixed way has before the rotor */
+#define LINUXDVB_PATH_NOLOCK  600   /* seconds a way counts as failed after a failed tune */
+#define LINUXDVB_PATH_JUST    10    /* if both ways have failed, the one that failed last is avoided
+                                     * for this many seconds: a client whose tune failed starts the
+                                     * next one within that time */
+/* seconds without a lock after which a tune that had one counts as failed.
+ * A client leaves some 5 to 10 seconds after the data stopped */
+#define LINUXDVB_LOST_LOCK    3
+/* A tune that never had a lock counts as failed this many seconds before its
+ * grace time is over. A client is given that time from the start of the mux,
+ * but the search for the carrier begins only after the DiSEqC commands, which
+ * may have to wait for the RF input. */
+#define LINUXDVB_TUNE_LATE    3
 /* the rotor is free for standing in: what uses its RF input or its tuner
  * at another mux weighs less (background work: keep, idle and scheduled
  * scans, EPG grabs, muxes kept warm) */
@@ -737,13 +781,15 @@ linuxdvb_satconf_ele_t *linuxdvb_satconf_find_ele
 enum {
   LINUXDVB_PATH_GOOD,       /* nothing against it (it may be untried) */
   LINUXDVB_PATH_BAD_DATA,   /* its data had errors (dvb_mux_path_bad_data) */
-  LINUXDVB_PATH_NO_SIGNAL,  /* the last scan through it failed, or a tune did not
-                             * lock in the last minutes */
+  LINUXDVB_PATH_NO_SIGNAL,  /* the last scan through it failed, or a tune did in
+                             * the last minutes */
 };
 int linuxdvb_path_rank ( const mpegts_mux_t *mm, int path );
-/* the way chosen for a mux both reach: the better one (of two with bad data
- * the one with the C/N, dvb_mux_path_cn_better), the fixed dish where they
- * are alike */
+/* the way chosen for a mux both reach: the better one, and the fixed dish
+ * where they are alike. If both have bad data, the C/N decides
+ * (dvb_mux_path_cn_better). If neither has a signal, the one that failed a
+ * moment ago goes last, and otherwise the one that is known to receive the
+ * mux goes first */
 int linuxdvb_path_default ( const mpegts_mux_t *mm );
 int linuxdvb_path_of_ele ( const linuxdvb_satconf_ele_t *lse );
 /* the way a subscription takes through a tuner: the one it asks for (-1:
@@ -771,8 +817,16 @@ int linuxdvb_path_check
  * asks for the way of the tune or never moves a dish (0). One that asks
  * for the other way never joins (-1) */
 int linuxdvb_path_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight );
-/* the priority a tuner has for a mux by its way */
-int linuxdvb_path_fixed_first ( mpegts_input_t *mi, mpegts_mux_t *mm );
+/* the way in which this tuner would receive mm for a subscription, if both ways
+ * reach the position of mm (mi_tune_path). *later is set if the other one is
+ * preferred. A tuner of the preferred way goes first */
+int linuxdvb_path_next
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int *later );
+/* a tune through the way ended before the demodulator could look for the
+ * carrier: the rotor did not turn, a DiSEqC command failed or the RF input
+ * stayed busy. The way counts as failed for a while, as after a tune without
+ * a lock */
+void linuxdvb_path_tune_failed ( mpegts_mux_instance_t *mmi, int path );
 /* the data through the way of the tune of mm on lfe are bad just now: its
  * clients take the other way, where that one is better and free. The tune
  * ends in it (global_lock alone) */
@@ -938,8 +992,9 @@ int linuxdvb_frontend_rf_input_path
 /* the way the tuner receives a mux through (MM_PATH_*) */
 int linuxdvb_frontend_get_path ( mpegts_input_t *mi, mpegts_mux_t *mm );
 /* whether the tuner can take the mux at all now (MI_IS_ENABLED_*): it is on,
- * its device is there and gives what the mux needs, neither a setup nor a
- * blindscan has it - not what it or its RF input are used for */
+ * its device is there and gives what the mux needs, and neither a blindscan
+ * has it nor a setup for something that weighs as much. What it or its RF
+ * input are used for otherwise is not looked at */
 int linuxdvb_frontend_usable
   ( linuxdvb_frontend_t *lfe, mpegts_mux_t *mm, int flags, int weight );
 /* whether what lfe2 receives keeps mm off the tuner lfe (the same one, its
@@ -971,7 +1026,9 @@ int linuxdvb_frontend_live_found
 typedef struct linuxdvb_blindscan_path {
   int rf_done;                 /* the RF input is reserved */
   int rf_tries;                /* ... was busy this often */
-  int started;                 /* the first commands went out */
+  int started;                 /* the first commands have been sent (for the
+                                  rotor: a wait that a stopped mux left has been
+                                  ended) */
   int idx;                     /* the DiSEqC device to go on with */
   int tries;                   /* ... called this often, its command has not answered */
 } linuxdvb_blindscan_path_t;
@@ -987,7 +1044,6 @@ void linuxdvb_satconf_blindscan_rotor_done ( linuxdvb_satconf_ele_t *lse );
 /* ... a live view leaves the dish where it stands (with global_lock): it
  * begins without the move, where the dish stands is not known from then on */
 void linuxdvb_satconf_blindscan_stay ( linuxdvb_satconf_ele_t *lse, linuxdvb_frontend_t *lfe );
-void linuxdvb_satconf_rotor_unknown ( linuxdvb_satconf_t *ls );
 /* the RF path of a satconf element for a frequency and polarisation (RF
  * input, DiSEqC switch or Unicable command, voltage, tone) as a tune sets it
  * up, without tuning: 0 with the frequency to give the demodulator (kHz) in

@@ -145,6 +145,8 @@ export interface DecapStage {
   /* it builds its TS and makes up these ids of it: not of the signal */
   made_tsid?: boolean
   made_onid?: boolean
+  /* it only tells a probe the names of streams: no chain goes through it */
+  names_only?: boolean
 }
 
 /* a stage of a chain: its name and its address in what it takes ("" the
@@ -1550,6 +1552,7 @@ function kindsToTs(stages: DecapStage[]): Set<string> {
  * it, and what they give ends in a TS (a sub-mux is a TS) */
 export function stagesFrom(stages: DecapStage[], kind: string | undefined): DecapStage[] {
   if (!kind) return []
-  const toTs = kindsToTs(stages)
-  return stages.filter((s) => s.in === kind && toTs.has(s.out))
+  const unpack = stages.filter((s) => !s.names_only)
+  const toTs = kindsToTs(unpack)
+  return unpack.filter((s) => s.in === kind && toTs.has(s.out))
 }

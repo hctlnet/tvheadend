@@ -241,33 +241,44 @@ mpegts_mux_unsubscribe_linked
   }
 }
 
+static mpegts_mux_t *mpegts_mux_tuned ( mpegts_mux_t *mm );
+
 int
 mpegts_mux_instance_start
   ( mpegts_mux_instance_t **mmiptr, service_t *t, int weight, int flags )
 {
-  int r, join;
+  int r, join, retry;
   char buf[256];
   mpegts_mux_instance_t *mmi = *mmiptr;
   mpegts_mux_t          * mm = mmi->mmi_mux;
   mpegts_input_t        * mi = mmi->mmi_input;
   mpegts_service_t      *  s;
 
-  /* Already active - but not for a subscription the way of that tune is
-   * not the one for (mi_join_ok): where background work that weighs less
-   * alone holds it (a mux kept warm, an EPG grab, a scan) that tune ends
-   * and the subscription starts the instance chosen for it (which may be
-   * the one of that tune, if its tuner has both ways), the background work
-   * follows it. Any other tune goes on: a client that would only rather
-   * have the other way joins it as it is, a subscription that asks for the
-   * other way has no tuner until it is let go */
-  if (mm->mm_active && mm->mm_active->mmi_input &&
-      mm->mm_active->mmi_input->mi_join_ok &&
-      (join = mm->mm_active->mmi_input->mi_join_ok(mm->mm_active->mmi_input, mm,
-                                                   flags, weight)) <= 0) {
-    if (mpegts_mux_tune_lighter(mm, weight)) {
-      tvhinfo(LS_MPEGTS, "%s - its tune for background work alone ends: a %s the other way",
-              mm->mm_nicename, join < 0 ? "subscription asks for" : "client takes");
-      mm->mm_stop(mm, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
+  /* Already active. The subscription joins the running tune, unless
+   *  - the tune goes through another way than the subscription asks for
+   *    (mi_join_ok < 0), or than is best for it (mi_join_ok 0), or
+   *  - the tune has no signal and the subscription is that of a client who
+   *    has just waited for one there in vain: it is the turn of another
+   *    tuner now (retry).
+   * The running tune then ends, provided that nobody loses anything by it:
+   * background work that weighs less alone holds it (a mux kept warm, an EPG
+   * grab, a scan), or it has no signal. The subscription starts the instance
+   * chosen for it, which may be the one of the old tune if its tuner has
+   * both ways, and the others follow it there. Any other tune goes on: a
+   * client joins it as it is, while a subscription that asks for the other
+   * way has no tuner until the tune is let go. */
+  if (mm->mm_active && mm->mm_active->mmi_input) {
+    join = mm->mm_active->mmi_input->mi_join_ok ?
+           mm->mm_active->mmi_input->mi_join_ok(mm->mm_active->mmi_input, mm, flags, weight) : 1;
+    retry = join > 0 && mm->mm_active != mmi && weight >= SUBSCRIPTION_PRIO_MIN &&
+            mpegts_mux_tune_dead(mm);
+    if ((join <= 0 || retry) && mpegts_mux_tune_ends(mm, weight)) {
+      tvhinfo(LS_MPEGTS, "%s - its tune %s ends: a %s", mm->mm_nicename,
+              !mpegts_mux_tune_dead(mm) ? "for background work alone" :
+              mpegts_mux_tuned(mm)->mm_active->mmi_dead ? "has failed and" : "has no signal and",
+              join < 0 ? "subscription asks for the other way" :
+              retry ? "client tries another tuner" : "client takes the other way");
+      mpegts_mux_restart(mm);
       /* (the instance starts for this subscription, with its flags) */
       if (mm->mm_active == NULL)
         mmi->mmi_start_flags = flags;
@@ -314,6 +325,7 @@ mpegts_mux_instance_start
   if (r) return r;
   mm->mm_input_pos = 0;
   mmi->mmi_q_seen = 0;
+  mmi->mmi_dead = 0;
   r = mi->mi_start_mux(mi, mmi, weight);
   if (r) return r;
 
@@ -339,9 +351,15 @@ mpegts_mux_instance_start
   return 0;
 }
 
-/* the clients on the mux and on the sub-muxes that run from it (these stop)
- * leave, to start anew. Each client that leaves may stop its service, its
- * mux, and with a sub-mux the parent too: the walk begins again */
+/* The clients on the mux and on the sub-muxes that run on it leave to start
+ * anew, and those sub-muxes stop. Each client that leaves may stop its
+ * service, its mux, and with a sub-mux the parent too, so the walk begins
+ * again.
+ *
+ * It may be the subscription of a sub-mux that ends the tune: the tune has no
+ * signal, and the scheduler has just taken the subscription off it to start it
+ * on another tuner (mpegts_mux_instance_start). That sub-mux must not stop
+ * here, because it would delete the very subscription that is being started */
 static void
 mpegts_mux_move_clients ( mpegts_mux_t *mm, int depth )
 {
@@ -350,7 +368,7 @@ mpegts_mux_move_clients ( mpegts_mux_t *mm, int depth )
 
   if (depth < 16)
     MPEGTS_SUBMUX_FOREACH(sub, mm)
-      if (sub->mm_active && sub->mm_active->mmi_submux) {
+      if (mpegts_submux_on_parent(sub)) {
         mpegts_mux_move_clients(sub, depth + 1);
         sub->mm_stop(sub, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
       }
@@ -369,19 +387,57 @@ mpegts_mux_restart ( mpegts_mux_t *mm )
   mm->mm_stop(mm, 1, SM_CODE_SUBSCRIPTION_OVERRIDDEN);
 }
 
-int
-mpegts_mux_tune_lighter ( mpegts_mux_t *mm, int weight )
+/* the mux whose tune mm runs on: a sub-mux has that of its transponder */
+static mpegts_mux_t *
+mpegts_mux_tuned ( mpegts_mux_t *mm )
 {
   mpegts_mux_t *parent;
-  mpegts_input_t *mi;
-  int w;
 
-  /* (a sub-mux runs on the tune of its transponder: what holds that one) */
   while (mpegts_mux_is_submux(mm) && (parent = mpegts_submux_parent(mm)) != NULL &&
          parent->mm_active)
     mm = parent;
+  return mm;
+}
+
+/* how far the tune of mm (for a sub-mux, that of its transponder) has got:
+ * MI_TUNE_* */
+static int
+mpegts_mux_tune_state ( mpegts_mux_t *mm )
+{
+  const mpegts_mux_instance_t *mmi;
+  mpegts_input_t *mi;
+
+  mm = mpegts_mux_tuned(mm);
+  if ((mmi = mm->mm_active) == NULL || (mi = mmi->mmi_input) == NULL)
+    return MI_TUNE_RUNS;
+  if (mmi->mmi_dead)
+    return MI_TUNE_DEAD;
+  return mi->mi_tune_state ? mi->mi_tune_state(mi, mm) : MI_TUNE_RUNS;
+}
+
+int
+mpegts_mux_tune_dead ( mpegts_mux_t *mm )
+{
+  return mpegts_mux_tune_state(mm) == MI_TUNE_DEAD;
+}
+
+int
+mpegts_mux_tune_waits ( mpegts_mux_t *mm )
+{
+  return mpegts_mux_tune_state(mm) == MI_TUNE_WAITS;
+}
+
+int
+mpegts_mux_tune_ends ( mpegts_mux_t *mm, int weight )
+{
+  mpegts_input_t *mi;
+  int w;
+
+  mm = mpegts_mux_tuned(mm);
   if (mm->mm_active == NULL || (mi = mm->mm_active->mmi_input) == NULL)
     return 0;
+  if (weight >= SUBSCRIPTION_PRIO_MIN && mpegts_mux_tune_dead(mm))
+    return 1;
   tvh_mutex_lock(&mi->mi_output_lock);
   w = mpegts_mux_instance_weight(mm->mm_active);
   tvh_mutex_unlock(&mi->mi_output_lock);
@@ -2762,6 +2818,20 @@ mpegts_mux_grace_extend ( mpegts_mux_t *mm, int secs )
     mpegts_mux_grace_extend0(mm, secs, 0);
 }
 
+void
+mpegts_mux_grace_renew ( mpegts_mux_t *mm )
+{
+  mpegts_service_t *s;
+  th_subscription_t *ths;
+
+  lock_assert(&global_lock);
+  LIST_FOREACH(s, &mm->mm_services, s_dvb_mux_link)
+    service_grace_renew((service_t *)s);
+  LIST_FOREACH(ths, &mm->mm_raw_subs, ths_mux_link)
+    if (ths->ths_raw_service)
+      service_grace_renew(ths->ths_raw_service);
+}
+
 /* a subscription on the mux that is not of one try (SUBSCRIPTION_ONESHOT) */
 static int
 mpegts_mux_has_lasting_subscription ( mpegts_mux_t *mm )
@@ -2791,6 +2861,9 @@ mpegts_mux_tune_failed ( mpegts_mux_t *mm )
   /* (the scan was the last subscription: the mux stopped) */
   if (mm->mm_active == NULL || mm->mm_active->mmi_input == NULL)
     return;
+  /* (its subscriptions leave one after the other. Those that still hold it
+   * must not get the first ones back, mpegts_mux_instance_start) */
+  mm->mm_active->mmi_dead = 1;
   /* a subscription that takes another tuner (TSS_TUNING) and marks this
    * instance failed: the mux stops when it left, and there is no reason
    * to delay that */

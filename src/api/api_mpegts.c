@@ -261,7 +261,7 @@ api_mpegts_mux_scan
   /* (no way asked for: each network of the muxes is asked once where its
    * dish stands - the global lock is let go meanwhile, the muxes are found
    * again after it) */
-  if (htsmsg_get_str(args, "path") == NULL) {
+  if (strempty(htsmsg_get_str(args, "path"))) {
     htsmsg_t *nets = htsmsg_create_map();
     char ubuf[UUID_HEX_SIZE];
     HTSMSG_FOREACH(f, uuids)
@@ -274,6 +274,10 @@ api_mpegts_mux_scan
 #endif
   HTSMSG_FOREACH(f, uuids) {
     if (!(uuid = htsmsg_field_get_str(f)) || !(mm = mpegts_mux_find(uuid)))
+      continue;
+    /* (a mux that is not enabled, or whose network is switched off, is not
+     * scanned) */
+    if (!mm->mm_is_enabled(mm))
       continue;
     if ((paths = api_mpegts_scan_paths(args, mm->mm_network)) < 0)
       continue;

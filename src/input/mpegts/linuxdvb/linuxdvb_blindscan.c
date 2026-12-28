@@ -632,19 +632,15 @@ lb_rotor ( linuxdvb_blindscan_t *lb )
       lb_fail(lb, "the rotor could not be sent to its position");
       return -1;
     }
-    if (!again)
-      break;
     /* (stopped meanwhile: a command that has not answered is ended when the
-     * tuner goes back - linuxdvb_satconf_blindscan_end) */
+     * tuner goes back - linuxdvb_satconf_blindscan_end; a move is recorded,
+     * its wait goes on as that of a stopped mux and books the position at its
+     * end) */
     if (lb_wait(lb, w))
       return -1;
+    if (!again)
+      break;
   }
-  if (w > 0)
-    tvhinfo(LS_DISEQC, "blindscan: the dish moves to its position, %d s", (w + 999) / 1000);
-  /* (stopped meanwhile: the move is recorded, its wait goes on as that of a
-   * stopped mux and books the position at its end) */
-  if (lb_wait(lb, w))
-    return -1;
   if (lb_satconf_lock(lb))
     return -1;
   linuxdvb_satconf_blindscan_rotor_done(lb->lb_lse);

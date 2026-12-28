@@ -58,7 +58,7 @@ extern struct th_subscription_list subscriptions;
 #define SUBSCRIPTION_PRIO_MIN        10 ///< User defined / Normal levels
 
 /* Unsubscribe flags */
-#define UNSUBSCRIBE_QUIET     0x01
+#define UNSUBSCRIBE_QUIET     0x01 ///< It never started, and nobody has been told about it
 #define UNSUBSCRIBE_FINAL     0x02
 
 /* States */

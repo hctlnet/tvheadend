@@ -56,6 +56,8 @@ typedef struct dvb_path_meter {
   uint8_t  prev;      /* the window that ended where this one began was counted */
   uint8_t  lost;      /* the last window ended with a loss of the lock: the
                        * next one begins with the lock, without settling */
+  int64_t  loss;      /* when the lock was last lost in a way that made a
+                       * window bad (0: never) */
   uint32_t data[DVB_MUX_Q_WINDOWS];   /* their packets, the newest first */
 } dvb_path_meter_t;
 
@@ -66,6 +68,11 @@ int dvb_path_meter_bad ( int bits, int n );
  * of the lock, or one with enough packets) */
 int dvb_path_meter_feed
   ( dvb_path_meter_t *m, int64_t now, int locked, uint32_t errors, uint32_t packets );
+
+/* Data have been lost on the way from the driver to here, so the current window
+ * says nothing about the reception. It does not count, and the next one begins
+ * after a while, as after the first lock */
+void dvb_path_meter_drop ( dvb_path_meter_t *m, int64_t now );
 
 /* the mean of the packets of the windows that count */
 uint32_t dvb_path_meter_data ( const dvb_path_meter_t *m );

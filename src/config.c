@@ -3329,8 +3329,9 @@ const idclass_t config_class = {
       .name   = N_("Bad data of a way (windows)"),
       .desc   = N_("A position that a fixed dish and a dish on a rotor "
                    "both reach: each tune of a transponder counts the "
-                   "errors of its data (continuity and transport errors, "
-                   "what the stages of its sub-muxes lose) in windows of "
+                   "errors of the reception (transport errors, jumps of the "
+                   "continuity counter in the streams in use, and what the "
+                   "stages of its sub-muxes find missing) in windows of "
                    "10 seconds, while a service of it is in use. A window "
                    "in which the tuner loses its lock counts as one with "
                    "errors. Errors in so many of the last 6 windows "
@@ -3342,7 +3343,8 @@ const idclass_t config_class = {
                    "short gap. "
                    "The mark ends when a tune through the way has good "
                    "data again under the same load, or 24 hours after its "
-                   "last rated window. 0: data errors mark no way bad."),
+                   "last rated window, unless the other way is marked bad at "
+                   "that time. 0: data errors mark no way bad."),
       .off    = offsetof(config_t, path_bad_windows),
       .intextra = INTEXTRA_RANGE(0, 6, 1),
       .opts   = PO_EXPERT,

@@ -50,6 +50,9 @@
  * either */
 #define SUBMUX_QUEUE_SIZE     (4 * 1024 * 1024)
 #define SUBMUX_QUEUE_SIZE_RAW (32 * 1024 * 1024)
+/* bytes of its own transport stream that are collected before they are handed
+ * on although the stages are not done with what they were given */
+#define SUBMUX_OUT_SIZE       (1024 * 1024)
 
 /* what the subscription on the parent takes from the clients of the
  * sub-mux besides their weight: the inputs keep tuners from the EPG and
@@ -107,6 +110,8 @@ struct mpegts_submux {
    * did not start (for a scan of the sub-mux that sees no data) */
   int                    sm_parent_delivers;
   int                    sm_parent_code;
+  int64_t                sm_parent_start;  /* when the service of the parent that it is taken
+                                            * from was started (global lock) */
   int                    sm_scan_looks;    /* (global lock) */
   /* ... and for how long a scan waits for the first packet of its own: what
    * its stages say they may take (start_ms), from when the parent delivers;
@@ -124,12 +129,19 @@ struct mpegts_submux {
   tvh_mutex_t            sm_signal_lock;
   decap_signal_t         sm_signal;
   int                    sm_signal_valid;
+  int64_t                sm_signal_at;     /* when the stage last gave its values */
   /* what its stages count (decap_stats_t): the units they lost and dropped
    * as broken, shown as the transport errors of the sub-mux; asked by the
    * thread with the signal, kept under sm_signal_lock */
   int                    sm_stats_any;     /* a stage counts */
   uint64_t               sm_stats_bad;
   uint64_t               sm_stats_told;    /* ... of it in the transport errors (the monitor) */
+  /* The part of it that was missing before a stage. This is a fault of the
+   * reception, unless the queue of the sub-mux has dropped something. A broken
+   * unit, on the other hand, may have been broadcast like that */
+  uint64_t               sm_stats_lost;
+  uint64_t               sm_stats_lost_told;
+  size_t                 sm_dropped_told;  /* the drops of the queue known to the monitor */
   mtimer_t               sm_monitor;
   uint64_t               sm_in_packets;
   uint64_t               sm_out_packets;
@@ -223,6 +235,12 @@ submux_chain_resolve_to ( const submux_chain_t *c, decap_kind_t kind, decap_kind
       snprintf(err, errlen, "no stage '%s' (the plugin with it is not loaded?)", c->sc_name[i]);
       return -1;
     }
+#ifdef DECAP_MADE_NOTHING
+    if (DECAP_STAGE_VALUE(st, made) & DECAP_MADE_NOTHING) {
+      snprintf(err, errlen, "the stage %s only tells names, it unpacks nothing", st->name);
+      return -1;
+    }
+#endif
     if (st->in != kind) {
       snprintf(err, errlen, "the stage %s takes %s, %s gives %s", st->name,
                mpegts_decap_kind_name(st->in), i ? "the stage before it" : "the parent mux",
@@ -638,6 +656,15 @@ mpegts_submux_stop_children ( mpegts_mux_t *parent )
       sub->mm_stop(sub, 1, SM_CODE_SOURCE_DELETED);
 }
 
+int
+mpegts_submux_on_parent ( const mpegts_mux_t *mm )
+{
+  const mpegts_submux_t *sm = mm->mm_active ? mm->mm_active->mmi_submux : NULL;
+
+  lock_assert(&global_lock);
+  return sm != NULL && sm->sm_sub != NULL && sm->sm_sub->ths_current_instance != NULL;
+}
+
 /* the sub-muxes of a mux that is deleted go with it, theirs too: they
  * would stay with a parent that is not there, never to start again. The
  * list changes with each delete: the walk starts over each time */
@@ -919,8 +946,14 @@ mpegts_submux_scan_wait ( mpegts_mux_t *mm )
   code = atomic_get(&sm->sm_parent_code);
   if (code == SM_CODE_NO_FREE_ADAPTER || code == SM_CODE_SUBSCRIPTION_OVERRIDDEN)
     return 2;
-  if (code == 0)
+  if (code == 0) {
+    /* (a client waits until every tuner has tried the transponder. A scan
+     * gives up with a tune that has no signal, as the scan of the
+     * transponder itself does) */
+    if (mpegts_mux_tune_dead(mm))
+      return 0;
     return ++sm->sm_scan_looks <= SUBMUX_SCAN_LOOKS ? 1 : 0;
+  }
   return 0;
 }
 
@@ -1257,14 +1290,27 @@ mpegts_submux_scan_streams ( mpegts_mux_t *mm, int weight, int flags, int delay 
   return n > 0;
 }
 
-/* the output of a stage goes to the next one, that of the last one is the
- * transport stream of the sub-mux */
+/* Passes the output of the stages on to the input path of the sub-mux, which
+ * drops what it cannot keep up with */
+static void
+submux_out_dispatch ( mpegts_submux_t *sm )
+{
+  sm->sm_last_dispatch = mclk();
+  mpegts_input_recv_packets(sm->sm_mmi, &sm->sm_out, MPEGTS_DATA_NO_HOLD, NULL);
+}
+
+/* The output of a stage goes to the next one, that of the last one is the
+ * transport stream of the sub-mux. This is collected until the stages are done
+ * with what the parent sent, or until there is a lot of it: a stage that puts
+ * files together may make many megabytes out of the packet that completes one.
+ * Nothing is collected any more once the sub-mux is being stopped */
 static void
 submux_link_out ( void *opaque, const decap_unit_t *u )
 {
   const submux_link_t *l = opaque;
   mpegts_submux_t *sm = l->sl_sm;
   const submux_link_t *next;
+  size_t off, n;
 
   if (l->sl_index + 1 < sm->sm_nlinks) {
     next = &sm->sm_links[l->sl_index + 1];
@@ -1272,11 +1318,16 @@ submux_link_out ( void *opaque, const decap_unit_t *u )
      * comes from feed() only, by the contract, but a stage may not keep it) */
     if (next->sl_inst)
       next->sl_stage->feed(next->sl_inst, u);
-  } else {
+  } else if (atomic_get(&sm->sm_run)) {
     if (sm->sm_out_packets == 0 && u->len >= 188)
       atomic_set_s64(&sm->sm_out_since, mclk());
     sm->sm_out_packets += u->len / 188;
-    sbuf_append(&sm->sm_out, u->data, u->len);
+    for (off = 0; off < u->len; off += n) {
+      n = MIN(u->len - off, SUBMUX_OUT_SIZE);
+      sbuf_append(&sm->sm_out, u->data + off, n);
+      if (sm->sm_out.sb_ptr >= SUBMUX_OUT_SIZE)
+        submux_out_dispatch(sm);
+    }
   }
 }
 
@@ -1469,7 +1520,7 @@ submux_signal_ask ( mpegts_submux_t *sm )
   const submux_link_t *l;
   decap_signal_t st;
   decap_stats_t ss;
-  uint64_t bad = 0;
+  uint64_t bad = 0, lost = 0;
   int valid = 0, i;
 
   memset(&st, 0, sizeof(st));
@@ -1480,13 +1531,17 @@ submux_signal_ask ( mpegts_submux_t *sm )
   for (i = 0; sm->sm_stats_any && i < sm->sm_nlinks; i++) {
     l = &sm->sm_links[i];
     memset(&ss, 0, sizeof(ss));
-    if (l->sl_inst && DECAP_STAGE_HAS(l->sl_stage, stats) && l->sl_stage->stats(l->sl_inst, &ss) == 0)
+    if (l->sl_inst && DECAP_STAGE_HAS(l->sl_stage, stats) && l->sl_stage->stats(l->sl_inst, &ss) == 0) {
       bad += ss.lost + ss.errors;
+      lost += ss.lost;
+    }
   }
   tvh_mutex_lock(&sm->sm_signal_lock);
   sm->sm_signal = st;
   sm->sm_signal_valid = valid;
+  sm->sm_signal_at = mclk();
   sm->sm_stats_bad = bad;
+  sm->sm_stats_lost = lost;
   tvh_mutex_unlock(&sm->sm_signal_lock);
   sm->sm_signal_next = mclk() + ms2mono(500);
 }
@@ -1503,6 +1558,11 @@ submux_signal_pair ( uint64_t total, uint64_t errors, int *tc, int *ec )
   *tc = (int)total;
   *ec = (int)errors;
 }
+
+/* The stage is only asked while data arrives. If there has been none for this
+ * long, it receives nothing: the parent has stopped, or its tuner has lost the
+ * signal */
+#define SUBMUX_SIGNAL_OLD 3 /* s */
 
 /* once a second: the status of the sub-mux gets what the stage said - the
  * signal to noise ratio, the bits corrected, the blocks lost - and the
@@ -1522,15 +1582,25 @@ submux_monitor_cb ( void *aux )
   signal_status_scale_t level_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
   int level = 0;
   int valid;
-  uint64_t bad;
+  size_t dropped;
+  uint64_t bad, lost;
 
   lock_assert(&global_lock);
 
   mtimer_arm_rel(&sm->sm_monitor, submux_monitor_cb, sm, sec2mono(1));
+  tvh_mutex_lock(&sm->sm_sq.sq_mutex);
+  dropped = sm->sm_sq.sq_dropped;
+  tvh_mutex_unlock(&sm->sm_sq.sq_mutex);
+  if (dropped != sm->sm_dropped_told)
+    atomic_set(&mmi->mmi_rx_dropped, 1);
+  sm->sm_dropped_told = dropped;
   tvh_mutex_lock(&sm->sm_signal_lock);
   st = sm->sm_signal;
   valid = sm->sm_signal_valid;
+  if (sm->sm_signal_at + sec2mono(SUBMUX_SIGNAL_OLD) < mclk())
+    st.lock = 0;
   bad = sm->sm_stats_bad;
+  lost = sm->sm_stats_lost;
   tvh_mutex_unlock(&sm->sm_signal_lock);
   /* what the stages lost or dropped: transport errors of the sub-mux
    * (Status - Stream), added to those its own packets tell - the field is
@@ -1541,6 +1611,10 @@ submux_monitor_cb ( void *aux )
     if (bad > sm->sm_stats_told)
       atomic_add(&mmi->tii_stats.te, (int)MIN(bad - sm->sm_stats_told, (uint64_t)INT32_MAX));
     sm->sm_stats_told = bad;
+    if (lost > sm->sm_stats_lost_told)
+      atomic_add(&mmi->mmi_rx_errors,
+                 (int)MIN(lost - sm->sm_stats_lost_told, (uint64_t)INT32_MAX));
+    sm->sm_stats_lost_told = lost;
   }
   if (!valid)
     return;
@@ -1699,17 +1773,44 @@ submux_pids_apply ( mpegts_submux_t *sm )
  * The stream of a sub-mux
  * *************************************************************************/
 
-/* the parent does not come: the clients of the sub-mux are told. The thread
- * must not wait for the global lock while it is to stop */
+/* the parent cannot be received: the clients of the sub-mux are told */
 static void
-submux_tuning_error ( mpegts_submux_t *sm )
+submux_tuning_error ( mpegts_mux_instance_t *mmi, mpegts_submux_t *sm )
+{
+  mmi->mmi_input->mi_error(mmi->mmi_input, mmi->mmi_mux, TSS_TUNING);
+}
+
+/* The subscription on the parent has a tuner. If this is not the one the
+ * sub-mux began with, that one had no signal, or somebody else took it. The
+ * services of the sub-mux would give up five seconds after the time limit of
+ * that tuner (submux_input_get_grace) and stop the new tune when it has hardly
+ * begun, so they wait as long as they would for a first start */
+static void
+submux_parent_started ( mpegts_mux_instance_t *mmi, mpegts_submux_t *sm )
+{
+  const service_t *t = sm->sm_sub ? sm->sm_sub->ths_service : NULL;
+
+  if (t == NULL || t->s_start_time == sm->sm_parent_start)
+    return;
+  sm->sm_parent_start = t->s_start_time;
+  tvhdebug(LS_DECAP, "%s - its parent is started again: its services wait for it anew",
+           sm->sm_name);
+  mpegts_mux_grace_renew(mmi->mmi_mux);
+}
+
+/* Calls cb with the global lock, from the thread of the sub-mux. The sub-mux
+ * is stopped with this lock held, and the stop waits for the thread, so the
+ * thread must not wait for the lock */
+static void
+submux_call_locked
+  ( mpegts_submux_t *sm, void (*cb) ( mpegts_mux_instance_t *mmi, mpegts_submux_t *sm ) )
 {
   mpegts_mux_instance_t *mmi = sm->sm_mmi;
 
   while (atomic_get(&sm->sm_run)) {
     if (tvh_mutex_trylock(&global_lock) == 0) {
-      if (mmi->mmi_mux->mm_active == mmi)
-        mmi->mmi_input->mi_error(mmi->mmi_input, mmi->mmi_mux, TSS_TUNING);
+      if (mmi->mmi_mux->mm_active == mmi && mmi->mmi_submux == sm)
+        cb(mmi, sm);
       tvh_mutex_unlock(&global_lock);
       return;
     }
@@ -1765,10 +1866,8 @@ submux_packets ( mpegts_submux_t *sm, const uint8_t *data, size_t len )
    * it for a tuner - by the clock of this sub-mux: the sub-muxes share the
    * input, the one of a busy stream would hold the others back) */
   if (sm->sm_out.sb_ptr &&
-      (sm->sm_out.sb_ptr >= 100 * 188 || !monocmpfastsec(mclk(), sm->sm_last_dispatch))) {
-    sm->sm_last_dispatch = mclk();
-    mpegts_input_recv_packets(sm->sm_mmi, &sm->sm_out, MPEGTS_DATA_NO_HOLD, NULL);
-  }
+      (sm->sm_out.sb_ptr >= 100 * 188 || !monocmpfastsec(mclk(), sm->sm_last_dispatch)))
+    submux_out_dispatch(sm);
 }
 
 static void
@@ -1777,6 +1876,9 @@ submux_process ( mpegts_submux_t *sm, streaming_message_t *msg )
   switch (msg->sm_type) {
   case SMT_MPEGTS:
     submux_packets(sm, pktbuf_ptr(msg->sm_data), pktbuf_len(msg->sm_data));
+    break;
+  case SMT_GRACE:
+    submux_call_locked(sm, submux_parent_started);
     break;
   case SMT_START:
     tvhdebug(LS_DECAP, "%s - its parent delivers", sm->sm_name);
@@ -1802,7 +1904,7 @@ submux_process ( mpegts_submux_t *sm, streaming_message_t *msg )
     else
       tvhwarn(LS_DECAP, "%s - its parent cannot start (%s)", sm->sm_name,
               streaming_code2txt(msg->sm_code));
-    submux_tuning_error(sm);
+    submux_call_locked(sm, submux_tuning_error);
     break;
   default:
     break;
@@ -1966,21 +2068,53 @@ const idclass_t mpegts_submux_input_class =
   }
 };
 
-/* A sub-mux runs on the tune of its transponder. A subscription that asks
- * for a way does not join it while the transponder is tuned through the
- * other one (mi_join_ok: -1), as it would not join the transponder */
+/* the transponder of a sub-mux: the mux at the top, which a tuner tunes */
+static mpegts_mux_t *
+submux_transponder ( mpegts_mux_t *mm )
+{
+  mpegts_mux_t *parent;
+
+  while (mpegts_mux_is_submux(mm) && (parent = mpegts_submux_parent(mm)) != NULL)
+    mm = parent;
+  return mm;
+}
+
+/* A sub-mux runs on the tune of its transponder, so a subscription joins it
+ * under the same conditions as the transponder itself (mi_join_ok): not at
+ * all if it asks for the other way (-1), and not while the other way is
+ * better and free (0). In the latter case the sub-mux only ends if nothing
+ * but background work holds the transponder; otherwise the subscription
+ * joins it as it is (mpegts_mux_instance_start) */
 static int
 submux_input_join_ok ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
-  mpegts_mux_t *top = mm, *parent;
+  mpegts_mux_t *top = submux_transponder(mm);
   mpegts_input_t *ti;
 
-  while (mpegts_mux_is_submux(top) && (parent = mpegts_submux_parent(top)) != NULL)
-    top = parent;
   if (top == mm || top->mm_active == NULL || (ti = top->mm_active->mmi_input) == NULL ||
       ti->mi_join_ok == NULL)
     return 1;
-  return ti->mi_join_ok(ti, top, flags, weight) < 0 ? -1 : 1;
+  return ti->mi_join_ok(ti, top, flags, weight);
+}
+
+/* The way in which the transponder will be received: a sub-mux that failed in
+ * one way is tried again in the other one, just as the transponder is. If
+ * neither way has a signal, its subscription on the parent has tried both of
+ * them on every tuner before the sub-mux failed, or will do so after this
+ * start. No way is given then, so a sub-mux that has failed is not started a
+ * second time to go through all of that again */
+static int
+submux_input_tune_path
+  ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight, int *later )
+{
+  *later = 0;
+#if ENABLE_LINUXDVB
+  mpegts_mux_t *top = submux_transponder(mm);
+  if (top != mm)
+    return linuxdvb_path_none_receives(top) ? MM_PATH_NONE :
+           linuxdvb_path_of_start(top, flags, weight);
+#endif
+  return MM_PATH_NONE;
 }
 
 static int
@@ -1995,7 +2129,7 @@ submux_input_is_enabled ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int w
   /* (the way asked for is not the one its transponder is tuned through:
    * not now - but where that tune ends for the subscription) */
   if (weight >= 0 && submux_input_join_ok(mi, mm, flags, weight) < 0 &&
-      !mpegts_mux_tune_lighter(mm, weight))
+      !mpegts_mux_tune_ends(mm, weight))
     return MI_IS_ENABLED_RETRY;
   /* an input stream comes out of the BBFrames of its transponder, not out of
    * one tuned for its TS (only a tuner takes the stream then, directly) */
@@ -2047,10 +2181,49 @@ submux_input_get_priority ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags )
   return SUBMUX_PRIO_DIRECT;
 }
 
+/* A sub-mux costs what it costs to receive its parent: nothing while that runs,
+ * otherwise the weight of what the cheapest tuner for it is doing now. If no
+ * tuner can take the parent at the moment, that is as much as the subscription
+ * itself weighs, and it waits for one. (The start of a sub-mux without a tuner
+ * for its parent fails, and a subscription does not try an instance again that
+ * has failed, even if the tuner is free a moment later.) */
 static int
 submux_input_get_weight ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags, int weight )
 {
-  return 0;   /* never busy */
+  mpegts_mux_t *parent;
+  mpegts_mux_instance_t *mmi;
+  int w, best = -1, busy = 0;
+
+  if (mm == NULL || !mpegts_mux_is_submux(mm) ||
+      (parent = mpegts_submux_parent(mm)) == NULL || parent->mm_active)
+    return 0;
+  /* (the flags with which submux_subscribe asks for the parent) */
+  flags &= SUBMUX_CLIENT_FLAGS | SUBSCRIPTION_NOMOVE;
+  parent->mm_create_instances(parent);
+  LIST_FOREACH(mmi, &parent->mm_instances, mmi_mux_link) {
+    if (mmi->mmi_tune_failed)
+      continue;
+    mi = mmi->mmi_input;
+    switch (mi->mi_is_enabled(mi, parent, flags, weight)) {
+    case MI_IS_ENABLED_OK:
+      w = mi->mi_get_weight(mi, parent, flags, weight);
+      if (w > 0 && mi->mi_free_weight &&
+          weight >= mi->mi_free_weight && w < mi->mi_free_weight)
+        w = 0;
+      if (best < 0 || w < best)
+        best = w;
+      break;
+    case MI_IS_ENABLED_RETRY:
+      busy = 1;
+      break;
+    default:
+      break;
+    }
+  }
+  if (best >= 0)
+    return best;
+  /* (if there is no tuner at all, the start gives the reason) */
+  return busy ? weight : 0;
 }
 
 static int
@@ -2199,11 +2372,23 @@ submux_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int wei
     submux_free(sm);
     return error ?: SM_CODE_TUNING_FAILED;
   }
+  if (sm->sm_sub->ths_service)
+    sm->sm_parent_start = sm->sm_sub->ths_service->s_start_time;
   tvhdebug(LS_DECAP, "%s - from the %s of %s%s by \"%s\"", mm->mm_nicename,
            kind == DECAP_GS ? "BBFrames" : kind == DECAP_IQ ? "samples" : "transport stream",
            parent->mm_nicename,
            svc ? ", through its service" : "", mm->mm_sub_chain);
 
+  /* the values of its last reception no longer apply: until a stage has
+   * reported something, there is no signal */
+  if (sm->sm_signal_link >= 0) {
+    tvh_mutex_lock(&mmi->tii_stats_mutex);
+    mmi->tii_stats.signal = 0;
+    mmi->tii_stats.signal_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
+    mmi->tii_stats.snr = 0;
+    mmi->tii_stats.snr_scale = SIGNAL_STATUS_SCALE_UNKNOWN;
+    tvh_mutex_unlock(&mmi->tii_stats_mutex);
+  }
   if (sm->sm_signal_link >= 0 || sm->sm_stats_any)
     mtimer_arm_rel(&sm->sm_monitor, submux_monitor_cb, sm, sec2mono(1));
 
@@ -2260,8 +2445,7 @@ submux_input_stop_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi )
    * at the next timer of their networks */
   parent = mpegts_submux_parent(mmi->mmi_mux);
   if (parent && parent->mm_network)
-    mtimer_arm_rel(&parent->mm_network->mn_scan_timer, mpegts_network_scan_timer_cb,
-                   parent->mm_network, 0);
+    mpegts_network_scan_soon(parent->mm_network, 0);
   mpegts_network_scan_kick(parent ? parent->mm_network : NULL);
 }
 
@@ -2290,6 +2474,7 @@ mpegts_submux_init ( void )
   mi->mi_enabled      = 1;
   mi->mi_is_enabled   = submux_input_is_enabled;
   mi->mi_join_ok      = submux_input_join_ok;
+  mi->mi_tune_path    = submux_input_tune_path;
   mi->mi_get_weight   = submux_input_get_weight;
   mi->mi_get_priority = submux_input_get_priority;
   mi->mi_warm_mux     = submux_input_warm_mux;

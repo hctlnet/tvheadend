@@ -461,8 +461,7 @@ subscription_reschedule(void)
 
       subscription_unlink_service0(s, SM_CODE_BAD_SOURCE, SUBSCRIPTION_RESCHED_BAD);
 
-      si->si_error = s->ths_testing_error;
-      time(&si->si_error_time);
+      service_instance_failed(si, s->ths_testing_error);
 
       if (!s->ths_channel)
         s->ths_service = si->si_s;
@@ -470,16 +469,17 @@ subscription_reschedule(void)
       s->ths_last_error = 0;
     }
 
-    error = s->ths_testing_error;
+    error = 0;
     si = subscription_start_instance(s, &error);
     s->ths_current_instance = si;
 
     if(si == NULL) {
-      /* After a tuning failure, the remaining instances are tried without
+      /* After a failed start, the remaining instances are tried without
        * delay. Once all of them have failed, the client must be told. */
-      more = error == SM_CODE_TUNING_FAILED &&
+      more = (error == SM_CODE_TUNING_FAILED || error == SM_CODE_NO_FREE_ADAPTER) &&
              service_instance_usable(&s->ths_instances, s->ths_weight);
       again |= more;
+      error = MAX(error, s->ths_testing_error);
       if (s->ths_last_error != error ||
           s->ths_last_find + sec2mono(2) >= mclk() ||
           more) {
@@ -822,7 +822,8 @@ subscription_unsubscribe(th_subscription_t *s, int flags)
     subscription_destroy(s);
 
   subscription_delayed_reschedule(0);
-  notify_reload("subscriptions");
+  if (!(flags & UNSUBSCRIBE_QUIET))
+    notify_reload("subscriptions");
 }
 
 /* **************************************************************************
@@ -891,7 +892,11 @@ subscription_create
   dvbbuffer_subscription(s, 1);
 
   subscription_delayed_reschedule(0);
-  notify_reload("subscriptions");
+  /* (a subscription with a single attempt is only reported once it has started,
+   * because a scan queue makes and drops one for each mux that finds no free
+   * tuner) */
+  if (!(flags & SUBSCRIPTION_ONESHOT))
+    notify_reload("subscriptions");
 
   return s;
 }
@@ -971,12 +976,23 @@ subscription_create_from_channel_or_service(profile_chain_t *prch,
 #endif
 
   if (flags & SUBSCRIPTION_ONESHOT) {
-    if ((si = subscription_start_instance(s, error)) == NULL) {
+    /* There is no later try, so everything that can start now gets one: a
+     * tuner that refuses the mux says nothing about the others. When only
+     * busy ones are left, one more search finds nothing to start and gives
+     * that as the reason. */
+    do {
+      *error = 0;
+      si = subscription_start_instance(s, error);
+    } while (si == NULL &&
+             service_instance_usable(&s->ths_instances,
+                                     *error == SM_CODE_TUNING_FAILED ? INT_MAX : weight));
+    if (si == NULL) {
       subscription_unsubscribe(s, UNSUBSCRIBE_QUIET | UNSUBSCRIBE_FINAL);
       return NULL;
     }
     subscription_link_service(s, si->si_s);
     subscription_show_info(s);
+    notify_reload("subscriptions");
   } else {
     subscription_delayed_reschedule(0);
   }

@@ -1476,6 +1476,15 @@ describe('stagesFrom', () => {
     /* a stage whose stream no stage turns into a TS is no start */
     expect(stagesFrom([{ name: 'x', title: 'X', in: 'TS', out: 'IQ' }], 'TS')).toEqual([])
   })
+
+  it('leaves out a stage that only tells names', () => {
+    const sap = { name: 'sap', title: 'SAP', in: 'IP', out: 'TS', names_only: true }
+    const names = (stages: DecapStage[], kind: string) => stagesFrom(stages, kind).map((s) => s.name)
+    expect(names([...STAGES, sap], 'IP')).toEqual(['udp-ts', 'dab-edi'])
+    /* and nothing leads to a TS through it */
+    const mpe = { name: 'mpe', title: 'MPE', in: 'TS', out: 'IP' }
+    expect(names([mpe, sap], 'TS')).toEqual([])
+  })
 })
 
 describe('exactMatch', () => {

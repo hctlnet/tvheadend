@@ -130,6 +130,9 @@ struct mpegts_packet
   size_t                      mp_len;
   mpegts_mux_t               *mp_mux;
   uint8_t                     mp_cc_restart;
+  uint8_t                     mp_gap;     /* data before these packets have been
+                                           * lost, because this computer was too
+                                           * slow */
   uint8_t                     mp_data[0];
 };
 
@@ -205,7 +208,8 @@ typedef struct mpegts_pid
 {
   int                      mp_pid;
   int                      mp_type; // mask for all subscribers
-  int8_t                   mp_cc;
+  int8_t                   mp_cc;       // the counter that comes next (-1: any)
+  uint8_t                  mp_cc_twice; // the last packet was a repetition
   RB_HEAD(,mpegts_pid_sub) mp_subs; // subscribers to pid
   LIST_HEAD(,mpegts_pid_sub) mp_raw_subs;
   LIST_HEAD(,mpegts_pid_sub) mp_svc_subs;
@@ -381,6 +385,7 @@ struct mpegts_network
   mpegts_mux_queue_t mn_scan_ipend;   // Pending muxes (idle)
   mpegts_mux_queue_t mn_scan_active;  // Active muxes
   mtimer_t           mn_scan_timer;   // Timer for activity
+  int64_t            mn_scan_idle_after; // mono: no idle scan starts before this (a pause after each scan)
   mtimer_t           mn_bouquet_timer;
 
   /*
@@ -566,9 +571,13 @@ struct mpegts_mux
     int                      snr_scale;
     time_t                   tried;
   } mm_path[MM_PATHS];
-  /* mono: when a tune through each way last did not lock in its grace time
-   * (0 never; not saved) */
+  /* mono: when a tune through each way last failed: it did not lock within
+   * its grace time, it had lost its lock when it was stopped, or it never got
+   * as far as the demodulator (the rotor did not turn, the RF input stayed
+   * busy). 0 if none has failed since the last lock; not saved */
   int64_t                  mm_path_nolock[MM_PATHS];
+  /* whether the last tune through each way had a lock (not saved) */
+  uint8_t                  mm_path_locked[MM_PATHS];
   /* the way the running tune takes (MM_PATH_*, NONE while none runs): one
    * satconf with an element of each way for the network (a DiSEqC switch
    * with the fixed dish on one port and the rotor on another) tunes
@@ -578,6 +587,7 @@ struct mpegts_mux
   mpegts_mux_scan_result_t mm_scan_result;  ///< Result of last scan
   int                      mm_scan_weight;  ///< Scan priority
   int64_t                  mm_scan_queued;  ///< mono: when it entered a scan queue
+  int64_t                  mm_scan_after;   ///< mono: it waits in the queue at least until then, as its scan was interrupted (0: it does not)
   int64_t                  mm_scan_ended;   ///< mono: when a scan of it ran to its end last
   int                      mm_scan_flags;   ///< Subscription flags
   int                      mm_scan_paths;   ///< the ways a user scan still goes through (1 << MM_PATH_*), 0 any
@@ -911,11 +921,24 @@ struct mpegts_mux_instance
   int             mmi_start_weight;
   int             mmi_start_flags;   /* the flags of the subscription it was started for */
   int             mmi_tune_failed;
+  int             mmi_dead;          /* this tune has failed after its start and is not
+                                      * tried any further (mpegts_mux_tune_failed) */
 
   void           *mmi_submux;   /* running on the sub-mux input */
 
   volatile int    mmi_es_packets; /* packets of streams (no tables) that were
                                    * checked for continuity; it wraps */
+  volatile int    mmi_rx_errors;  /* what the reception has damaged: transport
+                                   * errors and jumps of the continuity
+                                   * counter in the same streams, and what
+                                   * the stages of a sub-mux miss. It wraps,
+                                   * too */
+  volatile int    mmi_rx_dropped; /* set when data have been lost on this
+                                   * computer; the jumps of the counters that
+                                   * follow are no fault of the reception */
+  int             mmi_gap;        /* data have been lost, so the next packets to
+                                   * be queued are marked (mp_gap;
+                                   * mi_input_lock) */
   /* its counters as the quality of the data was measured last (global_lock,
    * 0: not at this start) */
   int             mmi_q_seen;
@@ -934,6 +957,13 @@ enum mpegts_input_is_enabled {
   MI_IS_ENABLED_RETRY = -1,
   MI_IS_ENABLED_NEVER = 0,
   MI_IS_ENABLED_OK = 1,
+};
+
+/* how far a tune has got */
+enum mpegts_input_tune_state {
+  MI_TUNE_RUNS = 0,   /* it has a signal, or still has time to find one */
+  MI_TUNE_WAITS,      /* it has not begun yet: the input is being set up, its dish may be moving */
+  MI_TUNE_DEAD,       /* it has no signal, although it has had enough time to find one */
 };
 
 /* Input source */
@@ -1026,11 +1056,18 @@ struct mpegts_input
   int  (*mi_get_priority)   (mpegts_input_t*, mpegts_mux_t *mm, int flags);
   /* optional: the way the input receives the mux (MM_PATH_*) */
   int  (*mi_get_path)       (mpegts_input_t*, mpegts_mux_t *mm);
+  /* optional: the way the input would use to start the mux for such a
+   * subscription, if the mux can be received in several ways, else
+   * MM_PATH_NONE. *later is set if another way is preferred for the mux */
+  int  (*mi_tune_path)      (mpegts_input_t*, mpegts_mux_t *mm, int flags, int weight,
+                             int *later);
   /* optional: whether a subscription of the weight joins the tune of the
    * mux the input runs. 0: it would rather take the instance chosen for
    * it - the way of that tune failed for it; < 0: it must not join - it
    * asks for another way than that of the tune (mpegts_mux_instance_start) */
   int  (*mi_join_ok)        (mpegts_input_t*, mpegts_mux_t *mm, int flags, int weight);
+  /* optional: how far the input has got with the tune of the mux (MI_TUNE_*) */
+  int  (*mi_tune_state)     (mpegts_input_t*, mpegts_mux_t *mm);
   int  (*mi_get_grace)      (mpegts_input_t*, mpegts_mux_t *mm);
   /* optional: the seconds a scan still needs for its tables once the
    * input has a lock (no time to search for the carrier any more) */
@@ -1227,6 +1264,10 @@ void mpegts_mux_tuning_error( const char *mux_uuid, mpegts_mux_instance_t *mmi_m
  * services, whole-mux subscriptions and the scan on it wait that longer,
  * those of the sub-muxes that run out of it as well */
 void mpegts_mux_grace_extend( mpegts_mux_t *mm, int secs );
+/* the tuner of the mux changes before it has delivered anything: the
+ * services and the whole-mux subscriptions on the mux wait as long for their
+ * first packets as if they had started now */
+void mpegts_mux_grace_renew( mpegts_mux_t *mm );
 
 /* the tune of the mux failed after its start had returned (a DiSEqC device
  * that answers later, an RF input that stayed busy), as a failed start: a
@@ -1255,14 +1296,24 @@ int mpegts_mux_instance_start
   ( mpegts_mux_instance_t **mmiptr, service_t *t, int weight, int flags );
 
 int mpegts_mux_instance_weight ( mpegts_mux_instance_t *mmi );
-/* whether the tune of mm (a sub-mux: of the transponder it runs on) ends
- * for a subscription of this weight that takes another way: background
- * work alone holds it, and it weighs less */
-int mpegts_mux_tune_lighter ( mpegts_mux_t *mm, int weight );
+/* whether the tune of mm (for a sub-mux, that of its transponder) has failed,
+ * or has no signal although it has had enough time to find one. Nobody gets any
+ * data from it then, whoever holds it */
+int mpegts_mux_tune_dead ( mpegts_mux_t *mm );
+/* whether the tune of mm (for a sub-mux, that of its transponder) has not begun
+ * yet, because the input is still being set up. Its dish may be moving */
+int mpegts_mux_tune_waits ( mpegts_mux_t *mm );
+/* whether the tune of mm (for a sub-mux, that of its transponder) ends for a
+ * subscription of this weight that is better off with another one. It does if
+ * only background work of a lower weight holds it, or if the subscription is
+ * that of a client and the tune has no signal */
+int mpegts_mux_tune_ends ( mpegts_mux_t *mm, int weight );
 
-/* the tune of the mux ends, and that of the sub-muxes in it: its clients
- * look for a tuner anew without a stop told to them, background work stops
- * (global_lock) */
+/* The tune of the mux ends, and so do the sub-muxes that run on it. Their
+ * clients look for a tuner anew without being told that anything stopped,
+ * background work stops. A sub-mux whose own subscription is looking for a
+ * tuner at the moment does not run on this tune. It stays as it is and gets
+ * the next one (global_lock) */
 void mpegts_mux_restart ( mpegts_mux_t *mm );
 
 int mpegts_mux_set_network_name ( mpegts_mux_t *mm, const char *name );
@@ -1332,6 +1383,11 @@ void mpegts_mux_update_pids ( mpegts_mux_t *mm );
 void mpegts_input_create_mux_instance ( mpegts_input_t *mi, mpegts_mux_t *mm );
 
 int mpegts_mux_compare ( mpegts_mux_t *a, mpegts_mux_t *b );
+
+/* The caller has lost data of the mux, because it was too slow to take them
+ * from the driver, for example. They are missing before the next ones that it
+ * passes on. */
+void mpegts_input_data_lost ( mpegts_mux_instance_t *mmi );
 
 void mpegts_input_recv_packets
   (mpegts_mux_instance_t *mmi, sbuf_t *sb,
@@ -1607,6 +1663,10 @@ int  mpegts_submux_scan_wait ( mpegts_mux_t *mm );
  * deleted or stops for good) */
 void mpegts_submux_stop_children ( mpegts_mux_t *parent );
 void mpegts_submux_delete_children ( mpegts_mux_t *parent );
+/* whether the sub-mux mm runs on the present tune of its parent: not if it
+ * is not running, if a tuner takes it directly, or if its subscription on
+ * the parent is looking for a tuner */
+int  mpegts_submux_on_parent ( const mpegts_mux_t *mm );
 mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm );
 /* mm or a sub-mux below it has services */
 int  mpegts_submux_tree_has_services ( mpegts_mux_t *mm );
@@ -1619,6 +1679,7 @@ static inline int mpegts_submux_isi ( const mpegts_mux_t *mm ) { return -1; }
 static inline mpegts_service_t *mpegts_submux_carrier ( const mpegts_mux_t *mm ) { return NULL; }
 static inline void mpegts_submux_stop_children ( mpegts_mux_t *parent ) { }
 static inline void mpegts_submux_delete_children ( mpegts_mux_t *parent ) { }
+static inline int mpegts_submux_on_parent ( const mpegts_mux_t *mm ) { return 0; }
 static inline mpegts_mux_t *mpegts_submux_root ( mpegts_mux_t *mm ) { return mm; }
 static inline int mpegts_submux_tree_has_services ( mpegts_mux_t *mm )
   { return !LIST_EMPTY(&mm->mm_services); }
