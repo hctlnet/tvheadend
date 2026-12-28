@@ -41,6 +41,10 @@ iptv_service_delete ( service_t *s, int delconf )
 {
   mpegts_mux_t *mm = ((mpegts_service_t *)s)->s_dvb_mux;
   idnode_changed(&mm->mm_id);
+#if ENABLE_DECAP
+  if (delconf)
+    mpegts_logo_service_delete((mpegts_service_t *)s);
+#endif
 #if ENABLE_CONSTCW
   if (delconf)
     constcw_service_deleted(s);
@@ -77,6 +81,7 @@ iptv_service_channel_icon ( service_t *s )
   iptv_network_t   *in = (iptv_network_t *)im->mm_network;
   const char       *ic = im->mm_iptv_icon;
   const char       *dir = NULL;
+  int               len;
   if (ic && ic[0]) {
     if (strncmp(ic, "http://", 7) == 0 ||
         strncmp(ic, "https://", 8) == 0 ||
@@ -94,9 +99,15 @@ iptv_service_channel_icon ( service_t *s )
       if (in && in->in_icon_url && in->in_icon_url[0])
         dir = in->in_icon_url;
     }
-    if (dir && ic) {
+    if (dir) {
+      /* The path of the channel icons may end with a template for the file name,
+       * such as file:///icons/%C.png. Only the directory is of interest here. */
+      len = strcspn(dir, "%");
+      if (dir[len])
+        while (len > 0 && dir[len - 1] != '/') len--;
       while (ic[0] == '/') ic++;
-      snprintf(prop_sbuf, PROP_SBUF_LEN, "%s/%s", in->in_icon_url, ic);
+      snprintf(prop_sbuf, PROP_SBUF_LEN, "%.*s%s%s", len, dir,
+               len > 0 && dir[len - 1] == '/' ? "" : "/", ic);
       return prop_sbuf;
     }
   }
@@ -116,7 +127,8 @@ iptv_service_channel_tags ( service_t *s )
 {
   iptv_service_t   *is = (iptv_service_t *)s;
   iptv_mux_t       *im = (iptv_mux_t *)is->s_dvb_mux;
-  char             *p = im->mm_iptv_tags, *x;
+  const char       *p = im->mm_iptv_tags, *x;
+  char             *tag;
   htsmsg_t         *r = NULL;
   if (p) {
     r = htsmsg_create_list();
@@ -124,9 +136,11 @@ iptv_service_channel_tags ( service_t *s )
       while (*p && *p <= ' ') p++;
       x = p;
       while (*p && *p >= ' ') p++;
-      if (*p) { *p = '\0'; p++; }
-      if (*x)
-        htsmsg_add_str(r, NULL, x);
+      if (p > x) {
+        tag = tvh_strndup(x, p - x);
+        htsmsg_add_str(r, NULL, tag);
+        free(tag);
+      }
     }
   }
   return r;

@@ -1606,7 +1606,7 @@ linuxdvb_satconf_blindscan_rotor
     return 0;
   if (!pending && linuxdvb_rotor_positioned(lse->lse_rotor, ls))
     return 0;
-  if (lse->lse_lnb == NULL || lfe->lfe_fe_fd <= 0)
+  if (lse->lse_lnb == NULL)
     return -1;
   if (!pending && !st->rf_done) {
     if ((r = linuxdvb_satconf_blindscan_rf_input(lse, lfe, &st->rf_tries)) != 0) {
@@ -1615,6 +1615,10 @@ linuxdvb_satconf_blindscan_rotor
     }
     st->rf_done = 1;
   }
+  /* (checked only now, because the reservation closes the tuner's own device as
+   * well while the RF input is busy, and opens it again) */
+  if (lfe->lfe_fe_fd <= 0)
+    return -1;
   if ((lm = linuxdvb_satconf_blindscan_mux(11000000, 0)) == NULL)
     return -1;
   pol  = lse->lse_lnb->lnb_pol (lse->lse_lnb, lm) & 0x1;
@@ -1713,13 +1717,16 @@ linuxdvb_satconf_blindscan_path
   dvb_mux_t *lm;
   int r, i, again, pol, band, vol, f;
 
-  if (lse->lse_lnb == NULL || lfe->lfe_fe_fd <= 0)
+  if (lse->lse_lnb == NULL)
     return -1;
   if (!st->rf_done) {
     if ((r = linuxdvb_satconf_blindscan_rf_input(lse, lfe, &st->rf_tries)) != 0)
       return r;
     st->rf_done = 1;
   }
+  /* (after the reservation, which opens the device: see above) */
+  if (lfe->lfe_fe_fd <= 0)
+    return -1;
 
   /* the LNB and the switch read only the tuning of a mux */
   if ((lm = linuxdvb_satconf_blindscan_mux(freq, vertical)) == NULL)

@@ -2792,9 +2792,12 @@ mpegts_mux_tune_failed ( mpegts_mux_t *mm )
   if (mm->mm_active == NULL || mm->mm_active->mmi_input == NULL)
     return;
   /* a subscription that takes another tuner (TSS_TUNING) and marks this
-   * instance failed: the mux stops when it left */
-  if (mpegts_mux_has_lasting_subscription(mm))
+   * instance failed: the mux stops when it left, and there is no reason
+   * to delay that */
+  if (mpegts_mux_has_lasting_subscription(mm)) {
+    subscription_delayed_reschedule(0);
     return;
+  }
   /* only work of one try: the mux stops, with the tuning failed (an EPG
    * grab takes it as a failed start, not as stolen - that grabs again at
    * once) */

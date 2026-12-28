@@ -338,8 +338,10 @@ detect1 ( const dvb_blindscan_spectrum_t *s, const dvb_blindscan_params_t *p,
 
   *out = NULL;
   n = find_peaks(peaks_sm, s->count, p->min_snr_db, p->min_snr_db, 10, &pk);
-  if (n <= 0)
+  if (n <= 0) {
+    free(pk);
     return n;
+  }
   if ((c = calloc(n, sizeof(*c))) == NULL) {
     free(pk);
     return -1;

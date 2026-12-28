@@ -193,6 +193,7 @@ struct linuxdvb_frontend
   int                       lfe_neumo_detected;     /* 1 if the DVB core is the Neumo one (it answered) */
   int                       lfe_neumo_supported;    /* 1 if driver supports Neumo extensions */
   int                       lfe_supports_bbframes;  /* the driver puts out the BBFrames of a transponder */
+  int                       lfe_spectrum_fft;       /* it measures a spectrum with an FFT, not point by point */
   int                       lfe_bbframes;           /* tuned so: the PID filters read the frames */
   int                       lfe_matype_tries;       /* reads of the MATYPE left at this tune */
   int64_t                   lfe_modcod_next;        /* mclk: the MODCODs read next (0: not at this tune) */

@@ -2010,7 +2010,18 @@ dvb_sdt_callback
   tsid    = extract_onid(ptr);
   onid    = extract_tsid(ptr + 5);
   extraid = ((int)onid) << 16 | tsid;
-  if (tableid != 0x42 && tableid != 0x46) return -1;
+  if (tableid == 0x46) {
+    /* The SDT "other" is what this transport stream says about the services
+     * of another one. It neither adds nor changes any service there, because
+     * only the tables of that stream itself tell which services it has. This
+     * view of them is often outdated or that of a single provider, and since
+     * every scan here would bring it back, what it creates would never be
+     * recognised as gone. It is not tracked either: a scan would have to wait
+     * for the tables of all the other transport streams. */
+    eit_sdt_callback(mt, mt->mt_priv);
+    return -1;
+  }
+  if (tableid != 0x42) return -1;
   r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len,
                       tableid, extraid, 8, &st, &sect, &last, &ver, 0);
   if (r != 1)
@@ -2024,50 +2035,44 @@ dvb_sdt_callback
   len -= 8;
   ptr += 8;
 
-  /* Find Transport Stream */
-  if (tableid == 0x42) {
-    /* keep rolling - perhaps PAT was not parsed yet (or it is the SDT of
-     * the stream under another TSID) */
-    if (mm->mm_tsid != tsid && mm->mm_sdt_alias_tsid != tsid)
-      return dvb_sdt_other_tsid(mt, mm, st, sect, tsid, ptr, len);
-    if (mm->mm_tsid == tsid) {
-      mm->mm_own_tables |= MM_OWN_SDT_TSID;
+  /* keep rolling - perhaps PAT was not parsed yet (or it is the SDT of
+   * the stream under another TSID) */
+  if (mm->mm_tsid != tsid && mm->mm_sdt_alias_tsid != tsid)
+    return dvb_sdt_other_tsid(mt, mm, st, sect, tsid, ptr, len);
+  if (mm->mm_tsid == tsid) {
+    mm->mm_own_tables |= MM_OWN_SDT_TSID;
+    /* The services have been listed by the SDT with the other TSID so far.
+     * This one lists them anew, even if it has the same version. */
+    if (mm->mm_sdt_alias_tsid != MPEGTS_TSID_NONE) {
       mm->mm_sdt_alias_tsid = MPEGTS_TSID_NONE;
+      mm->mm_own_sdt_ver = -1;
     }
-    /* (not by mm_onid: a NIT that tells another ONID for the transponder
-     * than its own SDT does puts that there with every scan) */
-    if (mm->mm_sdt_onid != onid) {
-      if (mm->mm_sdt_onid != MPEGTS_ONID_NONE)
-        mm->mm_own_tables |= MM_OWN_CHANGED;
-      mm->mm_sdt_onid = onid;
-      idnode_changed(&mm->mm_id);
-    }
-    mpegts_mux_set_onid(mm, onid);
-    /* We are receiving the stream of its services again. */
-    if (mm->mm_svc_sure && mm->mm_svc_other && !mpegts_mux_other_stream(mm)) {
-      mm->mm_svc_other = 0;
-      idnode_changed(&mm->mm_id);
-    }
-    psi_own_listing(mm, MM_OWN_SDT, &mm->mm_own_sdt_ver, ver);
-    r = dvb_sdt_mux(mt, mm, ptr, len);
-    if (r)
-      return r;
-    /* install EIT handlers, but later than from optional NIT */
-    if (mm->mm_start_monoclock + sec2mono(10) < mclk())
-      eit_sdt_callback(mt, mt->mt_priv);
   }
-  /* (the SDT "other" - what this transport stream says of the services of
-   * another one - adds no service there and changes none: a transport
-   * stream has the services its own tables tell. The other one's view is
-   * often old or the operator's own - services that are long gone, under
-   * the name of the provider that lists them -, and as it comes again with
-   * every scan here, what it made was never taken for gone there) */
+  /* (not by mm_onid: a NIT that tells another ONID for the transponder
+   * than its own SDT does puts that there with every scan) */
+  if (mm->mm_sdt_onid != onid) {
+    if (mm->mm_sdt_onid != MPEGTS_ONID_NONE)
+      mm->mm_own_tables |= MM_OWN_CHANGED;
+    mm->mm_sdt_onid = onid;
+    idnode_changed(&mm->mm_id);
+  }
+  mpegts_mux_set_onid(mm, onid);
+  /* We are receiving the stream of its services again. */
+  if (mm->mm_svc_sure && mm->mm_svc_other && !mpegts_mux_other_stream(mm)) {
+    mm->mm_svc_other = 0;
+    idnode_changed(&mm->mm_id);
+  }
+  psi_own_listing(mm, MM_OWN_SDT, &mm->mm_own_sdt_ver, ver);
+  r = dvb_sdt_mux(mt, mm, ptr, len);
+  if (r)
+    return r;
 
+  /* install EIT handlers */
   eit_sdt_callback(mt, mt->mt_priv);
 
   /* Done */
   r = dvb_table_end((mpegts_psi_table_t *)mt, st, sect);
-  if (tableid == 0x42 && st->complete)
+  if (st->complete)
     mm->mm_own_tables |= MM_OWN_SDT;
   return r;
 }

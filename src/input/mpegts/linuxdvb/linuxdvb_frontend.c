@@ -1583,12 +1583,11 @@ linuxdvb_frontend_blindscan_close ( linuxdvb_frontend_t *lfe, int rf_input )
     linuxdvb_frontend_demod_close(lfe);
     linuxdvb_frontend_rf_input_release(lfe, 0);
   } else if (!lfe->lfe_refcount && lfe->lfe_powersave) {
-    /* (its dish still on its way - the blindscan was stopped: the monitor
-     * closes the device when that wait is over, as after a stopped mux) */
-    if (lfe->lfe_satconf && lfe->lfe_satconf->ls_active_diseqc)
-      mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, sec2mono(1));
-    else
-      linuxdvb_frontend_close_fd(lfe, NULL);
+    /* The monitor closes the device, as it does after a stopped mux. It knows
+     * what may still depend on it: a dish that is on its way because the
+     * blindscan was stopped, or a slave of the Unicable group that receives
+     * with the LNB voltage of this tuner. */
+    mtimer_arm_rel(&lfe->lfe_monitor_timer, linuxdvb_frontend_monitor, lfe, sec2mono(1));
   }
 }
 
@@ -3638,6 +3637,11 @@ static linuxdvb_tbl_t fec_tbl[] = {
   { .t = DVB_FEC_28_45,               .l = FEC_28_45 },
   { .t = DVB_FEC_32_45,               .l = FEC_32_45 },
   { .t = DVB_FEC_77_90,               .l = FEC_77_90 },
+#if ENABLE_LINUXDVB_NEUMO
+  /* not in the mainline headers */
+  { .t = DVB_FEC_29_45,               .l = FEC_29_45 },
+  { .t = DVB_FEC_31_45,               .l = FEC_31_45 },
+#endif
 #endif
   { .t = TABLE_EOD }
 };
@@ -3675,6 +3679,8 @@ static linuxdvb_tbl_t mod_tbl[] = {
   /* not in the mainline headers */
   { .t = DVB_MOD_APSK_128,            .l = APSK_128 },
   { .t = DVB_MOD_APSK_256,            .l = APSK_256 },
+  { .t = DVB_MOD_APSK_128_L,          .l = APSK_128_L },
+  { .t = DVB_MOD_APSK_256_L,          .l = APSK_256_L },
 #endif
 #endif
   { .t = TABLE_EOD }
@@ -4568,6 +4574,9 @@ linuxdvb_frontend_create
       lfe->lfe_neumo_supported = 1;
       lfe->lfe_supports_bbframes = ext_info->supports_bbframes;
       lfe->mi_frames = lfe->lfe_supports_bbframes;
+      /* (a driver that says nothing about it is asked for an FFT) */
+      lfe->lfe_spectrum_fft = (ext_info->extended_caps & FE_CAN_SPECTRUM_FFT) != 0 ||
+                              (ext_info->extended_caps & FE_CAN_SPECTRUM_SWEEP) == 0;
       tvhinfo(LS_LINUXDVB, "%s Neumo driver detected: %d RF inputs, default=%d%s",
               fe_path, ext_info->num_rf_inputs, ext_info->default_rf_input,
               ext_info->supports_bbframes ? ", BBFrames" : "");
