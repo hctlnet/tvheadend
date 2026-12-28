@@ -4148,3 +4148,111 @@ msgstr ""
 #: src/webui/static-vue/src/views/epg/TableView.vue:2027
 msgid "≥ {0} min"
 msgstr ""
+
+msgid "The TV is paired."
+msgstr "Der Fernseher ist gekoppelt."
+
+msgid "The TV has declined the pairing."
+msgstr "Der Fernseher hat das Koppeln abgelehnt."
+
+msgid "The TV does not answer. Is it switched on, and is the address right?"
+msgstr "Der Fernseher antwortet nicht. Ist er eingeschaltet, und stimmt die Adresse?"
+
+msgid "Confirm on the TV"
+msgstr "Am Fernseher bestätigen"
+
+msgid "Not paired"
+msgstr "Nicht gekoppelt"
+
+msgid "Switching on"
+msgstr "Schaltet ein"
+
+msgid "Off or not reachable"
+msgstr "Aus oder nicht erreichbar"
+
+msgid "Checking"
+msgstr "Wird geprüft"
+
+msgid "TVF wants a login"
+msgstr "TVF verlangt eine Anmeldung"
+
+msgid "TVF does not answer on this port"
+msgstr "TVF antwortet nicht auf diesem Port"
+
+msgid "On, TVF is open"
+msgstr "An, TVF ist offen"
+
+msgid "The TV asks whether this remote control may connect. Confirm that with its own remote control."
+msgstr "Der Fernseher fragt, ob sich diese Fernbedienung verbinden darf. Bestätige das mit seiner eigenen Fernbedienung."
+
+msgid "Do you really want to remove \"{0}\"?"
+msgstr "„{0}“ wirklich entfernen?"
+
+msgid "Enter a name."
+msgstr "Gib einen Namen ein."
+
+msgid "Enter the address of the TV."
+msgstr "Gib die Adresse des Fernsehers ein."
+
+msgid "The MAC address has 12 digits, for example aa:bb:cc:dd:ee:ff."
+msgstr "Die MAC-Adresse hat 12 Stellen, zum Beispiel aa:bb:cc:dd:ee:ff."
+
+msgid "The port is a number from 1 to 65535."
+msgstr "Der Port ist eine Zahl von 1 bis 65535."
+
+msgid "The server did not accept this. Check the address and the MAC address."
+msgstr "Der Server hat das nicht angenommen. Prüfe die Adresse und die MAC-Adresse."
+
+msgid "Add TV"
+msgstr "Fernseher hinzufügen"
+
+msgid "Open the remote control"
+msgstr "Fernbedienung öffnen"
+
+msgid "The remote control for TVs with TVF runs in the browser of a phone, at this address:"
+msgstr "Die Fernbedienung für Fernseher mit TVF läuft im Browser eines Handys, unter dieser Adresse:"
+
+msgid "Users need the right to use the web interface."
+msgstr "Benutzer brauchen das Recht, die Weboberfläche zu verwenden."
+
+msgid "No TVs yet. Add one, then pair it while it is switched on."
+msgstr "Noch keine Fernseher. Füge einen hinzu und kopple ihn, während er eingeschaltet ist."
+
+msgid "Address"
+msgstr "Adresse"
+
+msgid "Actions"
+msgstr "Aktionen"
+
+msgid "Pair again"
+msgstr "Neu koppeln"
+
+msgid "Pair"
+msgstr "Koppeln"
+
+msgid "Edit TV"
+msgstr "Fernseher bearbeiten"
+
+msgid "MAC address"
+msgstr "MAC-Adresse"
+
+msgid "Needed to switch the TV on. In its settings, switching on over the network has to be allowed."
+msgstr "Wird zum Einschalten gebraucht. In den Einstellungen des Fernsehers muss das Einschalten über das Netzwerk erlaubt sein."
+
+msgid "Who may use this TV. Administrators always may."
+msgstr "Wer diesen Fernseher bedienen darf. Administratoren dürfen es immer."
+
+msgid "Kodi remote in the settings of TVF"
+msgstr "Kodi-Fernbedienung in den Einstellungen von TVF"
+
+msgid "HTTP port"
+msgstr "HTTP-Port"
+
+msgid "Password"
+msgstr "Passwort"
+
+msgid "Unchanged"
+msgstr "Unverändert"
+
+msgid "Remote Control"
+msgstr "Fernbedienung"
