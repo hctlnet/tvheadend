@@ -1517,16 +1517,17 @@ ac4_toc(const uint8_t *buf, int len, int *rate, int *duration, int *channels)
 
 /**
  * The AC-4 frame at buf: its size when the next sync word follows it or
- * it ends the data, 0 when there is none
+ * it ends the data (a single byte after it cannot hold a sync word),
+ * 0 when there is none
  */
 static int
 ac4_frame(const uint8_t *buf, int len, int *hlen)
 {
   int fsize = ac4_sync_frame(buf, hlen);
 
-  if (fsize == 0 || fsize > len || len == fsize + 1)
+  if (fsize == 0 || fsize > len)
     return 0;
-  if (len > fsize && !ac4_sync_word(buf + fsize))
+  if (len >= fsize + 2 && !ac4_sync_word(buf + fsize))
     return 0;
   return fsize;
 }
