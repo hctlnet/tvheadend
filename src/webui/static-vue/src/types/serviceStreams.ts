@@ -77,14 +77,14 @@ export interface ServiceStream {
   caids?: ServiceCaid[]
 }
 
-/* HbbTV applications. Server copies `s->s_hbbtv` verbatim
- * (`api_service.c:158-165`). It is built by `dvb_psi_hbbtv_cb`
- * (`src/input/mpegts/dvb_psi_hbbtv.c`): a map from the AIT
- * section number to the list of applications found in it. Each
+/* HbbTV applications. The server copies `s->s_hbbtv` verbatim
+ * (`api_service_streams` in `api_service.c`). `dvb_hbbtv_store`
+ * (`src/input/mpegts/dvb_psi_hbbtv.c`) builds it: a map from
+ * "<PID>:<section>" of the AIT to the list of applications found
+ * there. An older version of the server stored the section alone,
+ * and such a key stays until the AIT is read again. Each
  * application carries its names per language, the URL (HTTP
- * transport base plus simple location) and its visibility. The
- * Classic UI walks section, then application, then title
- * (`mpegts.js:226-250`). */
+ * transport base plus simple location) and its visibility. */
 export interface HbbTvTitle {
   name?: string
   /* 3-letter ISO 639-2 language code. */

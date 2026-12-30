@@ -227,12 +227,22 @@ tvheadend.show_service_streams = function(data) {
         html += '<h3>' + _('HbbTv') + '</h3>';
         html += '<table style="font-size:8pt;font-family:monospace;padding:2px"';
         html += '<tr>';
+        html += '<th style="width:50px;font-weight:bold">' + _('PID') + '</th>';
         html += '<th style="width:50px;font-weight:bold">' + _('Section') + '</th>';
         html += '<th style="width:50px;font-weight:bold">' + _('Language') + '</th>';
         html += '<th style="width:200px;font-weight:bold">' + _('Name') + '</th>';
-        html += '<th style="width:310px;font-weight:bold">' + _('Link') + '</th>';
+        html += '<th style="width:260px;font-weight:bold">' + _('Link') + '</th>';
         html += '</tr>';
-        for (var sect in data.hbbtv) {
+        /* the keys are "<PID>:<section>", in the order they were received */
+        var sects = Object.keys(data.hbbtv).sort(function(a, b) {
+            var x = a.split(':'), y = b.split(':');
+            return (x[0] - y[0]) || (x[1] - y[1]) || 0;
+        });
+        for (var sectidx = 0; sectidx < sects.length; sectidx++) {
+            var sect = sects[sectidx];
+            var pidsect = sect.split(':');
+            if (pidsect.length < 2)
+                pidsect.unshift('');    /* stored by an older version */
             for (var appidx in data.hbbtv[sect]) {
                 var app = data.hbbtv[sect][appidx];
                 if (!app.title) continue;
@@ -242,7 +252,8 @@ tvheadend.show_service_streams = function(data) {
                     /* the applications are what the broadcast signals:
                      * texts, and a link only to what is a web address */
                     var url = tvheadend.htmlEncode(app.url);
-                    html += '<td>' + tvheadend.htmlEncode(sect) + '</td>';
+                    html += '<td>' + tvheadend.htmlEncode(pidsect[0]) + '</td>';
+                    html += '<td>' + tvheadend.htmlEncode(pidsect[1]) + '</td>';
                     html += '<td>' + tvheadend.htmlEncode(title.lang) + '</td>';
                     html += '<td>' + tvheadend.htmlEncode(title.name) + '</td>';
                     if (/^https?:\/\//i.test(app.url || ''))

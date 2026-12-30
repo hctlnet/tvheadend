@@ -307,6 +307,12 @@ do {\
 #define MPEGTS_PSI_SECTION_SIZE 5000
 #define MPEGTS_PSI_VERSION_NONE 255
 
+/*
+ * The maximum number of states of a table. The EIT needs by far the most, one
+ * for each service and table ID, or a few thousand on the busiest satellites.
+ */
+#define MPEGTS_PSI_MAX_STATES 32768
+
 typedef struct mpegts_psi_section
 {
   uint8_t ps_table;  // SI table ID
@@ -351,6 +357,7 @@ typedef struct mpegts_psi_table
   int     mt_complete;
   int     mt_incomplete;
   uint8_t mt_finished;
+  uint8_t mt_state_full;     // more states than MPEGTS_PSI_MAX_STATES (logged)
 
   mpegts_psi_section_t mt_sect;
 

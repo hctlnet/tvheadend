@@ -190,6 +190,9 @@ linuxdvb_satconf_class_extcmd_notify ( void *o, const char *lang )
   ls->ls_ext_tells = 0;
 }
 
+/* A larger number of positions is taken for a typing error. */
+#define LINUXDVB_ORBITAL_POS_MAX 256
+
 static int
 linuxdvb_satconf_class_orbitalpos_set
   ( void *p, const void *v )
@@ -202,6 +205,15 @@ linuxdvb_satconf_class_orbitalpos_set
 
   if (n == c)
     return 0;
+
+  /* A number out of range changes nothing. If the nearest valid one were used
+   * instead, -1 would delete every position. (A satconf that already has more
+   * positions keeps them.) */
+  if (n < 0 || n > MAX(c, LINUXDVB_ORBITAL_POS_MAX)) {
+    tvherror(LS_LINUXDVB, "the number of orbital positions must be between 0 and %d, not %d",
+             LINUXDVB_ORBITAL_POS_MAX, n);
+    return 0;
+  }
 
   /* Add */
   if (n > c) {
@@ -792,6 +804,7 @@ const idclass_t linuxdvb_satconf_advanced_class =
       .desc     = N_("Orbital positions."),
       .get      = linuxdvb_satconf_class_orbitalpos_get,
       .set      = linuxdvb_satconf_class_orbitalpos_set,
+      .intextra = INTEXTRA_RANGE(0, LINUXDVB_ORBITAL_POS_MAX, 1),
     },
     {
       .type     = PT_BOOL,

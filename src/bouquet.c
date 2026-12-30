@@ -546,7 +546,7 @@ static void
 bouquet_unmap_channel(bouquet_t *bq, service_t *t)
 {
   idnode_list_mapping_t *ilm, *ilm_next, *ilm2;
-  int delchannel, regions;
+  int delchannel;
   channel_t *ch;
   service_t *chsvc;
 
@@ -562,11 +562,11 @@ bouquet_unmap_channel(bouquet_t *bq, service_t *t)
 
       // are any other (maybe merged) services from the same bouquet mapped to this channel
       // (or other regions of it, from wherever)
-      regions = channel_variant_default(ch) != NULL;
       LIST_FOREACH(ilm2, &ch->ch_services, ilm_in2_link) {
         chsvc = (service_t *)ilm2->ilm_in1;
         if (&chsvc->s_id != &t->s_id &&
-            (regions || idnode_set_exists(bq->bq_services, &chsvc->s_id))) {
+            (!strempty(chsvc->s_variant) ||
+             idnode_set_exists(bq->bq_services, &chsvc->s_id))) {
           tvhdebug(LS_BOUQUET, "Service: %s is also linked to %s and was mapped from the same bouquet: %s",
                    chsvc->s_nicename, channel_get_name(ch, channel_blank_name),
                    bq->bq_name ?: "<unknown>");
@@ -581,10 +581,70 @@ bouquet_unmap_channel(bouquet_t *bq, service_t *t)
                 channel_get_name(ch, channel_blank_name), bq->bq_name ?: "<unknown>");
         idnode_list_unlink(ilm, ch);
         channel_variant_services_changed(ch);
+        idnode_changed(&ch->ch_id);
       }
     }
     ilm = ilm_next;
   }
+}
+
+/*
+ * Forget the channel number that the bouquet has given to the service
+ */
+static void
+bouquet_remove_lcn(bouquet_t *bq, service_t *s)
+{
+  service_lcn_t *tl, *tl_next;
+
+  for (tl = LIST_FIRST(&s->s_lcns); tl; tl = tl_next) {
+    tl_next = LIST_NEXT(tl, sl_link);
+    if (tl->sl_bouquet == bq) {
+      LIST_REMOVE(tl, sl_link);
+      free(tl);
+    }
+  }
+}
+
+/*
+ * The bouquet is about to be deleted. Tell whether one of its channels is kept.
+ * This is the case if the channel has a regional variant from elsewhere, or if
+ * its services have been replaced by others.
+ */
+static int
+bouquet_channel_stays(bouquet_t *bq, channel_t *ch)
+{
+  idnode_list_mapping_t *ilm;
+  service_t *s;
+  int own = 0;
+
+  LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
+    s = (service_t *)ilm->ilm_in1;
+    if (idnode_set_exists(bq->bq_services, &s->s_id))
+      own = 1;
+    else if (!strempty(s->s_variant))
+      return 1;
+  }
+  return !own;
+}
+
+/*
+ * Detach a channel from the bouquet because it outlives it. The channel keeps
+ * its number, but it loses the services that came with the bouquet.
+ */
+static void
+bouquet_release_channel(bouquet_t *bq, channel_t *ch)
+{
+  idnode_list_mapping_t *ilm, *ilm_next;
+
+  tvhinfo(LS_BOUQUET, "%s: kept, although its bouquet %s is deleted",
+          channel_get_name(ch, channel_blank_name), bq->bq_name ?: "<unknown>");
+  bouquet_detach(ch);
+  for (ilm = LIST_FIRST(&ch->ch_services); ilm; ilm = ilm_next) {
+    ilm_next = LIST_NEXT(ilm, ilm_in2_link);
+    if (idnode_set_exists(bq->bq_services, ilm->ilm_in1))
+      idnode_list_unlink(ilm, ch);
+  }
+  channel_variant_services_changed(ch);
 }
 
 /**
@@ -618,6 +678,7 @@ bouquet_remove_service(bouquet_t *bq, service_t *s, int delconf)
   idnode_set_remove(bq->bq_services, &s->s_id);
   if (delconf)
     bouquet_unmap_channel(bq, s);
+  bouquet_remove_lcn(bq, s);
   /* Also schedule global bouquet to check which services should be
    * available (it takes the services of enabled bouquets only).
    */
@@ -752,9 +813,18 @@ void
 bouquet_delete(bouquet_t *bq)
 {
   char ubuf[UUID_HEX_SIZE];
+  channel_t *ch;
+  size_t z;
+
   if (bq == NULL) return;
   bq->bq_enabled = 0;
+  if (!bq->bq_shield)
+    CHANNEL_FOREACH(ch)
+      if (ch->ch_bouquet == bq && bouquet_channel_stays(bq, ch))
+        bouquet_release_channel(bq, ch);
   bouquet_map_to_channels(bq);
+  for (z = 0; z < bq->bq_services->is_count; z++)
+    bouquet_remove_lcn(bq, (service_t *)bq->bq_services->is_array[z]);
   if (!bq->bq_shield) {
     hts_settings_remove("bouquet/%s", idnode_uuid_as_str(&bq->bq_id, ubuf));
     bouquet_destroy(bq);
@@ -820,28 +890,15 @@ bouquet_scan ( bouquet_t *bq )
 void
 bouquet_detach ( channel_t *ch )
 {
-  bouquet_t *bq = ch->ch_bouquet;
-  idnode_list_mapping_t *ilm;
-  service_lcn_t *tl;
-  service_t *t;
-  int64_t n = 0;
+  int64_t n;
 
-  if (!bq)
+  if (!ch->ch_bouquet)
     return;
-  LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
-    t = (service_t *)ilm->ilm_in1;
-    LIST_FOREACH(tl, &t->s_lcns, sl_link)
-      if (tl->sl_bouquet == bq) {
-        n = (int64_t)tl->sl_lcn;
-        goto found;
-      }
-  }
-found:
-  if (n) {
-    n += (int64_t)ch->ch_bouquet->bq_lcn_offset * CHANNEL_SPLIT;
-    ch->ch_number = n;
-  }
+  n = channel_get_number(ch);
   ch->ch_bouquet = NULL;
+  /* The number may have come from the bouquet */
+  if (channel_get_number(ch) != n)
+    ch->ch_number = n;
   idnode_changed(&ch->ch_id);
 }
 

@@ -1082,11 +1082,13 @@ mpegts_input_close_service ( mpegts_input_t *mi, mpegts_service_t *s )
 
     mpegts_service_update_slave_pids(s, NULL, 1);
 
-  } else {
-    mpegts_input_close_pids(mi, mm, s, 1);
   }
 
 no_pids:
+  /* The PMT may have changed since the service was opened. In this case, the
+   * PIDs of streams that are gone or the previous PCR and PMT PIDs are still
+   * open. */
+  mpegts_input_close_pids(mi, mm, s, 1);
   tvh_mutex_unlock(&s->s_stream_mutex);
   tvh_mutex_unlock(&mi->mi_output_lock);
 
@@ -1531,6 +1533,7 @@ mpegts_input_table_feed_create ( mpegts_input_t *mi, mpegts_mux_t *mm, const uin
   mtf->mtf_len = llen;
   mtf->mtf_backlog = 0;
   memcpy(mtf->mtf_tsb, tsb, llen);
+  mpegts_mux_grab(mm);
   mtf->mtf_mux = mm;
   mi->mi_table_queue_size += llen;
   memoryinfo_alloc(&mpegts_input_table_memoryinfo, sizeof(mpegts_table_feed_t) + llen);
@@ -2429,6 +2432,8 @@ mpegts_input_table_thread ( void *aux )
     tvh_mutex_unlock(&global_lock);
 
     /* Cleanup */
+    if (mtf->mtf_mux)
+      mpegts_mux_release(mtf->mtf_mux);
     free(mtf);
     tvh_mutex_lock(&mi->mi_output_lock);
   }
@@ -2437,6 +2442,8 @@ mpegts_input_table_thread ( void *aux )
   while ((mtf = TAILQ_FIRST(&mi->mi_table_queue)) != NULL) {
     memoryinfo_free(&mpegts_input_table_memoryinfo, sizeof(mpegts_table_feed_t) + mtf->mtf_len);
     TAILQ_REMOVE(&mi->mi_table_queue, mtf, mtf_link);
+    if (mtf->mtf_mux)
+      mpegts_mux_release(mtf->mtf_mux);
     free(mtf);
   }
   mi->mi_table_queue_size = 0;
@@ -2471,8 +2478,10 @@ mpegts_input_flush_mux
   /* Flush table Q */
   tvh_mutex_lock(&mi->mi_output_lock);
   TAILQ_FOREACH(mtf, &mi->mi_table_queue, mtf_link) {
-    if (mtf->mtf_mux == mm)
+    if (mtf->mtf_mux == mm) {
+      mpegts_mux_release(mm);
       mtf->mtf_mux = NULL;
+    }
   }
   tvh_mutex_unlock(&mi->mi_output_lock);
   /* mux active must be NULL here */

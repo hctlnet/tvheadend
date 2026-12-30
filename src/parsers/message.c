@@ -153,12 +153,12 @@ ts_recv_hbbtv1_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
 {
   parser_es_t *pes = (parser_es_t *)mt->mt_opaque;
   parser_t *prs = pes->es_parser;
-  htsmsg_t *apps = dvb_psi_parse_hbbtv(mt, buf, len, NULL);
+  htsmsg_t *apps = dvb_psi_parse_hbbtv(mt, buf, len, NULL, NULL);
 
   /* Forward every repetition, a section lost further down the chain is not sent again. */
   dvb_table_reset(mt);
 
-  if (apps) {
+  if (!htsmsg_is_empty(apps)) {
     void *bin;
     size_t binlen;
     parse_mpeg_ts(prs, pes, buf, len, 1, 0);
@@ -166,8 +166,8 @@ ts_recv_hbbtv1_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
       parse_mpeg_ts(prs, pes, bin, binlen, 1, 0);
       free(bin);
     }
-    htsmsg_destroy(apps);
   }
+  htsmsg_destroy(apps);
 }
 
 /**
