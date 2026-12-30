@@ -140,8 +140,12 @@ dvr_autorec_purge_spawns(dvr_autorec_entry_t *dae, int del, int disabled)
         }
       }
       dvr_entry_cancel(de, 0);
-    } else
+    } else {
+      /* If it was moved to another channel, it kept its event only for the rule */
+      if (de->de_bcast && de->de_bcast->channel != de->de_channel)
+        dvr_entry_assign_broadcast(de, NULL);
       idnode_changed(&de->de_id);
+    }
   }
   if (bcast)
     bcast[i] = NULL;
@@ -554,11 +558,11 @@ dvr_autorec_add_series_link(const char *dvr_config_name,
   if (!event)
     return NULL;
   chname = channel_get_name(event->channel, NULL);
-  if (!chname)
+  name = epg_broadcast_get_title(event, NULL);
+  if (!chname || !name)
     return NULL;
   conf = htsmsg_create_map();
-  title = regexp_escape(epg_broadcast_get_title(event, NULL));
-  name = epg_broadcast_get_title(event, NULL);
+  title = regexp_escape(name);
   htsmsg_add_u32(conf, "enabled", 1);
   htsmsg_add_str(conf, "title", title);
   htsmsg_add_str(conf, "name", name);
@@ -1636,6 +1640,18 @@ dvr_autorec_async_reschedule(void)
    */
   mtimer_arm_rel(&reschedule_timer, dvr_autorec_async_reschedule_cb, NULL,
                  sec2mono(60));
+}
+
+/* Autorecs skip the events of a channel without services, see
+ * dvr_entry_create_by_autorec(). These events are not reported again, so
+ * everything has to be checked once more when the channel gets a service. */
+void
+dvr_autorec_services_changed(channel_t *ch)
+{
+  if (!ch->ch_dvr_passed || LIST_EMPTY(&ch->ch_services))
+    return;
+  ch->ch_dvr_passed = 0;
+  dvr_autorec_async_reschedule();
 }
 
 /* An event of the schedule for an autorec of a regional variant: not where

@@ -88,6 +88,7 @@ channel_class_changed ( idnode_t *self )
 
   /* the services may be others now, or the default variant */
   channel_variant_refresh(ch);
+  dvr_autorec_services_changed(ch);
 
   /* update the EPG channel <-> channel mapping here */
   if (ch->ch_enabled && ch->ch_epgauto)
@@ -106,6 +107,8 @@ channel_class_save ( idnode_t *self, char *filename, size_t fsize )
   channel_t *ch = (channel_t *)self;
   htsmsg_t *c = NULL;
   char ubuf[UUID_HEX_SIZE];
+  /* This is the only hook for a link that was made from the service side. */
+  dvr_autorec_services_changed(ch);
   /* save channel (on demand) */
   if (ch->ch_dont_save == 0) {
     tvhdebug(LS_CHANNEL, "channel '%s' save", channel_get_name(ch, channel_blank_name));
@@ -1383,6 +1386,11 @@ channel_delete ( channel_t *ch, int delconf )
   while((ilm = LIST_FIRST(&ch->ch_ctms)) != NULL)
     channel_tag_mapping_destroy(ilm, delconf ? ch : NULL);
 
+  /* Unlink the events while the recordings of the channel are still known. A
+   * recording that keeps its event would otherwise keep one that still points
+   * to this channel. */
+  epg_channel_unlink(ch);
+
   /* DVR */
   autorec_destroy_by_channel(ch, delconf);
   timerec_destroy_by_channel(ch, delconf);
@@ -1400,7 +1408,6 @@ channel_delete ( channel_t *ch, int delconf )
 
   /* EPG */
   epggrab_channel_rem(ch);
-  epg_channel_unlink(ch);
   epg_variant_free(ch);
   if (ch->ch_epg_parent) {
     LIST_SAFE_REMOVE(ch, ch_epg_slave_link);

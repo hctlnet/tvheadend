@@ -293,8 +293,12 @@ static int _opentv_parse_event_record
    const uint8_t *buf, int len,
    time_t mjd )
 {
-  uint8_t rtag = buf[0];
-  int rlen = buf[1];
+  uint8_t rtag;
+  int rlen;
+  if (len < 2)
+    return -1;
+  rtag = buf[0];
+  rlen = buf[1];
   if (rlen+2 > len)
     return -1;
   if (rlen+2 <= len) {
@@ -310,7 +314,7 @@ static int _opentv_parse_event_record
             ev->cat = prov->genre->map[ev->cat];
           if (!ev->title) {
             ev->title     = _opentv_parse_string(prov, buf+9, rlen-7);
-            if (!strcmp(prov->dict->id, "skynz")) {
+            if (ev->title && !strcmp(prov->dict->id, "skynz")) {
               if ((strlen(ev->title) >= 6) && (ev->title[0] == '[') && (ev->title[1] == '[') && (ev->title[4] == ']') && (ev->title[5] == ']'))
 		memmove(ev->title,ev->title+6,strlen(ev->title)-5);
 	    }
@@ -326,7 +330,7 @@ static int _opentv_parse_event_record
           ev->desc      = _opentv_parse_string(prov, buf+2, rlen);
         break;
       case 0xc1: // series link
-        if (!ev->serieslink)
+        if (!ev->serieslink && rlen >= 2)
           ev->serieslink = ((uint16_t)buf[2] << 8) | buf[3];
         break;
       default:
@@ -342,9 +346,11 @@ static int _opentv_parse_event
     const uint8_t *buf, int len, int cid, time_t mjd,
     opentv_event_t *ev )
 {
-  int      slen = (((int)buf[2] & 0xf) << 8) | buf[3];
-  int      i    = 4, r;
+  int      slen, i = 4, r;
 
+  if (len < 4)
+    return -1;
+  slen = (((int)buf[2] & 0xf) << 8) | buf[3];
   if (slen+4 > len) {
     tvhtrace(LS_OPENTV, "event len (%d) > table len (%d)", slen+4, len);
     return -1;

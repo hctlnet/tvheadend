@@ -2345,6 +2345,13 @@ dvr_entry_create_by_autorec(int enabled, epg_broadcast_t *e, dvr_autorec_entry_t
   uint32_t count = 0, max_count;
   htsmsg_t *conf;
 
+  /* Nothing can be recorded from a channel without services. An entry there
+   * would only stop the rule from using another channel with the programme. */
+  if (LIST_EMPTY(&e->channel->ch_services)) {
+    e->channel->ch_dvr_passed = 1;
+    return;
+  }
+
   /* Identical duplicate detection
      NOTE: Semantic duplicate detection is deferred to the start time of recording and then done using _dvr_duplicate_event by dvr_timer_start_recording. */
   if (variant &&
@@ -2780,11 +2787,43 @@ dvr_entry_incr_playcount(dvr_entry_t *de)
   return dvr_entry_set_playcount(de, de->de_playcount + 1);
 }
 
+/* Assigns the entry to a recording profile. The profile has a list of its entries,
+ * so de_config must not be changed in any other way. Returns whether the profile
+ * has changed. */
+static int
+dvr_entry_link_config(dvr_entry_t *de, dvr_config_t *cfg)
+{
+  if (cfg == de->de_config)
+    return 0;
+  if (de->de_config)
+    LIST_REMOVE(de, de_config_link);
+  de->de_config = cfg;
+  if (cfg)
+    LIST_INSERT_HEAD(&cfg->dvr_entries, de, de_config_link);
+  return 1;
+}
+
+/* The same for the channel of the entry */
+static int
+dvr_entry_link_channel(dvr_entry_t *de, channel_t *ch)
+{
+  if (ch == de->de_channel)
+    return 0;
+  if (de->de_channel)
+    LIST_REMOVE(de, de_channel_link);
+  de->de_channel = ch;
+  free(de->de_channel_name);
+  de->de_channel_name = ch ? tvh_strdup(channel_get_name(ch, "")) : NULL;
+  if (ch)
+    LIST_INSERT_HEAD(&ch->ch_dvrs, de, de_channel_link);
+  return 1;
+}
+
 /**
  *
  */
 static dvr_entry_t *_dvr_entry_update
-  ( dvr_entry_t *de, int enabled, const char *dvr_config_uuid,
+  ( dvr_entry_t *de, int enabled, dvr_config_t *cfg,
     epg_broadcast_t *e, channel_t *ch,
     const char *title, const char *subtitle,
     const char *summary, const char *desc,
@@ -2797,6 +2836,8 @@ static dvr_entry_t *_dvr_entry_update
   char buf[40];
   int save = 0, updated = 0;
   epg_episode_num_t epnum;
+  /* Event IDs are only valid on the channel of the event. */
+  const uint16_t eid = e && e->channel == de->de_channel ? e->dvb_eid : 0;
 
   if (enabled >= 0) {
     enabled = !!enabled;
@@ -2825,8 +2866,8 @@ static dvr_entry_t *_dvr_entry_update
       updated = 1;
       dvr_entry_set_timer(de);
     }
-    if (e && e->dvb_eid != de->de_dvb_eid) {
-      de->de_dvb_eid = e->dvb_eid;
+    if (e && eid != de->de_dvb_eid) {
+      de->de_dvb_eid = eid;
       save |= DVR_UPDATED_EID;
     }
     if (de->de_sched_state == DVR_RECORDING || de->de_sched_state == DVR_COMPLETED) {
@@ -2860,16 +2901,12 @@ static dvr_entry_t *_dvr_entry_update
   }
 
   /* Configuration */
-  if (dvr_config_uuid) {
-    de->de_config = dvr_config_find_by_name_default(dvr_config_uuid);
+  if (cfg && dvr_entry_link_config(de, cfg))
     save |= DVR_UPDATED_CONFIG;
-  }
 
   /* Channel */
-  if (ch && (ch != de->de_channel)) {
-    de->de_channel = ch;
+  if (ch && dvr_entry_link_channel(de, ch))
     save |= DVR_UPDATED_CHANNEL;
-  }
 
   /* Start/Stop */
   if (e) {
@@ -2909,7 +2946,7 @@ static dvr_entry_t *_dvr_entry_update
     dvr_entry_set_timer(de);
   }
   /* Manual Age Rating */
-  if (age_rating != de->de_age_rating) {
+  if (age_rating >= 0 && age_rating != de->de_age_rating) {
     de->de_age_rating = age_rating;
     save |= DVR_UPDATED_AGE_RATING;
   }
@@ -2973,8 +3010,8 @@ static dvr_entry_t *_dvr_entry_update
   }
 
   /* EID (assigning another event has cleared the old one) */
-  if (e && e->dvb_eid != de->de_dvb_eid) {
-    de->de_dvb_eid = e->dvb_eid;
+  if (e && eid != de->de_dvb_eid) {
+    de->de_dvb_eid = eid;
     save |= DVR_UPDATED_EID;
   }
 
@@ -2985,6 +3022,7 @@ static dvr_entry_t *_dvr_entry_update
     memset(&epnum, 0, sizeof(epnum));
   }
   if (epg_episode_number_cmpfull(&de->de_epnum, &epnum)) {
+    free(de->de_epnum.text);
     de->de_epnum = epnum;
     if (epnum.text)
       de->de_epnum.text = tvh_strdup(epnum.text);
@@ -3025,13 +3063,16 @@ dosave:
   return de;
 }
 
+static void dvr_entry_channel_changed(dvr_entry_t *de);
+static void dvr_entry_set_variant(dvr_entry_t *de, const char *variant);
+
 /**
  *
  */
 dvr_entry_t *
 dvr_entry_update
   ( dvr_entry_t *de, int enabled,
-    const char *dvr_config_uuid, channel_t *ch,
+    dvr_config_t *cfg, channel_t *ch, const char *variant,
     const char *title, const char *subtitle,
     const char *summary, const char *desc, const char *lang,
     time_t start, time_t stop,
@@ -3039,11 +3080,21 @@ dvr_entry_update
     dvr_prio_t pri, int retention, int removal, int playcount, int playposition,
     int age_rating, ratinglabel_t *rating_label, const char *comment)
 {
-  return _dvr_entry_update(de, enabled, dvr_config_uuid,
-                           NULL, ch, title, subtitle, summary, desc, lang,
-                           start, stop, start_extra, stop_extra,
-                           pri, retention, removal, playcount, playposition,
-                           age_rating, rating_label, comment);
+  const int moved = ch && ch != de->de_channel && dvr_entry_is_editable(de);
+
+  de = _dvr_entry_update(de, enabled, cfg,
+                         NULL, ch, title, subtitle, summary, desc, lang,
+                         start, stop, start_extra, stop_extra,
+                         pri, retention, removal, playcount, playposition,
+                         age_rating, rating_label, comment);
+  /* The events and the variants belong to the channel, so they come last. */
+  if (de && moved) {
+    dvr_entry_channel_changed(de);
+    dvr_entry_changed(de);
+  }
+  if (de && variant)
+    dvr_entry_set_variant(de, variant);
+  return de;
 }
 
 /* Makes the entry follow this event of its variant: the entry takes the
@@ -3081,7 +3132,7 @@ dvr_entry_take_event(dvr_entry_t *de, epg_broadcast_t *e)
 {
   de->de_bcast_changed = 0;
   return _dvr_entry_update(de, -1, NULL, e, NULL, NULL, NULL, NULL, NULL,
-                           NULL, 0, 0, 0, 0, DVR_PRIO_NOTSET, 0, 0, -1, -1, 0, NULL, NULL);
+                           NULL, 0, 0, 0, 0, DVR_PRIO_NOTSET, 0, 0, -1, -1, -1, NULL, NULL);
 }
 
 /* Has the entry taken over everything from this event of its variant? If the
@@ -3490,12 +3541,9 @@ dvr_event_replaced(epg_broadcast_t *e, epg_broadcast_t *new_e)
   /* Ignore */
   if (ch == NULL || e == new_e) return;
 
-  /* Existing entry */
-  for (de = LIST_FIRST(&ch->ch_dvrs); de; de = de_next) {
-    de_next = LIST_NEXT(de, de_channel_link);
-
-    if (de->de_bcast != e)
-      continue;
+  /* Existing entry (that of an autorec may have moved to another channel) */
+  for (de = LIST_FIRST(&e->dvr_entries); de; de = de_next) {
+    de_next = LIST_NEXT(de, de_bcast_link);
 
     dvr_entry_trace_time2(de, "start", e->start, "stop", e->stop,
                           "event replaced %s on %s",
@@ -3529,10 +3577,8 @@ dvr_event_removed(epg_broadcast_t *e)
 
   if (e->channel == NULL)
     return;
-  for (de = LIST_FIRST(&e->channel->ch_dvrs); de; de = next) {
-    next = LIST_NEXT(de, de_channel_link);
-    if (de->de_bcast != e)
-      continue;
+  for (de = LIST_FIRST(&e->dvr_entries); de; de = next) {
+    next = LIST_NEXT(de, de_bcast_link);
     /* (one of another regional variant goes on by what that shows) */
     if (de->de_sched_state == DVR_SCHEDULED && dvr_entry_by_variant(de)) {
       dvr_entry_event_gone(de);
@@ -3692,10 +3738,31 @@ dvr_entry_variant_changed(dvr_entry_t *de)
   epg_variant_settle(ch);
 }
 
+/* The entry was moved to another channel. Its event and the event IDs belong to
+ * the old one. The entry looks for its programme in the schedule of the new
+ * channel, but only at its own time, because the same title at another time may
+ * be a different showing. An entry of an autorec keeps its event: without it,
+ * the rule would create another entry on the old channel. */
+static void
+dvr_entry_channel_changed(dvr_entry_t *de)
+{
+  gtimer_disarm(&de->de_follow_timer);
+  if (de->de_autorec == NULL && dvr_entry_assign_broadcast(de, NULL))
+    dvr_autorec_async_reschedule();     /* a rule may want the event now */
+  de->de_dvb_eid = 0;
+  de->de_variant_eid = 0;
+  de->de_replaced_eid = 0;
+  de->de_bcast_replaced = 0;
+  if (de->de_channel && de->de_autorec == NULL && de->de_timerec == NULL) {
+    dvr_entry_follow(de, 0);
+    gtimer_disarm(&de->de_follow_timer);
+  }
+}
+
 /**
  *
  */
-void
+static void
 dvr_entry_set_variant(dvr_entry_t *de, const char *variant)
 {
   if (!dvr_entry_is_editable(de) ||
@@ -3729,6 +3796,27 @@ dvr_variant_renamed
   }
   dvr_autorec_variant_renamed(ch, from, to, count);
   dvr_timerec_variant_renamed(ch, from, to, count);
+}
+
+/* The channel can no longer be used for recordings. The entries that autorecs
+ * have planned on it would only stop them from using another channel with the
+ * same programme, so these entries are removed and the autorecs search again. */
+static void
+dvr_destroy_autorec_by_channel(channel_t *ch)
+{
+  dvr_entry_t *de, *next;
+  int again = 0;
+
+  for (de = LIST_FIRST(&ch->ch_dvrs); de; de = next) {
+    next = LIST_NEXT(de, de_channel_link);
+    if (de->de_autorec == NULL || de->de_sched_state != DVR_SCHEDULED)
+      continue;
+    dvr_entry_assign_broadcast(de, NULL);
+    dvr_entry_destroy(de, 1);
+    again = 1;
+  }
+  if (again)
+    dvr_autorec_async_reschedule();
 }
 
 /**
@@ -3790,6 +3878,7 @@ dvr_channel_merged
   /* (these make their entries anew, on that channel) */
   dvr_autorec_channel_merged(from, to, variant, old, new, count);
   dvr_timerec_channel_merged(from, to, variant, old, new, count);
+  dvr_destroy_autorec_by_channel(from);
 
   for (de = LIST_FIRST(&from->ch_dvrs); de; de = next) {
     next = LIST_NEXT(de, de_channel_link);
@@ -3805,11 +3894,7 @@ dvr_channel_merged
     dvr_entry_assign_broadcast(de, NULL);
     de->de_replaced_eid = 0;
     de->de_bcast_replaced = 0;
-    LIST_REMOVE(de, de_channel_link);
-    free(de->de_channel_name);
-    de->de_channel_name = tvh_strdup(channel_get_name(to, ""));
-    de->de_channel = to;
-    LIST_INSERT_HEAD(&to->ch_dvrs, de, de_channel_link);
+    dvr_entry_link_channel(de, to);
     if (strcmp(de->de_variant ?: "", s ?: "")) {
       free(de->de_variant);
       de->de_variant = strempty(s) ? NULL : tvh_strdup(s);
@@ -4123,8 +4208,13 @@ dvr_stop_recording(dvr_entry_t *de, int stopcode, int saveconf, int clone)
   dvr_rs_state_t rec_state = de->de_rec_state;
   dvr_autorec_entry_t *dae = de->de_autorec;
 
-  if (!clone)
+  if (!clone) {
+    if (dvr_rec_in_thread(de)) {
+      dvr_stop_recording_deferred(de, stopcode);
+      return;
+    }
     dvr_rec_unsubscribe(de);
+  }
 
   de->de_dont_reschedule = 1;
 
@@ -4557,20 +4647,7 @@ dvr_entry_class_config_name_set(void *o, const void *v)
   cfg = v ? dvr_config_find_by_uuid(v) : NULL;
   if (!cfg)
     cfg = dvr_config_find_by_name_default(v);
-  if (cfg == NULL) {
-    if (de->de_config) {
-      LIST_REMOVE(de, de_config_link);
-      de->de_config = NULL;
-      return 1;
-    }
-  } else if (de->de_config != cfg) {
-    if (de->de_config)
-      LIST_REMOVE(de, de_config_link);
-    de->de_config = cfg;
-    LIST_INSERT_HEAD(&cfg->dvr_entries, de, de_config_link);
-    return 1;
-  }
-  return 0;
+  return dvr_entry_link_config(de, cfg);
 }
 
 static const void *
@@ -4624,27 +4701,15 @@ dvr_entry_class_channel_set(void *o, const void *v)
   if (!dvr_entry_is_editable(de))
     return 0;
   ch = v ? channel_find_by_uuid(v) : NULL;
-  if (ch == NULL) {
-    if (de->de_channel) {
-      LIST_REMOVE(de, de_channel_link);
-      free(de->de_channel_name);
-      de->de_channel_name = NULL;
-      de->de_channel = NULL;
-      return 1;
-    }
-  } else if (de->de_channel != ch) {
-    if (de->de_id.in_access &&
-        !channel_access(ch, de->de_id.in_access, 1))
-      return 0;
-    if (de->de_channel)
-      LIST_REMOVE(de, de_channel_link);
-    free(de->de_channel_name);
-    de->de_channel_name = tvh_strdup(channel_get_name(ch, ""));
-    de->de_channel = ch;
-    LIST_INSERT_HEAD(&ch->ch_dvrs, de, de_channel_link);
-    return 1;
-  }
-  return 0;
+  if (ch && ch != de->de_channel && de->de_id.in_access &&
+      !channel_access(ch, de->de_id.in_access, 1))
+    return 0;
+  if (!dvr_entry_link_channel(de, ch))
+    return 0;
+  /* An entry that is being loaded keeps what was saved with it. */
+  if (dvr_entry_is_valid(de))
+    dvr_entry_channel_changed(de);
+  return 1;
 }
 
 static const void *
@@ -6317,12 +6382,23 @@ dvr_destroy_by_channel(channel_t *ch, int delconf)
 {
   dvr_entry_t *de;
 
+  /* An event that is no longer in the schedule stays alive as long as an entry
+   * uses it: a running recording keeps the event that it was started for, and an
+   * entry that was moved to another channel keeps the one of its old channel.
+   * Such an event would still point to this channel. */
+  LIST_FOREACH(de, &dvrentries, de_global_link)
+    if (de->de_bcast && de->de_bcast->channel == ch)
+      dvr_entry_assign_broadcast(de, NULL);
+
+  if (delconf)
+    dvr_destroy_autorec_by_channel(ch);
   while((de = LIST_FIRST(&ch->ch_dvrs)) != NULL) {
     LIST_REMOVE(de, de_channel_link);
     de->de_channel = NULL;
     free(de->de_channel_name);
     de->de_channel_name = tvh_strdup(channel_get_name(ch, ""));
     dvr_entry_purge(de, delconf);
+    dvr_entry_assign_broadcast(de, NULL);       /* (it may have one of its former channel) */
   }
 }
 

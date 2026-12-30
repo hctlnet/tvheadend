@@ -381,6 +381,7 @@ char *utf8_lowercase_inplace(char *s)
   return r;
 }
 
+/* The length of the character, or zero if none can start with this byte. */
 static int utf8_len(char first)
 {
   if ((first & 0xe0) == 0xc0) return 2;
@@ -388,12 +389,12 @@ static int utf8_len(char first)
   if ((first & 0xf8) == 0xf0) return 4;
   if ((first & 0xfc) == 0xf8) return 5;
   if ((first & 0xfe) == 0xfc) return 6;
-  assert(0);
-  return 1;
+  return 0;
 }
 
 /*
- * Remove the partial utf8 character at the end of the string
+ * Remove the partial utf8 character at the end of the string. A byte that can
+ * not start a character is removed as well.
  */
 char *utf8_validate_inplace(char *s)
 {
@@ -806,9 +807,13 @@ regexp_escape(const char* str)
   if (!str)
     return NULL;
   a = str;
-  b = tmp = tvh_malloc(strlen(str) * 2);
+  b = tmp = tvh_malloc(strlen(str) * 2 + 1);
   while (*a) {
     switch (*a) {
+      case '\\':
+      case '|':
+      case '{':
+      case '$':
       case '?':
       case '+':
       case '.':

@@ -626,7 +626,7 @@ dvr_entry_create_from_htsmsg( htsmsg_t *conf, epg_broadcast_t *e );
 
 dvr_entry_t *
 dvr_entry_update( dvr_entry_t *de, int enabled,
-                  const char *dvr_config_uuid, channel_t *ch,
+                  dvr_config_t *cfg, channel_t *ch, const char *variant,
                   const char *title, const char *subtitle,
                   const char *summary, const char *desc, const char *lang,
                   time_t start, time_t stop,
@@ -647,6 +647,8 @@ void dvr_rec_unsubscribe(dvr_entry_t *de);
 
 void dvr_rec_migrate(dvr_entry_t *de_old, dvr_entry_t *de_new);
 
+int dvr_rec_in_thread(const dvr_entry_t *de);
+
 void dvr_event_replaced(epg_broadcast_t *e, epg_broadcast_t *new_e);
 
 void dvr_event_removed(epg_broadcast_t *e);
@@ -656,8 +658,6 @@ void dvr_event_updated(epg_broadcast_t *e);
 struct epg_variant_event;
 void dvr_variant_event_updated
   (channel_t *ch, const char *variant, const struct epg_variant_event *ev);
-
-void dvr_entry_set_variant(dvr_entry_t *de, const char *variant);
 
 /* The event of a regional variant the entry is for (it has none of the
  * schedule then), NULL: none */
@@ -828,6 +828,8 @@ void dvr_autorec_done(void);
 void dvr_autorec_update(void);
 /* Check autorec timers after a short delay. */
 void dvr_autorec_async_reschedule(void);
+/* The services of the channel may have changed */
+void dvr_autorec_services_changed(channel_t *ch);
 
 /* @return 1 if the event 'e' is matched by the autorec rule 'dae' */
 int dvr_autorec_cmp(dvr_autorec_entry_t *dae, epg_broadcast_t *e);

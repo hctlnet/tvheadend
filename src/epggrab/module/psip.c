@@ -108,14 +108,12 @@ psip_update_table(psip_status_t *ps, uint16_t pid, int type)
     if (pt->pt_type != type && pt->pt_table) {
       mpegts_table_destroy(pt->pt_table);
       pt->pt_table = NULL;
-      goto assign;
     }
-    return pt;
+  } else {
+    pt = tvh_calloc(1, sizeof(*pt));
+    TAILQ_INSERT_TAIL(&ps->ps_tables, pt, pt_link);
+    pt->pt_pid = pid;
   }
-  pt = tvh_calloc(1, sizeof(*pt));
-  TAILQ_INSERT_TAIL(&ps->ps_tables, pt, pt_link);
-  pt->pt_pid = pid;
-assign:
   pt->pt_type = type;
   return pt;
 }
@@ -268,7 +266,7 @@ _psip_eit_callback
   th_subscription_t    *ths;
 
   /* Validate */
-  if (tableid != 0xcb) return -1;
+  if (tableid != 0xcb || len < 2) return -1;
 
   /* Statistics */
   ths = mpegts_mux_find_subscription_by_name(mm, "epggrab");
@@ -359,7 +357,7 @@ _psip_ett_callback
   epg_changes_t         changes;
 
   /* Validate */
-  if (tableid != 0xcc) return -1;
+  if (tableid != 0xcc || len < 2) return -1;
 
   /* Statistics */
   ths = mpegts_mux_find_subscription_by_name(mm, "epggrab");
@@ -373,7 +371,7 @@ _psip_ett_callback
   extraid = tsid;
 
   /* Begin */
-  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 7,
+  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 11,
                       &st, &sect, &last, &ver, 0);
   if (r == 0) goto complete;
   if (r != 1) return r;
@@ -452,7 +450,7 @@ _psip_mgt_callback
   th_subscription_t    *ths;
 
   /* Validate */
-  if (tableid != 0xc7) return -1;
+  if (tableid != 0xc7 || len < 2) return -1;
 
   /* (the mux has PSIP: the grab waits for its tables, epggrab_ota_data_timeout_cb) */
   if (ps->ps_map)
@@ -470,7 +468,7 @@ _psip_mgt_callback
   extraid = tsid;
 
   /* Begin */
-  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 7,
+  r = dvb_table_begin((mpegts_psi_table_t *)mt, ptr, len, tableid, extraid, 8,
                       &st, &sect, &last, &ver, 0);
   if (r != 1) return r;
 

@@ -2345,8 +2345,9 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   uint32_t u32;
   dvr_entry_t *de;
   time_t start, stop, start_extra, stop_extra, priority;
-  const char *dvr_config_name, *title, *subtitle, *summary, *desc, *lang, *comment;
+  const char *s, *title, *subtitle, *summary, *desc, *lang, *comment;
   const char *variant;
+  dvr_config_t *dvr_conf = NULL;
   channel_t *channel = NULL;
   int enabled, retention, removal, playcount = -1, playposition = -1;
   int age_rating;
@@ -2366,7 +2367,8 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
     return htsp_error(htsp, N_("User does not have access to channel"));
 
   enabled     = htsmsg_get_s64_or_default(in, "enabled",    -1);
-  dvr_config_name = htsp_dvr_config_name(htsp, htsmsg_get_str(in, "configName"));
+  if ((s = htsmsg_get_str(in, "configName")) != NULL)
+    dvr_conf  = dvr_config_find_by_list(htsp->htsp_granted_access->aa_dvrcfgs, s);
   start       = htsmsg_get_s64_or_default(in, "start",      0);
   stop        = htsmsg_get_s64_or_default(in, "stop",       0);
   start_extra = htsmsg_get_s64_or_default(in, "startExtra", 0);
@@ -2374,8 +2376,9 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   retention   = htsmsg_get_u32_or_default(in, "retention",  DVR_RET_REM_DVRCONFIG);
   removal     = htsmsg_get_u32_or_default(in, "removal",    DVR_RET_REM_DVRCONFIG);
   priority    = htsmsg_get_u32_or_default(in, "priority",   DVR_PRIO_NOTSET);
-  age_rating  = htsmsg_get_u32_or_default(in, "ageRating",  0);
+  age_rating  = htsmsg_get_s32_or_default(in, "ageRating",  -1);
   rating_label = NULL;  //Rating labels not supported for manually created DVR entries
+  variant     = htsmsg_get_str(in, "variant");
   title       = htsmsg_get_str(in, "title");
   subtitle    = htsmsg_get_str(in, "subtitle");
   summary     = htsmsg_get_str(in, "summary");
@@ -2407,10 +2410,7 @@ htsp_method_updateDvrEntry(htsp_connection_t *htsp, htsmsg_t *in)
   if(!htsmsg_get_u32(in, "playposition", &u32))
     playposition = u32 > INT_MAX ? INT_MAX : u32;
 
-  if ((variant = htsmsg_get_str(in, "variant")) != NULL)
-    dvr_entry_set_variant(de, variant);
-
-  de = dvr_entry_update(de, enabled, dvr_config_name, channel, title, subtitle,
+  de = dvr_entry_update(de, enabled, dvr_conf, channel, variant, title, subtitle,
                         summary, desc, lang, start, stop, start_extra, stop_extra,
                         priority, retention, removal, playcount, playposition,
                         age_rating, rating_label, comment);
@@ -3600,6 +3600,25 @@ htsp_service_has_lang ( service_t *t, const char *lang )
   return found || !sound;
 }
 
+/* The entry of a network in the summary of the services, added if missing */
+static htsmsg_t *
+htsp_services_network ( htsmsg_t *nets, const char *net, const char *orb )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *e;
+
+  HTSMSG_FOREACH(f, nets)
+    if ((e = htsmsg_field_get_map(f)) != NULL &&
+        !strcmp(htsmsg_get_str(e, "network") ?: "", net ?: ""))
+      return e;
+  e = htsmsg_create_map();
+  if (net)
+    htsmsg_add_str(e, "network", net);
+  if (orb)
+    htsmsg_add_str(e, "orbital", orb);
+  return htsmsg_add_msg(nets, NULL, e);
+}
+
 /**
  * The services (not only those of a channel). Arguments, all optional:
  * orbital ("19.2E"), network (its name), language (of the sound, ISO 639-2),
@@ -3617,7 +3636,7 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
   int all = htsmsg_get_u32_or_default(in, "all", 0);
   int summary = htsmsg_get_u32_or_default(in, "summary", 0);
   const int where = !htsp_anonymize(htsp);
-  htsmsg_t *out = htsmsg_create_map(), *l, *nets = NULL, *e;
+  htsmsg_t *out = htsmsg_create_map(), *l, *e;
   const char *net, *orb;
   char obuf[16];
   uint32_t total = 0;
@@ -3625,8 +3644,6 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
 
   if (lang)
     lang = lang_code_get(lang);
-  if (summary)
-    nets = htsmsg_create_map();
   l = htsmsg_create_list();
   TAILQ_FOREACH(t, &service_all, s_all_link) {
     if (t->s_status == SERVICE_ZOMBIE || (!all && !t->s_enabled))
@@ -3640,16 +3657,7 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
     if (network && (net == NULL || strcmp(network, net)))
       continue;
     if (summary) {
-      if ((e = htsmsg_get_map(nets, net ?: "")) == NULL) {
-        e = htsmsg_create_map();
-        if (net)
-          htsmsg_add_str(e, "network", net);
-        if (orb)
-          htsmsg_add_str(e, "orbital", orb);
-        htsmsg_add_u32(e, "services", 0);
-        htsmsg_add_msg(nets, net ?: "", e);
-        e = htsmsg_get_map(nets, net ?: "");
-      }
+      e = htsp_services_network(l, net, orb);
       htsmsg_set_u32(e, "services", htsmsg_get_u32_or_default(e, "services", 0) + 1);
       total++;
       continue;
@@ -3662,11 +3670,6 @@ htsp_method_getServices(htsp_connection_t *htsp, htsmsg_t *in)
     total++;
   }
   if (summary) {
-    htsmsg_field_t *f;
-    HTSMSG_FOREACH(f, nets)
-      if ((e = htsmsg_field_get_map(f)) != NULL)
-        htsmsg_add_msg(l, NULL, htsmsg_copy(e));
-    htsmsg_destroy(nets);
     htsmsg_add_msg(out, "networks", l);
   } else {
     htsmsg_add_msg(out, "services", l);
@@ -4690,6 +4693,9 @@ static void
 _htsp_dvr_entry_update(dvr_entry_t *de, const char *method, htsmsg_t *msg)
 {
   htsp_connection_t *htsp;
+
+  lock_assert(&global_lock);
+
   LIST_FOREACH(htsp, &htsp_async_connections, htsp_async_link) {
     if (htsp->htsp_async_mode & HTSP_ASYNC_ON)
       if (!dvr_entry_verify(de, htsp->htsp_granted_access, 1)) {
@@ -4726,6 +4732,9 @@ void
 htsp_dvr_entry_update_stats(dvr_entry_t *de)
 {
   htsp_connection_t *htsp;
+
+  lock_assert(&global_lock);
+
   LIST_FOREACH(htsp, &htsp_async_connections, htsp_async_link) {
     if (htsp->htsp_async_mode & HTSP_ASYNC_ON){
       if (!dvr_entry_verify(de, htsp->htsp_granted_access, 1)) {

@@ -96,26 +96,27 @@ dvr_rec_set_variant(profile_chain_t *prch, dvr_entry_t *de)
 }
 
 /**
- * Which variant the recording is made of
+ * Which variant the recording is made of. Returns 1 if that is new.
  */
-static void
+static int
 dvr_rec_variant_recorded(dvr_entry_t *de, const source_info_t *si)
 {
   const char *wanted, *got;
 
   if (de->de_channel == NULL ||
       (wanted = channel_variant_resolve(de->de_channel, de->de_variant, NULL)) == NULL)
-    return;
+    return 0;
   /* (a service without a name is one of the default) */
   got = strempty(si->si_variant) ? channel_variant_default(de->de_channel) : si->si_variant;
+  if (!strcmp(de->de_variant_recorded ?: "", got))
+    return 0;
   if (strcmp(got, wanted))
     tvhwarn(LS_DVR, "\"%s\" on \"%s\": the variant '%s' cannot be had, recording '%s' "
                     "(all variants show the same)",
             lang_str_get(de->de_title, NULL), DVR_CH_NAME(de), wanted, got);
-  if (strcmp(de->de_variant_recorded ?: "", got)) {
-    free(de->de_variant_recorded);
-    de->de_variant_recorded = tvh_strdup(got);
-  }
+  free(de->de_variant_recorded);
+  de->de_variant_recorded = tvh_strdup(got);
+  return 1;
 }
 
 /**
@@ -287,6 +288,16 @@ dvr_rec_unsubscribe(dvr_entry_t *de)
   dvr_vfs_refresh_entry(de);
 
   de->de_in_unsubscribe = 0;
+}
+
+/**
+ * Is this the thread that makes the recording? It cannot stop the recording,
+ * because dvr_rec_unsubscribe() waits for its end.
+ */
+int
+dvr_rec_in_thread(const dvr_entry_t *de)
+{
+  return de->de_s != NULL && pthread_equal(de->de_thread, pthread_self());
 }
 
 /**
@@ -1412,19 +1423,6 @@ dvr_rec_fatal_error(dvr_entry_t *de, const char *fmt, ...)
  *
  */
 static void
-dvr_notify(dvr_entry_t *de)
-{
-  if (de->de_last_notify + sec2mono(5) < mclk()) {
-    idnode_notify_changed(&de->de_id);
-    de->de_last_notify = mclk();
-    htsp_dvr_entry_update_stats(de);
-  }
-}
-
-/**
- *
- */
-static void
 dvr_rec_set_state(dvr_entry_t *de, dvr_rs_state_t newstate, int error)
 {
   if (de->de_last_error != error && error)
@@ -1622,9 +1620,11 @@ _err:
 }
 
 /**
- *
+ * Takes global_lock for the recording thread. If the recording is being stopped,
+ * the holder of the lock waits for this thread to end. The function then returns
+ * 0, and the thread has to finish.
  */
-static inline int
+static int
 dvr_thread_global_lock(dvr_entry_t *de, int *run)
 {
   if (atomic_add(&de->de_thread_shutdown, 1) > 0) {
@@ -1648,6 +1648,74 @@ dvr_thread_global_unlock(dvr_entry_t *de)
 {
   tvh_mutex_unlock(&global_lock);
   atomic_dec(&de->de_thread_shutdown, 1);
+}
+
+/**
+ * Takes global_lock for a report about the recording. If the recording is being
+ * stopped, the report can be made without it, because the holder of the lock does
+ * nothing but wait for this thread. The thread may go on in any case. Returns 1 if
+ * the lock has to be released.
+ */
+static int
+dvr_thread_report_lock(dvr_entry_t *de)
+{
+  int run = 1;
+
+  if (dvr_thread_global_lock(de, &run))
+    return 1;
+  atomic_dec(&de->de_thread_shutdown, 1);
+  return 0;
+}
+
+/**
+ * Sets the state of the recording. This is called for every packet, but it needs
+ * the lock only if the state is a new one.
+ */
+static void
+dvr_thread_set_state(dvr_entry_t *de, dvr_rs_state_t state, int error)
+{
+  int locked;
+
+  if (de->de_rec_state == state && de->de_last_error == error)
+    return;
+  locked = dvr_thread_report_lock(de);
+  dvr_rec_set_state(de, state, error);
+  if (locked)
+    dvr_thread_global_unlock(de);
+}
+
+/**
+ * Sets the state after an error, and logs it
+ */
+static void
+dvr_thread_error(dvr_entry_t *de, dvr_rs_state_t state, int error, const char *what)
+{
+  const int locked = dvr_thread_report_lock(de);
+
+  dvr_rec_set_state(de, state, error);
+  tvherror(LS_DVR, "%s: \"%s\": %s", what,
+           dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL),
+           streaming_code2txt(error));
+  if (locked)
+    dvr_thread_global_unlock(de);
+}
+
+/**
+ * Reports the progress of the recording every five seconds
+ */
+static void
+dvr_thread_notify(dvr_entry_t *de)
+{
+  int locked;
+
+  if (de->de_last_notify + sec2mono(5) >= mclk())
+    return;
+  locked = dvr_thread_report_lock(de);
+  idnode_notify_changed(&de->de_id);
+  htsp_dvr_entry_update_stats(de);
+  if (locked)
+    dvr_thread_global_unlock(de);
+  de->de_last_notify = mclk();
 }
 
 /**
@@ -1723,13 +1791,18 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
 {
   dvr_entry_t *de = *_de;
   profile_chain_t *prch = de->de_chain;
-  int ret = 0;
+  int ret = 0, locked;
 
   if (*started) {
-    if (muxer_reconfigure(prch->prch_muxer, ss) >= 0)
+    if (muxer_reconfigure(prch->prch_muxer, ss) >= 0) {
+      /* The new service may be one of another regional variant */
+      locked = dvr_thread_report_lock(de);
+      if (dvr_rec_variant_recorded(de, &ss->ss_si))
+        dvr_entry_changed(de);
+      if (locked)
+        dvr_thread_global_unlock(de);
       return 1;
-    tvhwarn(LS_DVR, "Unable to reconfigure \"%s\"",
-            dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL));
+    }
 
     // Try to restart the recording if the muxer doesn't
     // support reconfiguration of the streams.
@@ -1738,6 +1811,8 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
       *started = 0;
       return 0;
     }
+    tvhwarn(LS_DVR, "Unable to reconfigure \"%s\"",
+            dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL));
     dvr_thread_epilog(de, postproc);
     *dts_offset = PTS_UNSET;
     *started = 0;
@@ -1822,7 +1897,7 @@ dvr_thread(void *aux)
   streaming_message_t *sm, *sm2;
   th_pkt_t *pkt, *pkt2, *pkt3;
   streaming_start_t *ss = NULL;
-  int run = 1, started = 0, muxing = 0, comm_skip, rs;
+  int run = 1, started = 0, muxing = 0, comm_skip, rs, locked;
   int epg_running = 0, old_epg_running, epg_pause = 0;
   int commercial = COMMERCIAL_UNKNOWN;
   int running_disabled;
@@ -1902,7 +1977,7 @@ dvr_thread(void *aux)
         rs = DVR_RS_EPG_WAIT;
       else if (pkt->pkt_commercial == COMMERCIAL_YES || epg_running == 2)
         rs = DVR_RS_COMMERCIAL;
-      dvr_rec_set_state(de, rs, 0);
+      dvr_thread_set_state(de, rs, 0);
 
       if ((rs == DVR_RS_COMMERCIAL && comm_skip) || !epg_running) {
         if (ss && packets && running_start == 0) {
@@ -1968,7 +2043,7 @@ dvr_thread(void *aux)
       } else {
         dvr_thread_pkt_stats(de, pkt, 0);
       }
-      dvr_notify(de);
+      dvr_thread_notify(de);
       packets++;
       break;
 
@@ -1978,7 +2053,7 @@ dvr_thread(void *aux)
         rs = DVR_RS_EPG_WAIT;
       else if (epg_running == 2)
         rs = DVR_RS_COMMERCIAL;
-      dvr_rec_set_state(de, rs, 0);
+      dvr_thread_set_state(de, rs, 0);
 
       if (ss == NULL)
         break;
@@ -2020,7 +2095,7 @@ dvr_thread(void *aux)
       dvr_thread_mpegts_stats(de, sm->sm_data);
       muxer_write_pkt(prch->prch_muxer, sm->sm_type, sm->sm_data);
       sm->sm_data = NULL;
-      dvr_notify(de);
+      dvr_thread_notify(de);
       packets++;
       break;
 
@@ -2042,19 +2117,19 @@ dvr_thread(void *aux)
        } else if(sm->sm_code == 0) {
 	 // Recording is completed
 
-	dvr_entry_set_state(de, de->de_sched_state, de->de_rec_state, SM_CODE_OK);
+	locked = dvr_thread_report_lock(de);
+	dvr_rec_set_state(de, de->de_rec_state, SM_CODE_OK);
 	tvhinfo(LS_DVR, "Recording completed: \"%s\"",
 	        dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL));
+	if (locked)
+	  dvr_thread_global_unlock(de);
 
         goto fin;
 
       } else if (de->de_last_error != sm->sm_code) {
 	 // Error during recording
 
-	dvr_rec_set_state(de, DVR_RS_ERROR, sm->sm_code);
-	tvherror(LS_DVR, "Recording stopped: \"%s\": %s",
-                dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL),
-                streaming_code2txt(sm->sm_code));
+	dvr_thread_error(de, DVR_RS_ERROR, sm->sm_code, "Recording stopped");
 
 fin:
         streaming_queue_clear(&backlog);
@@ -2079,24 +2154,15 @@ fin:
 
 	int code = tss2errcode(sm->sm_code);
 
-	if(de->de_last_error != code) {
-	  dvr_rec_set_state(de, DVR_RS_ERROR, code);
-	  tvherror(LS_DVR, "Streaming error: \"%s\": %s",
-		   dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL),
-		   streaming_code2txt(code));
-	}
+	if(de->de_last_error != code)
+	  dvr_thread_error(de, DVR_RS_ERROR, code, "Streaming error");
       }
       break;
 
     case SMT_NOSTART:
 
-      if (de->de_last_error != sm->sm_code) {
-	dvr_rec_set_state(de, DVR_RS_PENDING, sm->sm_code);
-
-	tvherror(LS_DVR, "Recording unable to start: \"%s\": %s",
-	         dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL),
-	         streaming_code2txt(sm->sm_code));
-      }
+      if (de->de_last_error != sm->sm_code)
+	dvr_thread_error(de, DVR_RS_PENDING, sm->sm_code, "Recording unable to start");
       break;
 
     case SMT_GRACE:

@@ -74,6 +74,7 @@ typedef struct channel
   gtimer_t              ch_epg_timer_head;
   gtimer_t              ch_epg_timer_current;
   uint32_t              ch_epg_limit;
+  tvhlog_limit_t        ch_epg_full_log;           /* epg_channel_warn_full() */
 
   /* Regional variants (channel_variants.c, epg_variants.c) */
   char                 *ch_variant;                /* the default, as set */
@@ -87,6 +88,7 @@ typedef struct channel
   int                   ch_dvr_extra_time_pre;
   int                   ch_dvr_extra_time_post;
   int                   ch_epg_running;
+  int                   ch_dvr_passed;             /* autorecs have skipped events (no services) */
   LIST_HEAD(, dvr_entry)         ch_dvrs;
   LIST_HEAD(, dvr_autorec_entry) ch_autorecs;
   LIST_HEAD(, dvr_timerec_entry) ch_timerecs;

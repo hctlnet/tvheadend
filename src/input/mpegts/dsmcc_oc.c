@@ -49,9 +49,19 @@
  * bind the same objects over and over made it as long as the broadcast
  * liked, with the global lock held) */
 #define OC_MAX_WALK      (4 * OC_MAX_OBJECTS)
+/* A walk delays the next one by this many microseconds for each binding that
+ * it has looked at. This is about a hundred times as long as the walk takes,
+ * but not noticeable with the few hundred objects of an ordinary carousel. */
+#define OC_WALK_PAUSE    10
+/* The compressed modules of a carousel may unpack to this much within
+ * OC_UNPACK_TIME. A module of some kilobytes can unpack to 64 MiB, and a
+ * new version of it does so again. */
+#define OC_MAX_UNPACK    ((size_t)256 * 1024 * 1024)
+#define OC_UNPACK_TIME   sec2mono(600)
 /* a carousel is taken for one without files if its DSI has not pointed to a
  * directory for this long */
 #define OC_NODIR_TIME    sec2mono(5)
+#define OC_MODULE_HASH   256
 #define OC_MAX_NAME      128
 #define OC_MAX_DEPTH     16
 #define OC_MAX_PATH      1024
@@ -81,6 +91,8 @@ typedef struct oc_module {
   uint32_t size;           /* in the carousel */
   uint32_t orig_size;      /* decompressed (compressed_module_descriptor) */
   uint32_t nblocks, have;
+  uint32_t objects;        /* the number of objects parsed from it */
+  uint16_t next;           /* module with the same hash of its ID (index + 1) */
   uint8_t *data;           /* blocks while collecting */
   uint8_t *got;            /* one byte per block */
 } oc_module_t;
@@ -103,13 +115,19 @@ struct dsmcc_oc {
   oc_ref_t       gateway;       /* service gateway (DSI) */
   int            missing;       /* objects of the tree not read yet (last walk) */
   uint32_t       walk;          /* generation of the current/last tree walk */
+  int            walk_due;      /* the tree has changed since then */
+  int64_t        walk_at;       /* no other walk before this time */
   int64_t        nodir_at;      /* time of the first DSI without a directory */
+  size_t         unpacked;      /* since unpack_at (OC_MAX_UNPACK) */
+  int64_t        unpack_at;
+  int            truncated;     /* not all objects fitted into the limits */
   size_t         bytes;         /* module buffers allocated right now */
   size_t        *shared;        /* what all carousels of a budget hold: module
                                  * buffers and objects (dsmcc_oc_budget) */
   size_t         shared_max;
   int            nmodules;
   oc_module_t    modules[OC_MAX_MODULES];
+  uint16_t       module_hash[OC_MODULE_HASH]; /* index + 1 of the first one */
   oc_object_t  **objects;       /* nbuckets of them (a power of two) */
   size_t         nbuckets;
   uint32_t       seed;          /* of the hash */
@@ -216,15 +234,16 @@ static void object_free ( dsmcc_oc_t *oc, oc_object_t *o )
   free(o);
 }
 
-/* the objects of a module go when the module changes */
-static void objects_drop_module ( dsmcc_oc_t *oc, uint16_t module )
+/* the objects of a module go when the module changes. This removes those of all
+ * modules in a set, which has a bit for each module ID */
+static void objects_drop_modules ( dsmcc_oc_t *oc, const uint8_t *set )
 {
   oc_object_t **pp, *o;
   size_t i;
   for (i = 0; i < oc->nbuckets; i++) {
     pp = &oc->objects[i];
     while ((o = *pp) != NULL) {
-      if (o->ref.module == module) {
+      if (set[o->ref.module >> 3] & (1 << (o->ref.module & 7))) {
         *pp = o->next;
         object_free(oc, o);
       } else {
@@ -310,8 +329,22 @@ static void parse_kind ( char kind[4], const uint8_t *s, size_t len )
   memcpy(kind, s, l < 3 ? l : 3);
 }
 
+/* keep the content of an object if there is room for it */
+static void object_keep ( dsmcc_oc_t *oc, oc_object_t *obj,
+                          const uint8_t *d, size_t len )
+{
+  if (len <= OC_MAX_OBJ_BYTES - oc->obj_bytes - sizeof(*obj) &&
+      shared_room(oc, sizeof(*obj) + len) &&
+      (obj->body = malloc(len ? len : 1)) != NULL) {
+    memcpy(obj->body, d, len);
+    obj->len = len;
+  } else {
+    oc->truncated = 1;
+  }
+}
+
 /* the BIOP messages of a complete module */
-static void parse_module_objects ( dsmcc_oc_t *oc, uint16_t module,
+static void parse_module_objects ( dsmcc_oc_t *oc, oc_module_t *m,
                                    const uint8_t *d, size_t len )
 {
   size_t o = 0;
@@ -327,11 +360,14 @@ static void parse_module_objects ( dsmcc_oc_t *oc, uint16_t module,
      * in bytes, whatever its modules unpack to */
     if (oc->nobjects >= OC_MAX_OBJECTS ||
         oc->obj_bytes + sizeof(*obj) > OC_MAX_OBJ_BYTES ||
-        !shared_room(oc, sizeof(*obj))) break;
+        !shared_room(oc, sizeof(*obj))) {
+      oc->truncated = 1;
+      break;
+    }
     obj = calloc(1, sizeof(*obj));
     if (!obj) break;
     obj->ref.valid = 1;
-    obj->ref.module = module;
+    obj->ref.module = m->id;
     obj->ref.keylen = kl;
     memcpy(obj->ref.key, d + q, kl); q += kl;
     kindl = get32(d + q); q += 4;
@@ -350,22 +386,13 @@ static void parse_module_objects ( dsmcc_oc_t *oc, uint16_t module,
     if (blen > end - q) { free(obj); break; }
     if (!strcmp(obj->kind, "fil")) {
       /* content_length + content */
-      if (blen >= 4) {
-        size_t cl = get32(d + q);
-        if (cl <= blen - 4 &&
-            cl <= OC_MAX_OBJ_BYTES - oc->obj_bytes - sizeof(*obj) &&
-            shared_room(oc, sizeof(*obj) + cl)) {
-          obj->body = malloc(cl ? cl : 1);
-          if (obj->body) { memcpy(obj->body, d + q + 4, cl); obj->len = cl; }
-        }
-      }
-    } else if ((!strcmp(obj->kind, "srg") || !strcmp(obj->kind, "dir")) &&
-               blen <= OC_MAX_OBJ_BYTES - oc->obj_bytes - sizeof(*obj) &&
-               shared_room(oc, sizeof(*obj) + blen)) {
-      obj->body = malloc(blen ? blen : 1);
-      if (obj->body) { memcpy(obj->body, d + q, blen); obj->len = blen; }
+      if (blen >= 4 && get32(d + q) <= blen - 4)
+        object_keep(oc, obj, d + q + 4, get32(d + q));
+    } else if (!strcmp(obj->kind, "srg") || !strcmp(obj->kind, "dir")) {
+      object_keep(oc, obj, d + q, blen);
     }
     object_insert(oc, obj);
+    m->objects++;
     oc->nobjects++;
     oc->obj_bytes += sizeof(*obj) + (obj->body ? obj->len : 0);
     shared_add(oc, sizeof(*obj) + (obj->body ? obj->len : 0));
@@ -500,6 +527,8 @@ static void update_tree ( dsmcc_oc_t *oc )
 {
   oc_object_t *srg;
   walk_t w;
+  int64_t now;
+  oc->walk_due = 0;
   if (!oc->gateway.valid || oc->root < 0) return;
   srg = object_find(oc, &oc->gateway);
   if (!srg) return;
@@ -514,11 +543,18 @@ static void update_tree ( dsmcc_oc_t *oc )
     oc->root = r < 0 ? -1 : 1;
     if (oc->root < 0) return;
   }
+  /* not right after a long walk; dsmcc_oc_section() tries again later */
+  now = getmonoclock();
+  if (now < oc->walk_at) {
+    oc->walk_due = 1;
+    return;
+  }
   memset(&w, 0, sizeof(w));
   if (++oc->walk == 0) oc->walk = 1;   /* a fresh generation, never 0 */
   srg->walk = oc->walk;
   dir_bindings(oc, srg, walk_cb, &w);
   oc->missing = w.missing;
+  oc->walk_at = now + (int64_t)w.bindings * OC_WALK_PAUSE;
 }
 
 /* ------------------------------------------------------------------------
@@ -548,10 +584,22 @@ static void module_reset ( dsmcc_oc_t *oc, oc_module_t *m )
 static oc_module_t *module_find ( dsmcc_oc_t *oc, uint16_t id )
 {
   int i;
-  for (i = 0; i < oc->nmodules; i++)
-    if (oc->modules[i].id == id)
-      return &oc->modules[i];
+  for (i = oc->module_hash[id % OC_MODULE_HASH]; i; i = oc->modules[i - 1].next)
+    if (oc->modules[i - 1].id == id)
+      return &oc->modules[i - 1];
   return NULL;
+}
+
+/* the memory comes from calloc(), so all fields of a new module are zero */
+static oc_module_t *module_add ( dsmcc_oc_t *oc, uint16_t id )
+{
+  oc_module_t *m;
+  if (oc->nmodules >= OC_MAX_MODULES) return NULL;
+  m = &oc->modules[oc->nmodules++];
+  m->id = id;
+  m->next = oc->module_hash[id % OC_MODULE_HASH];
+  oc->module_hash[id % OC_MODULE_HASH] = oc->nmodules;
+  return m;
 }
 
 static int module_wanted ( dsmcc_oc_t *oc, const oc_module_t *m )
@@ -561,6 +609,19 @@ static int module_wanted ( dsmcc_oc_t *oc, const oc_module_t *m )
   /* the probe looks for the root: small modules only, also unpacked */
   return m->size <= oc->probe_limit &&
          (!m->compressed || m->orig_size <= oc->probe_limit);
+}
+
+/* whether a module may be collected and unpacked now (OC_MAX_UNPACK) */
+static int unpack_room ( dsmcc_oc_t *oc, const oc_module_t *m )
+{
+  int64_t now;
+  if (!m->compressed) return 1;
+  now = getmonoclock();
+  if (oc->unpack_at == 0 || now - oc->unpack_at >= OC_UNPACK_TIME) {
+    oc->unpack_at = now;
+    oc->unpacked = 0;
+  }
+  return m->orig_size <= OC_MAX_UNPACK - oc->unpacked;
 }
 
 static void module_complete ( dsmcc_oc_t *oc, oc_module_t *m )
@@ -585,8 +646,8 @@ static void module_complete ( dsmcc_oc_t *oc, oc_module_t *m )
     /* (unpacked: its blocks make room for its objects in the budget) */
     module_free_data(oc, m);
   }
-  objects_drop_module(oc, m->id);
-  parse_module_objects(oc, m->id, d, len);
+  /* (handle_dii() has already removed the objects of its last version) */
+  parse_module_objects(oc, m, d, len);
   free(out);
   module_free_data(oc, m);
   m->done = 1;
@@ -650,6 +711,7 @@ static void handle_dii ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
 {
   size_t q = 4, cl, n, i;
   uint16_t bs;
+  uint8_t drop[65536 / 8];
   int dropped = 0;
   if (q + 2 + 10 > len) return;
   bs = get16(m + q); q += 2;
@@ -664,9 +726,9 @@ static void handle_dii ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
     uint8_t ver, il;
     int comp = 0;
     oc_module_t *mod;
-    if (q + 8 > len) return;
+    if (q + 8 > len) break;
     id = get16(m + q); size = get32(m + q + 2); ver = m[q + 6]; il = m[q + 7];
-    if (q + 8 + il > len) return;
+    if (q + 8 + il > len) break;
     /* BIOP::ModuleInfo: three timeouts, taps, userInfo descriptors */
     {
       const uint8_t *mi = m + q + 8;
@@ -694,17 +756,18 @@ static void handle_dii ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
     if (!bs || (size + bs - 1) / bs > 65536) continue;
     mod = module_find(oc, id);
     if (!mod) {
-      if (oc->nmodules >= OC_MAX_MODULES) continue;
-      mod = &oc->modules[oc->nmodules++];
-      memset(mod, 0, sizeof(*mod));
-      mod->id = id;
+      if (!(mod = module_add(oc, id))) continue;
     } else if (mod->version == ver && mod->size == size && mod->block_size == bs) {
       continue;
     } else {
       /* also another block size: the blocks collected so far do not fit */
       module_reset(oc, mod);
-      objects_drop_module(oc, id);
-      dropped = 1;
+      if (mod->objects) {
+        if (!dropped) memset(drop, 0, sizeof(drop));
+        drop[id >> 3] |= 1 << (id & 7);
+        mod->objects = 0;
+        dropped = 1;
+      }
     }
     mod->version = ver;
     mod->size = size;
@@ -714,9 +777,10 @@ static void handle_dii ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
     mod->fails = 0;    /* a new module version may well decompress */
     mod->nblocks = (size + bs - 1) / bs;
   }
-  /* (what the tree misses now) */
-  if (dropped)
-    update_tree(oc);
+  if (dropped) {
+    objects_drop_modules(oc, drop);
+    update_tree(oc);   /* (what the tree misses now) */
+  }
 }
 
 static void handle_ddb ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
@@ -741,11 +805,13 @@ static void handle_ddb ( dsmcc_oc_t *oc, const uint8_t *m, size_t len )
      * others have completed and freed theirs */
     if (oc->bytes + mod->size > OC_MAX_BYTES) return;
     if (!shared_room(oc, mod->size)) return;
+    if (!unpack_room(oc, mod)) return;
     data = malloc(mod->size);
     got = calloc(mod->nblocks, 1);
     if (!data || !got) { free(data); free(got); return; }
     mod->data = data;
     mod->got = got;
+    if (mod->compressed) oc->unpacked += mod->orig_size;
     oc->bytes += mod->size;
     shared_add(oc, mod->size);
   }
@@ -781,6 +847,8 @@ dsmcc_oc_section ( dsmcc_oc_t *oc, const uint8_t *sec, size_t len )
     handle_dii(oc, h, mlen);
   else if (sec[0] == 0x3C && msg == DSMCC_DDB)
     handle_ddb(oc, h, mlen);
+  if (oc->walk_due)
+    update_tree(oc);
 }
 
 /* by the tree, not by the modules listed: a module a newer DII lists no
@@ -788,7 +856,7 @@ dsmcc_oc_section ( dsmcc_oc_t *oc, const uint8_t *sec, size_t len )
 int
 dsmcc_oc_complete ( dsmcc_oc_t *oc )
 {
-  if (!oc || oc->root <= 0 || !oc->walk || oc->missing) return 0;
+  if (!oc || oc->root <= 0 || !oc->walk || oc->walk_due || oc->missing) return 0;
   /* (the root itself may be gone with a new version of its module) */
   return oc->gateway.valid && object_find(oc, &oc->gateway) != NULL;
 }
@@ -808,6 +876,12 @@ dsmcc_oc_stats ( dsmcc_oc_t *oc, int *modules, int *read, int *missing )
     else
       *missing += oc->modules[i].nblocks;
   }
+}
+
+int
+dsmcc_oc_truncated ( const dsmcc_oc_t *oc )
+{
+  return oc && oc->truncated;
 }
 
 dsmcc_oc_t *

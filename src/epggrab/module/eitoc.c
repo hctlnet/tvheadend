@@ -55,6 +55,10 @@
  * air (25 files, some 28000 sections) is far below, also when a new version
  * of its modules delivers it anew */
 #define EITOC_MAX_WORK     ((size_t)256 * 1024 * 1024)
+/* Each EIT section adds this many bytes to them: a file may consist of nothing
+ * but the smallest possible sections, and each of these still has to be parsed
+ * and queued. */
+#define EITOC_SECTION_WORK 512
 #define EITOC_WORK_TIME    sec2mono(600)
 #define EITOC_MAX_BYTES    (256 * 1024 * 1024) /* what all carousels of a mux hold: module buffers, objects */
 
@@ -73,6 +77,7 @@ typedef struct eitoc_oc {
   dsmcc_oc_t     *oc;
   uint16_t        pid;
   int             state;     /* 0 probe, 1 EPG carousel, -1 not wanted, 2 complete */
+  int             truncated; /* larger than allowed (logged) */
   int             files, sections;
 } eitoc_oc_t;
 
@@ -252,9 +257,35 @@ static inline uint32_t le32 ( const uint8_t *p )
   return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* Take n bytes from the budget for the work that the ZIP files of a mux may
+ * cause: EITOC_MAX_WORK in EITOC_WORK_TIME. All files of all its carousels
+ * share this budget, because a module delivers all its files in one callback,
+ * with global_lock held, and every new version of it delivers them again.
+ * Returns 0 if there is not enough left. The caller then skips the rest. */
+static int
+eitoc_work_take ( eitoc_mux_t *em, const char *path, size_t n )
+{
+  int64_t now = mclk();
+
+  if (em->work_at == 0 || now - em->work_at >= EITOC_WORK_TIME) {
+    em->work_at = now;
+    em->work = 0;
+    em->work_warned = 0;
+  }
+  if (em->work < EITOC_MAX_WORK && n <= EITOC_MAX_WORK - em->work) {
+    em->work += n;
+    return 1;
+  }
+  if (!em->work_warned++)
+    tvhwarn(em->subsys, "%s: %s: the ZIP files of this mux cause more work than allowed in %d min, "
+            "skipping the rest", em->id, path, (int)(mono2sec(EITOC_WORK_TIME) / 60));
+  em->work = EITOC_MAX_WORK;
+  return 0;
+}
+
 /* sections of one unpacked file: whole EIT sections one after another */
 static int
-eitoc_sections ( eitoc_mux_t *em, const uint8_t *d, size_t len )
+eitoc_sections ( eitoc_mux_t *em, const char *path, const uint8_t *d, size_t len )
 {
   size_t o = 0, l;
   int n = 0;
@@ -262,6 +293,7 @@ eitoc_sections ( eitoc_mux_t *em, const uint8_t *d, size_t len )
     if (d[o] < 0x4e || d[o] > 0x6f) break;
     l = 3 + (((d[o + 1] & 0x0f) << 8) | d[o + 2]);
     if (l > len - o) break;
+    if (!eitoc_work_take(em, path, EITOC_SECTION_WORK)) break;
     /* the broadcast EIT path checks the section CRC (MT_CRC); the carousel
      * path must too, there is no transport CRC on a "stored" ZIP entry */
     if (!tvh_crc32(d + o, l, 0xffffffff)) {
@@ -273,23 +305,6 @@ eitoc_sections ( eitoc_mux_t *em, const uint8_t *d, size_t len )
   return n;
 }
 
-/* the work the ZIP files of the mux may still cost: EITOC_MAX_WORK in
- * EITOC_WORK_TIME. One budget for all files of all its carousels - a
- * module delivers all its files in one callback, with global_lock held,
- * and every new version of it delivers them again */
-static size_t
-eitoc_work_left ( eitoc_mux_t *em )
-{
-  int64_t now = mclk();
-
-  if (em->work_at == 0 || now - em->work_at >= EITOC_WORK_TIME) {
-    em->work_at = now;
-    em->work = 0;
-    em->work_warned = 0;
-  }
-  return em->work < EITOC_MAX_WORK ? EITOC_MAX_WORK - em->work : 0;
-}
-
 /* the entries of a ZIP file (central directory; stored or deflated). The
  * file comes from the broadcast: every offset is checked against the
  * length before it is used, as a size_t. What it may cost is bounded in
@@ -299,11 +314,11 @@ eitoc_work_left ( eitoc_mux_t *em )
  *   skipped (a directory may name one piece of data 65535 times, and an
  *   entry is read to its end also when it unpacks to nothing);
  * - all its entries together unpack to EITOC_MAX_FILE at most;
- * - both count against the budget of the mux (eitoc_work_left()) */
+ * - both count against the budget of the mux (eitoc_work_take()) */
 static int
 eitoc_zip ( eitoc_mux_t *em, const char *path, const uint8_t *d, size_t len )
 {
-  size_t eocd, cd, i, n, o, loff, hdr, total = 0, packed = 0, left;
+  size_t eocd, cd, i, n, o, loff, hdr, total = 0, packed = 0;
   int sections = 0, warned = 0;
 
   if (len < 22) return -1;
@@ -346,20 +361,12 @@ eitoc_zip ( eitoc_mux_t *em, const char *path, const uint8_t *d, size_t len )
       break;
     }
     total += usize;
-    left = eitoc_work_left(em);
-    if ((size_t)csize + usize > left) {
-      if (!em->work_warned++)
-        tvhwarn(em->subsys, "%s: %s: the ZIP files of this mux cost more than %d MiB in %d min, "
-                "what follows is skipped", em->id, path, (int)(EITOC_MAX_WORK / (1024 * 1024)),
-                (int)(mono2sec(EITOC_WORK_TIME) / 60));
-      em->work = EITOC_MAX_WORK;
+    if (!eitoc_work_take(em, path, (size_t)csize + usize))
       break;
-    }
-    em->work += (size_t)csize + usize;
     data = d + loff + hdr;
     if (method == 0) {
       if (csize != usize) continue;
-      sections += eitoc_sections(em, data, usize);
+      sections += eitoc_sections(em, path, data, usize);
     } else if (method == 8) {
       z_stream z;
       int r;
@@ -371,7 +378,7 @@ eitoc_zip ( eitoc_mux_t *em, const char *path, const uint8_t *d, size_t len )
       r = inflate(&z, Z_FINISH);
       inflateEnd(&z);
       if (r == Z_STREAM_END && z.avail_out == 0)
-        sections += eitoc_sections(em, out, usize);
+        sections += eitoc_sections(em, path, out, usize);
       else if (warned++ < 3)
         tvhwarn(em->subsys, "%s: %s: entry %u not unpacked (%d)",
                 em->id, path, (unsigned)i, r);
@@ -485,6 +492,11 @@ eitoc_oc_callback
   if (tableid != 0x3B && tableid != 0x3C)
     return 0;
   dsmcc_oc_section(o->oc, ptr, len);
+  if (!o->truncated && dsmcc_oc_truncated(o->oc)) {
+    o->truncated = 1;
+    tvhwarn(em->subsys, "%s: %s pid %d - the carousel is larger than allowed, "
+            "some of its files will be missing", em->id, em->mm->mm_nicename, o->pid);
+  }
   if (o->state < 0 || (o->state == 1 && dsmcc_oc_complete(o->oc))) {
     if (o->state == 1) {
       o->state = 2;

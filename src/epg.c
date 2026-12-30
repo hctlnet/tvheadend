@@ -76,7 +76,9 @@ static int _id_cmp ( const void *a, const void *b )
 
 static int _ebc_start_cmp ( const void *a, const void *b )
 {
-  return ((epg_broadcast_t*)a)->start - ((epg_broadcast_t*)b)->start;
+  const time_t sa = ((const epg_broadcast_t *)a)->start;
+  const time_t sb = ((const epg_broadcast_t *)b)->start;
+  return sa < sb ? -1 : sa > sb;
 }
 
 static int _ebc_xmltv_cmp ( const void *a, const void *b )
@@ -491,6 +493,13 @@ int epg_channel_ignore_broadcast(channel_t *ch, time_t start)
   return 0;
 }
 
+void epg_channel_warn_full(channel_t *ch)
+{
+  if (tvhlog_limit(&ch->ch_epg_full_log, 3600))
+    tvhwarn(LS_EPG, "%s: more than %d programmes in the schedule, dropping the latest ones",
+            channel_get_name(ch, channel_blank_name), EPG_MAX_BROADCASTS);
+}
+
 static void _epg_channel_rem_broadcast
   ( channel_t *ch, epg_broadcast_t *ebc, epg_broadcast_t *ebc_new )
 {
@@ -655,6 +664,17 @@ static epg_broadcast_t *_epg_channel_add_broadcast
                gmtime2local(ret->start, tm1, sizeof(tm1)),
                gmtime2local(ret->stop, tm2, sizeof(tm2)),
                src->id);
+
+      /* A full schedule keeps the earlier programmes. */
+      if (ch->ch_epg_schedule.entries > EPG_MAX_BROADCASTS) {
+        epg_channel_warn_full(ch);
+        ebc = RB_LAST(&ch->ch_epg_schedule);
+        if (ebc->start < ret->start)
+          ebc = ret; /* events from XMLTV may be sorted by their IDs */
+        _epg_channel_rem_broadcast(ch, ebc, NULL);
+        if (ebc == ret)
+          return NULL;
+      }
 
     /* Existing */
     } else {

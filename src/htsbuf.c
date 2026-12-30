@@ -365,35 +365,31 @@ htsbuf_append_and_escape_xml(htsbuf_queue_t *hq, const char *s)
       // Start of UTF-8.  But we sometimes have bad UTF-8 (#5909).
       // So validate and handle bad characters.
 
-      // Number of top bits set indicates the total number of  bytes.
-      const int num_bytes =
-        ((h & 240) == 240) ? 4 :
-        ((h & 224) == 224) ? 3 :
-        ((h & 192) == 192) ? 2 : 0;
+      // The first byte tells how many bytes follow (0xc0, 0xc1 and everything
+      // from 0xf5 on are never valid here). Each of them has to be 10xxxxxx.
+      const int follow = h >= 0xf5 ? 0 : h >= 0xf0 ? 3 : h >= 0xe0 ? 2 : h >= 0xc2 ? 1 : 0;
+      const char *n = c;
 
-      if (!num_bytes) {
-        // Completely invalid sequence, so we replace it with a space.
+      while (n < e && n - c < follow && (*n & 192) == 128)
+        n++;
+
+      if (follow && n - c < follow && n == e) {
+        // Invalid sequence - too few characters left in buffer for the sequence.
+        // Append what we already have accumulated and ignore remaining characters.
+        htsbuf_append(hq, s, c - s - 1);
+        break;
+      } else if (!follow || n - c < follow) {
+        // Invalid sequence: replace its first byte with a space. The next
+        // byte is not part of it and may have to be escaped.
         htsbuf_append(hq, s, c - s - 1);
         htsbuf_append(hq, " ", 1);
         s=c;
         continue;
-      } else {
-        // Start of valid UTF-8.
-        if (e - c < num_bytes - 1) {
-          // Invalid sequence - too few characters left in buffer for the sequence.
-          // Append what we already have accumulated and ignore remaining characters.
-          htsbuf_append(hq, s, c - s - 1);
-          break;
-        } else {
-          // We should probably check each character in the range is also valid.
-          htsbuf_append(hq, s, c - s - 1);
-          htsbuf_append(hq, c-1, num_bytes);
-          s=c-1;
-          s+=num_bytes;
-          c=s;
-          continue;
-        }
       }
+      c=n;
+      if (c == e)
+        htsbuf_append(hq, s, c - s);
+      continue;
     }
 
     switch(h) {
