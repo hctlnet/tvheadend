@@ -1,72 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- *  Remote control - TVF's JSON-RPC over HTTP and Wake-on-LAN
+ *  Remote control - TVF's JSON-RPC over HTTP
  */
-#define _GNU_SOURCE /* strcasestr() */
-#include <ctype.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-
 #include "remote_private.h"
-#include "tcp.h"
 #include "htsmsg_json.h"
-#include "tvhlog.h"
 
-#define TVF_CONNECT_TIMEOUT 1          /* s */
-#define TVF_IO_TIMEOUT      3          /* s */
-
-static int
-tvf_read_all ( int fd, char **out, int *status )
-{
-  size_t size = 4096, used = 0, body = 0, want = 0;
-  char *buf = malloc(size), *b2, *p;
-  ssize_t r;
-
-  while (buf) {
-    if (used + 1 >= size) {
-      if (size >= REMOTE_MSG_MAX)
-        break;
-      if ((b2 = realloc(buf, size *= 2)) == NULL)
-        break;
-      buf = b2;
-    }
-    r = recv(fd, buf + used, size - used - 1, 0);
-    if (r < 0)
-      break;
-    used += r;
-    buf[used] = '\0';
-    if (!body && (p = strstr(buf, "\r\n\r\n")) != NULL) {
-      if (strncmp(buf, "HTTP/1.", 7) || (*status = atoi(buf + 9)) != 200)
-        break;
-      body = p + 4 - buf;
-      *p = '\0';
-      p = strcasestr(buf, "\r\nContent-Length:");
-      want = p ? strtoul(p + 17, NULL, 10) : 0;
-    }
-    if (body && ((want && used - body >= want) || r == 0)) {
-      *out = strdup(buf + body);
-      free(buf);
-      return *out ? 0 : -1;
-    }
-    if (r == 0)
-      break;
-  }
-  free(buf);
-  return -1;
-}
+#define TVF_TIMEOUT 3                  /* s */
 
 htsmsg_t *
 remote_tvf_call ( remote_tvf_t *t, htsmsg_t *calls )
 {
-  struct timeval tv = { .tv_sec = TVF_IO_TIMEOUT };
   htsmsg_field_t *f;
   htsmsg_t *m, *res = NULL;
   htsbuf_queue_t q;
-  char err[128], cred[130], cred64[256], *str, *answer = NULL;
-  int fd, status = 0, id = 0;
+  char cred[130], cred64[256], *str, *answer;
+  int r, status, id = 0;
 
-  t->denied = 0;
+  t->denied = t->sent = 0;
 
   HTSMSG_FOREACH(f, calls)
     if ((m = htsmsg_get_map_by_field(f)) != NULL) {
@@ -75,14 +25,6 @@ remote_tvf_call ( remote_tvf_t *t, htsmsg_t *calls )
     }
   str = htsmsg_json_serialize_to_str(calls, 0);
   htsmsg_destroy(calls);
-  fd = tcp_connect(t->address, t->port, NULL, err, sizeof(err), TVF_CONNECT_TIMEOUT);
-  if (fd < 0) {
-    free(str);
-    return NULL;
-  }
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
   htsbuf_queue_init(&q, 0);
   htsbuf_qprintf(&q, "POST /jsonrpc HTTP/1.1\r\nHost: %s:%d\r\n"
                      "Content-Type: application/json\r\nContent-Length: %zu\r\n"
@@ -95,7 +37,9 @@ remote_tvf_call ( remote_tvf_t *t, htsmsg_t *calls )
   htsbuf_append_str(&q, "\r\n");
   htsbuf_append_str(&q, str);
   free(str);
-  if (tcp_write_queue(fd, &q) == 0 && tvf_read_all(fd, &answer, &status) == 0) {
+  r = remote_http(t->address, t->port, t->timeout ?: TVF_TIMEOUT, &q, &answer, &status);
+  t->sent = r != -1;
+  if (r == 0) {
     res = htsmsg_json_deserialize(answer);
     if (res && !res->hm_islist) {
       htsmsg_destroy(res);
@@ -104,8 +48,6 @@ remote_tvf_call ( remote_tvf_t *t, htsmsg_t *calls )
     free(answer);
   }
   t->denied = status == 401 || status == 403;
-  htsbuf_queue_flush(&q);
-  close(fd);
   return res;
 }
 
@@ -113,12 +55,13 @@ int
 remote_tvf_do ( remote_tvf_t *t, const char *method, htsmsg_t *params )
 {
   htsmsg_t *l = htsmsg_create_list(), *m = htsmsg_create_map(), *res;
-  int r = -1;
+  int r;
 
   htsmsg_add_str(m, "method", method);
   htsmsg_add_msg(m, "params", params ?: htsmsg_create_map());
   htsmsg_add_msg(l, NULL, m);
   res = remote_tvf_call(t, l);
+  r = t->sent ? -2 : -1;
   if (res) {
     m = htsmsg_get_map_in_list(res, 1);
     r = m && htsmsg_field_find(m, "error") == NULL ? 0 : 1;
@@ -127,52 +70,117 @@ remote_tvf_do ( remote_tvf_t *t, const char *method, htsmsg_t *params )
   return r;
 }
 
-int
-remote_mac_parse ( const char *str, uint8_t mac[6] )
+static void
+tvf_add_call ( htsmsg_t *l, const char *method, const char *const *props )
 {
-  int i, d, hi = -1, n = 0;
+  htsmsg_t *m = htsmsg_create_map(), *p = htsmsg_create_map(), *a;
 
-  for (i = 0; str && str[i]; i++) {
-    if (str[i] == ':' || str[i] == '-' || str[i] == ' ')
-      continue;
-    if (!isxdigit((unsigned char)str[i]) || n >= 6)
-      return -1;
-    d = str[i] <= '9' ? str[i] - '0' : (str[i] | 32) - 'a' + 10;
-    if (hi < 0) {
-      hi = d;
-    } else {
-      mac[n++] = (hi << 4) | d;
-      hi = -1;
-    }
+  if (props) {
+    a = htsmsg_create_list();
+    for (; *props; props++)
+      htsmsg_add_str(a, NULL, *props);
+    htsmsg_add_u32(p, "playerid", 1);
+    htsmsg_add_msg(p, "properties", a);
   }
-  return n == 6 && hi < 0 ? 0 : -1;
+  htsmsg_add_str(m, "method", method);
+  htsmsg_add_msg(m, "params", p);
+  htsmsg_add_msg(l, NULL, m);
 }
 
-void
-remote_wake ( const char *macstr, const char *address )
+/* The tracks to choose from: [ { name, on, http } ],
+ * http = plays without timeshift, teletext, subtitles and HbbTV. They are
+ * numbered from 0 on, in the order of the list. A TVF that can not change them
+ * names a single audio track without a codec and no subtitles: nothing is
+ * added then. */
+static void
+tvf_tracks ( htsmsg_t *out, htsmsg_t *props )
 {
-  struct sockaddr_in sin = { .sin_family = AF_INET, .sin_port = htons(9) };
-  uint8_t mac[6], pkt[102];
-  struct in_addr a;
-  int i, fd, on = 1;
+  htsmsg_t *audio = htsmsg_get_list(props, "audiostreams"),
+           *subs = htsmsg_get_list(props, "subtitles"), *l, *t, *cur, *m;
+  htsmsg_field_t *f;
+  const char *name;
+  int i, on, known = subs && TAILQ_FIRST(&subs->hm_fields);
 
-  if (remote_mac_parse(macstr, mac))
+  if (audio)
+    HTSMSG_FOREACH(f, audio)
+      if ((t = htsmsg_get_map_by_field(f)) != NULL &&
+          !strempty(htsmsg_get_str(t, "codec")))
+        known = 1;
+  if (!known)
     return;
-  memset(pkt, 0xff, 6);
-  for (i = 0; i < 16; i++)
-    memcpy(pkt + 6 + i * 6, mac, 6);
-  fd = tvh_socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0)
-    return;
-  setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
-  sin.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-  if (sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&sin, sizeof(sin)) < 0)
-    tvhdebug(LS_REMOTE, "%s: Wake-on-LAN failed: %s", address, strerror(errno));
-  /* with several interfaces the limited broadcast takes the default one;
-   * the TV's own network is the other guess, home networks are a /24 */
-  if (inet_pton(AF_INET, address, &a) == 1) {
-    sin.sin_addr.s_addr = a.s_addr | htonl(0xff);
-    sendto(fd, pkt, sizeof(pkt), 0, (struct sockaddr *)&sin, sizeof(sin));
+  for (i = 0; i < 2; i++) {
+    l = i ? subs : audio;
+    if (l == NULL)
+      continue;
+    cur = htsmsg_get_map(props, i ? "currentsubtitle" : "currentaudiostream");
+    on = cur ? htsmsg_get_s32_or_default(cur, "index", -1) : -1;
+    if (i && !htsmsg_get_bool_or_default(props, "subtitleenabled", 0))
+      on = -1;
+    m = htsmsg_create_list();
+    HTSMSG_FOREACH(f, l) {
+      if ((t = htsmsg_get_map_by_field(f)) == NULL)
+        continue;
+      name = htsmsg_get_str(t, "name");
+      if (strempty(name))
+        name = htsmsg_get_str(t, "language");
+      cur = htsmsg_create_map();
+      htsmsg_add_u32(cur, "id", htsmsg_get_u32_or_default(t, "index", 0));
+      htsmsg_add_str(cur, "name", name ?: "");
+      if (on >= 0 && htsmsg_get_s32_or_default(t, "index", -1) == on)
+        htsmsg_add_bool(cur, "on", 1);
+      if (htsmsg_get_bool_or_default(t, "http", 0))
+        htsmsg_add_bool(cur, "http", 1);
+      htsmsg_add_msg(m, NULL, cur);
+    }
+    htsmsg_add_msg(out, i ? "subtitles" : "audio", m);
   }
-  close(fd);
+}
+
+/* what TVF plays: { type, id, title, speed, percentage[, audio, subtitles][, state] } */
+htsmsg_t *
+remote_tvf_playing ( remote_tvf_t *t )
+{
+  static const char *const p_item[] = { "title", NULL };
+  static const char *const p_prop[] = {
+    "speed", "percentage", "time", "totaltime", "audiostreams", "currentaudiostream",
+    "subtitles", "currentsubtitle", "subtitleenabled", NULL
+  };
+  htsmsg_t *l = htsmsg_create_list(), *res, *out, *m, *r;
+  const char *s;
+  uint32_t u32;
+  double d;
+
+  tvf_add_call(l, "Player.GetItem", p_item);
+  tvf_add_call(l, "Player.GetProperties", p_prop);
+  if (!t->no_state)
+    tvf_add_call(l, "TVF.GetState", NULL);
+  res = remote_tvf_call(t, l);
+  if (res == NULL)
+    return NULL;
+  out = htsmsg_create_map();
+  if ((m = htsmsg_get_map_in_list(res, 1)) != NULL &&
+      (r = htsmsg_get_map(m, "result")) != NULL &&
+      (r = htsmsg_get_map(r, "item")) != NULL) {
+    htsmsg_add_str2(out, "type", htsmsg_get_str(r, "type"));
+    htsmsg_add_u32(out, "id", htsmsg_get_u32_or_default(r, "id", 0));
+    if ((s = htsmsg_get_str(r, "title")) != NULL)
+      htsmsg_add_str(out, "title", s);
+  }
+  if ((m = htsmsg_get_map_in_list(res, 2)) != NULL &&
+      (r = htsmsg_get_map(m, "result")) != NULL) {
+    if (!htsmsg_get_u32(r, "speed", &u32))
+      htsmsg_add_u32(out, "speed", u32);
+    if (!htsmsg_get_dbl(r, "percentage", &d))
+      htsmsg_add_u32(out, "percentage", MINMAX(d, 0, 100));
+    tvf_tracks(out, r);
+  }
+  /* what the keys of an open HbbTV application do; not every TVF tells */
+  if (!t->no_state && (m = htsmsg_get_map_in_list(res, 3)) != NULL) {
+    if ((r = htsmsg_get_map(m, "result")) != NULL)
+      htsmsg_add_msg(out, "state", htsmsg_copy(r));
+    else
+      t->no_state = 1;
+  }
+  htsmsg_destroy(res);
+  return out;
 }
