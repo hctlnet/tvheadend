@@ -25,6 +25,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
+#define DOWNLOAD_MAX (50*1024*1024)
+
 /*
  *
  */
@@ -100,13 +102,8 @@ download_fetch_complete(http_client_t *hc)
   const char *last_url = NULL;
   url_t u;
 
-  switch (hc->hc_code) {
-  case HTTP_STATUS_MOVED:
-  case HTTP_STATUS_FOUND:
-  case HTTP_STATUS_SEE_OTHER:
-  case HTTP_STATUS_NOT_MODIFIED:
+  if (http_client_is_redirected(hc))
     return 0;
-  }
 
   urlinit(&u);
   if (!urlparse(dn->url, &u)) {
@@ -115,11 +112,16 @@ download_fetch_complete(http_client_t *hc)
       last_url++;
   }
 
-  tvh_mutex_lock(&global_lock);
+  /* The thread that holds the lock may be closing this client. */
+  if (http_client_callback_lock(hc, &global_lock)) {
+    urlreset(&u);
+    return 0;
+  }
 
   if (dn->http_client == NULL)
     goto out;
 
+  dn->http_done = 1;
   if (hc->hc_code == HTTP_STATUS_OK && hc->hc_result == 0 && hc->hc_data_size > 0)
     dn->process(dn->aux, last_url, hc->hc_url, hc->hc_data, hc->hc_data_size);
   else
@@ -134,6 +136,25 @@ out:
 
   urlreset(&u);
   return 0;
+}
+
+/*
+ * The connection could not be made, or it was lost before the file was complete.
+ * This may be temporary, so the owner is not told to stop. It tries again later.
+ */
+static void
+download_fetch_closed(http_client_t *hc, int err)
+{
+  download_t *dn = hc->hc_aux;
+
+  if (err == 0 || http_client_callback_lock(hc, &global_lock))
+    return;
+  if (dn->http_client == hc && !dn->http_done) {
+    dn->http_done = 1;
+    tvherror(dn->subsys, "unable to fetch data from url: %s", strerror(err));
+    mtimer_arm_rel(&dn->fetch_timer, download_fetch_done, hc, 0);
+  }
+  tvh_mutex_unlock(&global_lock);
 }
 
 /*
@@ -166,7 +187,7 @@ download_pipe_read(void *aux)
     return;
 
   while (1) {
-    if (dn->pipe_sbuf.sb_ptr > 50*1024*1024) {
+    if (dn->pipe_sbuf.sb_ptr > DOWNLOAD_MAX) {
       errno = EMSGSIZE;
       goto failed;
     }
@@ -269,23 +290,24 @@ download_fetch(void *aux)
     tvherror(dn->subsys, "wrong url");
     goto stop;
   }
-  hc = http_client_connect(dn, HTTP_VERSION_1_1, u.scheme, u.host, u.port, NULL);
+  hc = http_client_create(dn, HTTP_VERSION_1_1, u.scheme, u.host, u.port, NULL);
   if (hc == NULL) {
     tvherror(dn->subsys, "unable to open http client");
     goto stop;
   }
   hc->hc_handle_location = 1;
-  hc->hc_data_limit = 1024*1024;
+  hc->hc_data_limit = DOWNLOAD_MAX;
   hc->hc_data_complete = download_fetch_complete;
+  hc->hc_conn_closed = download_fetch_closed;
+  dn->http_client = hc;
+  dn->http_done = 0;
   http_client_register(hc);
   http_client_ssl_peer_verify(hc, dn->ssl_peer_verify);
   if (http_client_simple(hc, &u) < 0) {
-    http_client_close(hc);
     tvherror(dn->subsys, "unable to send http command");
-    goto stop;
+    dn->http_client = NULL;
+    http_client_close(hc);
   }
-
-  dn->http_client = hc;
   goto done;
 
 stop:

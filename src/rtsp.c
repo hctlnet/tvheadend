@@ -39,22 +39,22 @@ rtsp_send_ext( http_client_t *hc, http_cmd_t cmd,
   char *buf = alloca(blen);
   char buf2[64];
   char buf_body[size + 3];
+  int r;
 
-  if (hc->hc_rtsp_session) {
-    if (hdr == NULL) {
-      hdr = &h;
-      http_arg_init(&h);
-    }
-    http_arg_set(hdr, "Session", hc->hc_rtsp_session);
+  if (hdr == NULL) {
+    hdr = &h;
+    http_arg_init(&h);
   }
 
+  /* the HTTP thread uses the same queue for a registered client */
+  tvh_mutex_lock(&hc->hc_mutex);
+
+  if (hc->hc_rtsp_session)
+    http_arg_set(hdr, "Session", hc->hc_rtsp_session);
+
   if (size > 0) {
-    if (hdr == NULL) {
-      hdr = &h;
-      http_arg_init(&h);
-    }
     strlcpy(buf_body, body, sizeof(buf_body));
-    strlcat(buf_body, "\r\n", 2);
+    strlcat(buf_body, "\r\n", sizeof(buf_body));
     snprintf(buf2, sizeof(buf2), "%"PRIu64, (uint64_t)(size + 2));
     http_arg_set(hdr, "Content-Length", buf2);
   }
@@ -66,9 +66,11 @@ rtsp_send_ext( http_client_t *hc, http_cmd_t cmd,
     buf2[0] = '\0';
   snprintf(buf, blen, "rtsp://%s%s%s", hc->hc_host, buf2, path ? path : "/");
   if(size > 0)
-    return http_client_send(hc, cmd, buf, query, hdr, buf_body, size + 2);
+    r = http_client_send(hc, cmd, buf, query, hdr, buf_body, size + 2);
   else
-    return http_client_send(hc, cmd, buf, query, hdr, NULL, 0);
+    r = http_client_send(hc, cmd, buf, query, hdr, NULL, 0);
+  tvh_mutex_unlock(&hc->hc_mutex);
+  return r;
 }
 
 void
@@ -235,7 +237,7 @@ rtsp_play_decode( http_client_t *hc )
   if (p == NULL)
     return -EIO;
   n = http_tokenize(p, argv, 32, '=');
-  if (n < 1 || strncmp(argv[0], "npt", 3))
+  if (n < 2 || strncmp(argv[0], "npt", 3))
     return -EIO;
   hc->hc_rtsp_stream_start = strtoumax(argv[1], NULL, 10);
   p = http_arg_get(&hc->hc_args, "Scale");

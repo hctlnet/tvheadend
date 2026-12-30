@@ -37,7 +37,6 @@ iptv_udp_start
   ( iptv_input_t *mi, iptv_mux_t *im, const char *raw, const url_t *url )
 {
   udp_connection_t *conn;
-  udp_multirecv_init(&im->im_um, IPTV_PKTS, IPTV_PKT_PAYLOAD);
 
   /* Note: url->user is used for specifying multicast source address (SSM)
      here. The URL format is rtp://<srcaddr>@<grpaddr>:<port> */
@@ -50,14 +49,24 @@ iptv_udp_start
 
   im->mm_iptv_fd         = conn->fd;
   im->mm_iptv_connection = conn;
+  udp_multirecv_init(&im->im_um, IPTV_PKTS, IPTV_PKT_PAYLOAD);
 
   /* Setup the RTCP Retransmission connection when configured */
+  im->im_use_retransmission = 0;
+  im->im_is_ce_detected = 0;
   rtcp_init(&im->im_rtcp_info);
-  if(im->mm_iptv_ret_url && rtcp_connect(&im->im_rtcp_info, im->mm_iptv_ret_url,
+  if (im->mm_iptv_ret_url) {
+    if (rtcp_connect(&im->im_rtcp_info, im->mm_iptv_ret_url,
           NULL, 0, im->mm_iptv_interface, im->mm_nicename) == 0) {
       im->im_use_retransmission = 1;
       udp_multirecv_init(&im->im_rtcp_info.um, IPTV_PKTS, IPTV_PKT_PAYLOAD);
       sbuf_reset_and_alloc(&im->im_temp_buffer, IPTV_BUF_SIZE);
+    } else {
+      /* Nobody would read from this socket, so it must not be polled */
+      udp_close(im->im_rtcp_info.connection);
+      im->im_rtcp_info.connection = NULL;
+      im->im_rtcp_info.connection_fd = -1;
+    }
   }
 
   im->mm_iptv_rtp_seq = -1;
@@ -117,6 +126,7 @@ iptv_rtp_read(iptv_mux_t *im, void (*pkt_cb)(iptv_mux_t *im, uint8_t *pkt, int l
   int i, n = 0;
   uint32_t seq, nseq, oseq, ssrc, unc = 0;
   struct iovec *iovec;
+  mpegts_mux_instance_t *mmi;
   ssize_t res = 0;
   char is_ret_buffer = 0;
 
@@ -132,6 +142,10 @@ iptv_rtp_read(iptv_mux_t *im, void (*pkt_cb)(iptv_mux_t *im, uint8_t *pkt, int l
       im->im_rtcp_info.ce_cnt -= n;
       im->im_rtcp_info.last_received_sequence += n;
     } else {
+      /* Nobody listens at the address for retransmissions, so there is no
+       * point in holding the stream back for the missing packets */
+      if (n < 0 && errno == ECONNREFUSED)
+        im->im_rtcp_info.ce_cnt = 0;
       n = udp_multirecv_read(&im->im_um, im->mm_iptv_fd, IPTV_PKTS, &iovec);
     }
   } else
@@ -237,8 +251,10 @@ iptv_rtp_read(iptv_mux_t *im, void (*pkt_cb)(iptv_mux_t *im, uint8_t *pkt, int l
   }
 
   im->mm_iptv_rtp_seq = seq;
-  if (im->mm_active)
-    atomic_add(&im->mm_active->tii_stats.unc, unc);
+  /* (the mux may be stopping, so read the pointer only once) */
+  mmi = im->mm_active;
+  if (mmi)
+    atomic_add(&mmi->tii_stats.unc, unc);
 
   return res;
 }

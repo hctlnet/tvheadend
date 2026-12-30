@@ -119,14 +119,12 @@ iptv_file_stop
   ( iptv_input_t *mi, iptv_mux_t *im )
 {
   file_priv_t *fp = im->im_data;
-  int rd = fp->fd;
-  if (rd > 0)
-    close(rd);
   fp->shutdown = 1;
   tvh_cond_signal(&fp->cond, 0);
   tvh_mutex_unlock(&iptv_lock);
   pthread_join(fp->tid, NULL);
   tvh_cond_destroy(&fp->cond);
+  close(fp->fd);
   tvh_mutex_lock(&iptv_lock);
   free(im->im_data);
   im->im_data = NULL;

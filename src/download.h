@@ -33,6 +33,7 @@ typedef struct download {
   void (*stop)(void *aux);
   /* internal members */
   http_client_t *http_client;
+  int            http_done;     /* the result is known, close the client */
   mtimer_t       fetch_timer;
   mtimer_t       pipe_read_timer;
   sbuf_t         pipe_sbuf;

@@ -58,6 +58,7 @@ typedef struct http_arg {
 #define HTTP_STATUS_NOT_MODIFIED    304
 #define HTTP_STATUS_USE_PROXY       305
 #define HTTP_STATUS_TMP_REDIR       307
+#define HTTP_STATUS_PERM_REDIR      308
 #define HTTP_STATUS_BAD_REQUEST     400
 #define HTTP_STATUS_UNAUTHORIZED    401
 #define HTTP_STATUS_PAYMENT         402
@@ -361,7 +362,7 @@ struct http_client {
   tvh_mutex_t  hc_mutex;
 
   int          hc_id;
-  int          hc_fd;
+  int          hc_fd;           /* -1 while there is no connection */
   char        *hc_scheme;
   char        *hc_host;
   int          hc_port;
@@ -380,7 +381,7 @@ struct http_client {
   char        *hc_url;
 
   void        *hc_aux;
-  size_t       hc_data_limit;
+  size_t       hc_data_limit;   /* limit for hc_data_size (0 = no limit) */
   size_t       hc_io_size;
   char        *hc_data;         /* data body */
   size_t       hc_data_size;    /* data body size - result for caller */
@@ -400,9 +401,15 @@ struct http_client {
   char        *hc_location;
   uint8_t      hc_running;	/* outside hc_mutex */
   uint8_t      hc_shutdown_wait;/* outside hc_mutex */
+  void       (*hc_later)(http_client_t *hc); /* see http_client_call_later(), outside hc_mutex */
+  int64_t      hc_later_time;
+  TAILQ_ENTRY(http_client) hc_later_link;
   int          hc_refcnt;       /* callback protection - outside hc_mutex */
   int          hc_redirects;
   int          hc_result;
+  struct http_client_lookup *hc_lookup; /* looking up the address of hc_host */
+  unsigned int hc_connect:1;    /* connect before the first command is sent */
+  unsigned int hc_in_send:1;    /* http_client_send() returns the error itself */
   unsigned int hc_shutdown:1;
   unsigned int hc_sending:1;
   unsigned int hc_einprogress:1;
@@ -453,6 +460,8 @@ struct http_client {
   int     (*hc_data_complete)(http_client_t *hc);
   int     (*hc_rtp_data_received)(http_client_t *hc, void *buf, size_t len);
   int     (*hc_rtp_data_complete)(http_client_t *hc);
+  /* The connection has been closed, or it could not be made. This is not called
+   * for an error that http_client_send() returns to its caller. */
   void    (*hc_conn_closed)  (http_client_t *hc, int err);
 };
 
@@ -461,11 +470,29 @@ void http_client_done ( void );
 
 const char * http_client_con2str(http_state_t state);
 
+/*
+ * Create the client for a server. It connects when it sends its first command.
+ *
+ * If the client has been registered by then, the name of the server is looked
+ * up in the background, and the caller does not have to wait for the result.
+ * The HTTP thread reports an error later by calling hc_conn_closed.
+ */
+http_client_t*
+http_client_create ( void *aux, http_ver_t ver, const char *scheme,
+                     const char *host, int port, const char *bindaddr );
+
+/*
+ * Create a client and connect it at once. This waits until the name of the
+ * server has been looked up, which can take many seconds. Do not call it with
+ * global_lock held.
+ */
 http_client_t*
 http_client_connect ( void *aux, http_ver_t ver, const char *scheme,
                       const char *host, int port, const char *bindaddr );
 void http_client_register ( http_client_t *hc );
 void http_client_close ( http_client_t *hc );
+int http_client_callback_lock ( http_client_t *hc, tvh_mutex_t *mutex );
+void http_client_call_later ( http_client_t *hc, int ms, void (*cb)(http_client_t *hc) );
 
 int http_client_send( http_client_t *hc, http_cmd_t cmd,
                       const char *path, const char *query,
@@ -479,6 +506,7 @@ void http_client_add_args ( http_client_t *hc, http_arg_list_t *h,
 int http_client_simple_reconnect ( http_client_t *hc, const url_t *u, http_ver_t ver );
 int http_client_simple( http_client_t *hc, const url_t *url);
 int http_client_clear_state( http_client_t *hc );
+int http_client_is_redirected( http_client_t *hc );
 int http_client_run( http_client_t *hc );
 void http_client_ssl_peer_verify( http_client_t *hc, int verify );
 void http_client_unpause( http_client_t *hc );

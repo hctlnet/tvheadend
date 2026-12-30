@@ -88,33 +88,73 @@ static int is_full_url(const char *url)
 }
 
 /*
- *
+ * Resolve "." and ".." in a path that starts with a slash. A query or a
+ * fragment may follow and is left alone. See RFC 3986, section 5.2.4.
  */
-static const char *get_url
-  (char *buf, size_t buflen, const char *rel, const char *url)
+static void remove_dot_segments(char *path)
 {
-  char *url2, *p;
-  int l;
+  char *end = path + strcspn(path, "?#");
+  char *in = path, *out = path, *next;
 
-  if (url == NULL)
-    return rel;
-  if ((l = is_full_url(url)) == 0 || is_full_url(rel))
-    return rel;
-
-  url2 = tvh_strdupa(url);
-  if (rel[0] == '/') {
-    p = strchr(url2 + l, '/');
-    if (p == NULL)
-      return rel;
-    *p = '\0';
-  } else {
-    p = strrchr(url2 + l, '/');
-    if (p == NULL)
-      return rel;
-    *(p + 1) = '\0';
+  while (in < end) {
+    for (next = in + 1; next < end && *next != '/'; next++);
+    if (next - in == 3 && in[1] == '.' && in[2] == '.') {
+      while (out > path && *--out != '/');
+    } else if (next - in != 2 || in[1] != '.') {
+      memmove(out, in, next - in);
+      out += next - in;
+      in = next;
+      continue;
+    }
+    in = next;
+    /* at the end of the path, they stand for a directory */
+    if (in == end)
+      *out++ = '/';
   }
-  snprintf(buf, buflen, "%s%s", url2, rel);
-  return buf;
+  memmove(out, end, strlen(end) + 1);
+}
+
+/*
+ * An address in the list is relative to the address of the list itself. See
+ * RFC 3986, section 5.2. The caller frees the result.
+ */
+static char *get_url(const char *rel, const char *url)
+{
+  const char *path, *end;
+  char *res;
+  size_t len;
+  int l, dots = 0;
+
+  if (url == NULL || (l = is_full_url(url)) == 0 || is_full_url(rel))
+    return tvh_strdup(rel);
+
+  /* the path is the part between the host and the query */
+  path = url + l;
+  path += strcspn(path, "/?#");
+  end = path + strcspn(path, "?#");
+
+  if (rel[0] == '/' && rel[1] == '/') {
+    /* another server, the scheme stays the same */
+    end = url + l - 2;
+  } else if (rel[0] == '/') {
+    end = path;
+    dots = 1;
+  } else if (rel[0] != '?') {
+    /* http://test/ab/cd becomes http://test/ab/ */
+    while (end > path && end[-1] != '/')
+      end--;
+    dots = 1;
+  }
+
+  len = end - url;
+  res = tvh_malloc(len + 1 + strlen(rel) + 1);
+  memcpy(res, url, len);
+  if (end == path && rel[0] != '/')
+    res[len++] = '/';
+  strcpy(res + len, rel);
+  if (dots)
+    remove_dot_segments(res + (path - url));
+  return res;
 }
 
 /*
@@ -129,7 +169,6 @@ htsmsg_t *parse_m3u
   int delim;
   htsmsg_t *m = htsmsg_create_map();
   htsmsg_t *item = NULL, *l = NULL, *t, *key = NULL;
-  char buf[512];
 
   while (*data && *data <= ' ') data++;
   p = data;
@@ -218,6 +257,11 @@ multi:
         }
       }
       if (strcmp(multi_name, "x-key") == 0) {
+        if (htsmsg_get_str(t, "URI")) {
+          x = get_url(htsmsg_get_str(t, "URI"), url);
+          htsmsg_set_str(t, "URI", x);
+          free(x);
+        }
         htsmsg_destroy(key);
         key = t;
       } else {
@@ -278,7 +322,9 @@ multi:
           htsmsg_add_msg(item, "m3u-http-headers", t);
       }
 
-      htsmsg_add_str(item, "m3u-url", get_url(buf, sizeof(buf), p, url));
+      x = get_url(p, url);
+      htsmsg_add_str(item, "m3u-url", x);
+      free(x);
     } else if (item) {
       htsmsg_destroy(item);
       item = NULL;

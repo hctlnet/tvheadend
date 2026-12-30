@@ -22,6 +22,7 @@
 #include "tcp.h"
 #include "config.h"
 
+#include <netdb.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -67,10 +68,30 @@ struct http_client_ssl {
   size_t   wbio_pos;
 };
 
+/*
+ * The lookup of a host name. The client may be closed while it is running, so
+ * the thread that does the lookup never touches the client.
+ */
+#define HTTP_LOOKUP_THREADS 4
+
+typedef struct http_client_lookup {
+  TAILQ_ENTRY(http_client_lookup) link;
+  http_client_t   *hc;          /* NULL if nobody needs the result any more */
+  char            *host;
+  int              port;
+  struct addrinfo *ai;
+  int              error;       /* see gai_strerror() */
+  enum { LOOKUP_WAITING, LOOKUP_RUNNING, LOOKUP_DONE } state;
+} http_client_lookup_t;
+
+static int
+http_client_open ( http_client_t *hc );
 static int
 http_client_redirected ( http_client_t *hc );
 static int
 http_client_ssl_write_update( http_client_t *hc );
+static int
+http_client_failed ( http_client_t *hc, int result );
 static int
 http_client_reconnect
   ( http_client_t *hc, http_ver_t ver, const char *scheme,
@@ -86,6 +107,9 @@ http_client_testsuite_run( void );
 static int                      http_running;
 static tvhpoll_t               *http_poll;
 static TAILQ_HEAD(,http_client) http_clients;
+static TAILQ_HEAD(,http_client) http_later;     /* clients with a scheduled call */
+static TAILQ_HEAD(,http_client_lookup) http_lookups;
+static int                      http_lookup_threads;
 static tvh_mutex_t          http_lock;
 static tvh_cond_t               http_cond;
 static th_pipe_t                http_pipe;
@@ -161,6 +185,93 @@ http_port( http_client_t *hc, const char *scheme, int port )
 }
 
 /*
+ * Lookup of the host name
+ */
+static void
+http_client_lookup_free ( http_client_lookup_t *l )
+{
+  if (l->ai)
+    freeaddrinfo(l->ai);
+  free(l->host);
+  free(l);
+}
+
+static void *
+http_client_lookup_thread ( void *aux )
+{
+  http_client_lookup_t *l;
+
+  tvh_mutex_lock(&http_lock);
+  while (atomic_get(&http_running)) {
+    TAILQ_FOREACH(l, &http_lookups, link)
+      if (l->state == LOOKUP_WAITING)
+        break;
+    if (l == NULL)
+      break;
+    l->state = LOOKUP_RUNNING;
+    tvh_mutex_unlock(&http_lock);
+    l->error = tcp_resolve(l->host, l->port, 0, &l->ai);
+    tvh_mutex_lock(&http_lock);
+    l->state = LOOKUP_DONE;
+    if (l->hc == NULL) {
+      TAILQ_REMOVE(&http_lookups, l, link);
+      http_client_lookup_free(l);
+    } else if (atomic_get(&http_running)) {
+      tvh_write(http_pipe.wr, "", 1);     /* wake up the HTTP thread */
+    }
+  }
+  http_lookup_threads--;
+  tvh_mutex_unlock(&http_lock);
+  return NULL;
+}
+
+static void
+http_client_lookup_start ( http_client_t *hc )
+{
+  http_client_lookup_t *l = tvh_calloc(1, sizeof(*l));
+  pthread_t tid;
+
+  tvhtrace(LS_HTTPC, "%04X: looking up %s", shortid(hc), hc->hc_host);
+  l->hc   = hc;
+  l->host = tvh_strdup(hc->hc_host);
+  l->port = hc->hc_port;
+  l->state = LOOKUP_WAITING;
+  hc->hc_lookup = l;
+  tvh_mutex_lock(&http_lock);
+  TAILQ_INSERT_TAIL(&http_lookups, l, link);
+  if (http_lookup_threads < HTTP_LOOKUP_THREADS &&
+      tvh_thread_create(&tid, NULL, http_client_lookup_thread, NULL, "httpc-dns") == 0) {
+    pthread_detach(tid);
+    http_lookup_threads++;
+  }
+  if (http_lookup_threads == 0) {
+    l->error = EAI_AGAIN;
+    l->state = LOOKUP_DONE;
+    if (atomic_get(&http_running))
+      tvh_write(http_pipe.wr, "", 1);
+  }
+  tvh_mutex_unlock(&http_lock);
+}
+
+static void
+http_client_lookup_cancel ( http_client_t *hc )
+{
+  http_client_lookup_t *l = hc->hc_lookup;
+
+  if (l == NULL)
+    return;
+  hc->hc_lookup = NULL;
+  tvh_mutex_lock(&http_lock);
+  if (l->state == LOOKUP_RUNNING) {
+    l->hc = NULL;               /* the thread frees it */
+  } else {
+    TAILQ_REMOVE(&http_lookups, l, link);
+    http_client_lookup_free(l);
+  }
+  tvh_mutex_unlock(&http_lock);
+}
+
+/*
  * Disable
  */
 static void
@@ -170,6 +281,8 @@ http_client_shutdown ( http_client_t *hc, int force, int reconnect )
 
   tvhtrace(LS_HTTPC, "%04X: shutdown", shortid(hc));
   hc->hc_shutdown = 1;
+  hc->hc_connect = 0;
+  http_client_lookup_cancel(hc);
   if (ssl) {
     if (!ssl->shutdown) {
       SSL_shutdown(hc->hc_ssl->ssl);
@@ -180,7 +293,8 @@ http_client_shutdown ( http_client_t *hc, int force, int reconnect )
       return;
   }
   if (hc->hc_efd) {
-    tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
+    if (hc->hc_fd >= 0)
+      tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
     if (hc->hc_efd == http_poll && !reconnect) {
       tvh_mutex_lock(&http_lock);
       TAILQ_REMOVE(&http_clients, hc, hc_link);
@@ -191,7 +305,7 @@ http_client_shutdown ( http_client_t *hc, int force, int reconnect )
     }
   }
   if (hc->hc_fd >= 0) {
-    if (hc->hc_conn_closed) {
+    if (hc->hc_conn_closed && !hc->hc_in_send) {
       http_client_get(hc);
       tvh_mutex_unlock(&hc->hc_mutex);
       hc->hc_conn_closed(hc, -hc->hc_result);
@@ -230,14 +344,26 @@ http_client_poll_dir ( http_client_t *hc, int in, int out )
 void
 http_client_unpause( http_client_t *hc )
 {
+  tvh_mutex_lock(&hc->hc_mutex);
   if (hc->hc_pause) {
     int pevents_pause = hc->hc_pevents_pause;
     tvhtrace(LS_HTTPC, "%04X: resuming input", shortid(hc));
     hc->hc_pause = 0;
     hc->hc_pevents_pause = 0;
-    http_client_poll_dir(hc, pevents_pause & TVHPOLL_IN,
-            pevents_pause & TVHPOLL_OUT);
+    /* The rest of the response may be waiting in the TLS buffers already, where
+     * poll does not see it. A socket is nearly always ready for output, so
+     * waiting for that makes the HTTP thread read the buffers at once. */
+    if (hc->hc_fd >= 0)
+      http_client_poll_dir(hc, 1, hc->hc_ssl != NULL || (pevents_pause & TVHPOLL_OUT));
   }
+  tvh_mutex_unlock(&hc->hc_mutex);
+}
+
+/* The part of the TLS data that did not fit into the socket */
+static inline int
+http_client_ssl_unsent ( http_client_t *hc )
+{
+  return hc->hc_ssl != NULL && hc->hc_ssl->wbio_pos > 0;
 }
 
 static void
@@ -246,6 +372,10 @@ http_client_direction ( http_client_t *hc, int sending )
   hc->hc_sending = sending;
   if (hc->hc_ssl == NULL)
     http_client_poll_dir(hc, 1, sending);
+  else if (!sending)
+    /* The TLS routines only ask for an event when they have to wait. If the
+     * server was quick enough, they have not asked for the response yet. */
+    http_client_poll_dir(hc, 1, http_client_ssl_unsent(hc));
 }
 
 /*
@@ -271,10 +401,17 @@ http_client_cmd_destroy( http_client_t *hc, http_client_wcmd_t *cmd )
 static int
 http_client_flush( http_client_t *hc, int result )
 {
+  http_client_wcmd_t *wcmd;
+
   hc->hc_result       = result;
   tvhtrace(LS_HTTPC, "%04X: client flush %i", shortid(hc), result);
-  if (result < 0)
-    http_client_shutdown(hc, 0, 0);
+  if (result < 0) {
+    /* The connection is broken. Do not wait for the other side to finish the
+     * TLS session, and drop the queued commands. */
+    http_client_shutdown(hc, 1, 0);
+    while ((wcmd = TAILQ_FIRST(&hc->hc_wqueue)) != NULL)
+      http_client_cmd_destroy(hc, wcmd);
+  }
   hc->hc_in_data      = 0;
   hc->hc_in_rtp_data  = 0;
   hc->hc_hsize        = 0;
@@ -343,7 +480,7 @@ http_client_ssl_read_update( http_client_t *hc )
   }
   if (r < 0) {
     if (ERRNO_AGAIN(errno)) {
-      http_client_poll_dir(hc, 1, 0);
+      http_client_poll_dir(hc, 1, http_client_ssl_unsent(hc));
       errno = EAGAIN;
       return r;
     }
@@ -356,7 +493,7 @@ http_client_ssl_read_update( http_client_t *hc )
       ssl->rbio_buf = tvh_realloc(ssl->rbio_buf, ssl->rbio_pos + len);
       ssl->rbio_size += len;
     }
-    memcpy(ssl->rbio_buf + ssl->rbio_pos, rbuf + (len - r), len);
+    memcpy(ssl->rbio_buf + ssl->rbio_pos, rbuf + (r - len), len);
     ssl->rbio_pos += len;
   }
   return 0;
@@ -395,7 +532,7 @@ http_client_ssl_write_update( http_client_t *hc )
         ssl->wbio_buf = tvh_realloc(ssl->wbio_buf, ssl->wbio_pos + len);
         ssl->wbio_size += len;
       }
-      memcpy(ssl->wbio_buf + ssl->wbio_pos, rbuf + (len - r), len);
+      memcpy(ssl->wbio_buf + ssl->wbio_pos, rbuf + (r - len), len);
       ssl->wbio_pos += len;
     }
     if (r2 < 0) {
@@ -455,7 +592,8 @@ http_client_ssl_send( http_client_t *hc, const void *buf, size_t len )
 {
   struct http_client_ssl *ssl = hc->hc_ssl;
   ssize_t r, r2;
-  int e;
+  X509 *cert;
+  int e, has_cert;
 
   if (hc->hc_verify_peer < 0)
     http_client_ssl_peer_verify(hc, 1); /* default method - verify */
@@ -465,11 +603,13 @@ http_client_ssl_send( http_client_t *hc, const void *buf, size_t len )
       if (r > 0) {
         ssl->connected = 1;
         if (hc->hc_verify_peer > 0) {
-          if (SSL_get_peer_certificate(ssl->ssl) == NULL ||
-              SSL_get_verify_result(ssl->ssl) != X509_V_OK) {
+          cert = SSL_get_peer_certificate(ssl->ssl);
+          has_cert = cert != NULL;
+          X509_free(cert);
+          if (!has_cert || SSL_get_verify_result(ssl->ssl) != X509_V_OK) {
             tvherror(LS_HTTPC, "%04X: SSL peer verification failed (%s:%i)%s %li",
                    shortid(hc), hc->hc_host, hc->hc_port,
-                   SSL_get_peer_certificate(ssl->ssl) ? " X509" : "",
+                   has_cert ? " X509" : "",
                    SSL_get_verify_result(ssl->ssl));
             errno = EPERM;
             return -1;
@@ -571,6 +711,13 @@ http_client_send_partial( http_client_t *hc )
   while (wcmd != NULL) {
     hc->hc_cmd   = wcmd->wcmd;
     hc->hc_rcseq = wcmd->wcseq;
+    if (hc->hc_connect) {
+      r = http_client_open(hc);
+      if (r < 0)
+        return hc->hc_in_send ? http_client_flush(hc, r) : http_client_failed(hc, r);
+    }
+    if (hc->hc_lookup)          /* http_client_lookup_done() continues */
+      return HTTP_CON_SENDING;
     if (hc->hc_einprogress && http_client_einprogress(hc)) {
       errno = EINPROGRESS;
       r = -1;
@@ -615,7 +762,7 @@ http_client_send( http_client_t *hc, enum http_cmd cmd,
   http_arg_t *h;
   htsbuf_queue_t q;
   const char *s;
-  int empty;
+  int empty, r;
 
   if (hc->hc_shutdown) {
     if (header)
@@ -696,9 +843,30 @@ error:
 
   hc->hc_ping_time = mclk();
 
-  if (empty)
-    return http_client_send_partial(hc);
-  return HTTP_CON_SENDING;
+  if (!empty)
+    return HTTP_CON_SENDING;
+  hc->hc_in_send = 1;
+  r = http_client_send_partial(hc);
+  hc->hc_in_send = 0;
+  return r;
+}
+
+/*
+ * The connection is lost or could not be made. http_client_shutdown() tells the
+ * owner only if there is a connection to close.
+ */
+static int
+http_client_failed ( http_client_t *hc, int result )
+{
+  if (hc->hc_fd < 0 && hc->hc_conn_closed) {
+    hc->hc_result = result;
+    http_client_get(hc);
+    tvh_mutex_unlock(&hc->hc_mutex);
+    hc->hc_conn_closed(hc, -result);
+    tvh_mutex_lock(&hc->hc_mutex);
+    http_client_put(hc);
+  }
+  return http_client_flush(hc, result);
 }
 
 /* A body without Content-Length or chunked framing ends with the stream */
@@ -707,6 +875,20 @@ http_client_eof_completes( http_client_t *hc )
 {
   return !hc->hc_chunked &&
          (hc->hc_csize == 0 || hc->hc_csize == (size_t)-1);
+}
+
+/* Whether the response is a redirection that the client follows */
+int
+http_client_is_redirected( http_client_t *hc )
+{
+  return hc->hc_handle_location &&
+         (hc->hc_code == HTTP_STATUS_MOVED ||
+          hc->hc_code == HTTP_STATUS_FOUND ||
+          hc->hc_code == HTTP_STATUS_SEE_OTHER ||
+          hc->hc_code == HTTP_STATUS_NOT_MODIFIED ||
+          hc->hc_code == HTTP_STATUS_TMP_REDIR ||
+          hc->hc_code == HTTP_STATUS_PERM_REDIR) &&
+         http_arg_get(&hc->hc_args, "Location") != NULL;
 }
 
 static int
@@ -732,19 +914,13 @@ http_client_finish( http_client_t *hc )
   wcmd = TAILQ_FIRST(&hc->hc_wqueue);
   if (wcmd)
     http_client_cmd_destroy(hc, wcmd);
-  if (hc->hc_handle_location &&
-      (hc->hc_code == HTTP_STATUS_MOVED ||
-       hc->hc_code == HTTP_STATUS_FOUND ||
-       hc->hc_code == HTTP_STATUS_SEE_OTHER ||
-       hc->hc_code == HTTP_STATUS_NOT_MODIFIED)) {
-    const char *p = http_arg_get(&hc->hc_args, "Location");
-    if (p) {
-      hc->hc_location = tvh_strdup(p);
-      res = http_client_redirected(hc);
-      if (res < 0)
-        return http_client_flush(hc, res);
-      return HTTP_CON_RECEIVING;
-    }
+  if (http_client_is_redirected(hc)) {
+    free(hc->hc_location);
+    hc->hc_location = tvh_strdup(http_arg_get(&hc->hc_args, "Location"));
+    res = http_client_redirected(hc);
+    if (res < 0)
+      return http_client_failed(hc, res);
+    return HTTP_CON_RECEIVING;
   }
   if (TAILQ_FIRST(&hc->hc_wqueue) && hc->hc_code == HTTP_STATUS_OK) {
     hc->hc_code = 0;
@@ -795,6 +971,11 @@ http_client_data_copy( http_client_t *hc, char *buf, size_t len )
     if (res < 0)
       return res;
   } else {
+    if (hc->hc_data_limit && hc->hc_data_size + len > hc->hc_data_limit) {
+      tvherror(LS_HTTPC, "%04X: more than %zu bytes from %s, giving up",
+               shortid(hc), hc->hc_data_limit, hc->hc_host);
+      return -EOVERFLOW;
+    }
     hc->hc_data = tvh_realloc(hc->hc_data, hc->hc_data_size + len + 1);
     memcpy(hc->hc_data + hc->hc_data_size, buf, len);
     hc->hc_data_size += len;
@@ -975,17 +1156,14 @@ http_client_run0( http_client_t *hc )
   size_t len;
 
   if (hc->hc_shutdown) {
-    if (hc->hc_ssl && hc->hc_ssl->shutdown) {
+    if (hc->hc_ssl && hc->hc_ssl->shutdown && hc->hc_fd >= 0) {
       r = http_client_ssl_shutdown(hc);
-      if (r < 0) {
-        if (errno != EIO) {
-          if (ERRNO_AGAIN(errno))
-            return HTTP_CON_SENDING;
-          return r;
-        }
-      }
-      if (r == 0)
+      if (r == 0 || (r < 0 && ERRNO_AGAIN(errno)))
         return HTTP_CON_SENDING;
+      /* The other side is gone. Do not wait any longer: poll would report the
+       * end of the connection over and over again. */
+      if (r < 0)
+        http_client_shutdown(hc, 1, 0);
     }
     return hc->hc_result ? hc->hc_result : HTTP_CON_DONE;
   }
@@ -1048,10 +1226,6 @@ retry:
     if (res > 0) {
       tvhtrace(LS_HTTPC, "%04X: data complete, finishing", shortid(hc));
       return http_client_finish(hc);
-    }
-    if (hc->hc_data_limit && r + hc->hc_rsize >= hc->hc_data_limit) {
-      tvhtrace(LS_HTTPC, "%04X: data overflow", shortid(hc));
-      return http_client_flush(hc, -EOVERFLOW);
     }
     goto retry;
   }
@@ -1450,6 +1624,107 @@ http_client_ssl_peer_verify( http_client_t *hc, int verify )
 }
 
 /*
+ * Run the calls scheduled with http_client_call_later() that are due. Returns
+ * the time until the next one in ms, or -1 if there is none.
+ */
+static int
+http_client_run_later ( void )
+{
+  void (*cb)(http_client_t *hc);
+  http_client_t *hc;
+  int64_t now, next;
+
+  tvh_mutex_lock(&http_lock);
+again:
+  now = getmonoclock();
+  next = INT64_MAX;
+  TAILQ_FOREACH(hc, &http_later, hc_later_link) {
+    if (hc->hc_shutdown_wait)
+      continue;                 /* http_client_close() removes it */
+    if (hc->hc_later_time > now) {
+      next = MIN(next, hc->hc_later_time - now);
+      continue;
+    }
+    cb = hc->hc_later;
+    hc->hc_later = NULL;
+    TAILQ_REMOVE(&http_later, hc, hc_later_link);
+    hc->hc_running = 1;
+    tvh_mutex_unlock(&http_lock);
+    cb(hc);
+    tvh_mutex_lock(&http_lock);
+    hc->hc_running = 0;
+    if (hc->hc_shutdown_wait)
+      tvh_cond_signal(&http_cond, 1);
+    goto again;
+  }
+  tvh_mutex_unlock(&http_lock);
+  return next == INT64_MAX ? -1 : mono2ms(next + ms2mono(1) - 1);
+}
+
+/*
+ * The lookup of the host name has finished: connect and send the commands that
+ * have been waiting for this.
+ */
+static void
+http_client_lookup_done ( http_client_t *hc )
+{
+  http_client_lookup_t *l;
+  struct addrinfo *ai;
+  char errbuf[256];
+  int done;
+
+  tvh_mutex_lock(&hc->hc_mutex);
+  l = hc->hc_lookup;
+  tvh_mutex_lock(&http_lock);
+  done = l != NULL && l->state == LOOKUP_DONE;
+  tvh_mutex_unlock(&http_lock);
+  if (done) {
+    ai = l->ai;
+    l->ai = NULL;
+    if (ai) {
+      hc->hc_fd = tcp_connect_to(ai, hc->hc_host, hc->hc_bindaddr, errbuf, sizeof(errbuf), -1);
+      freeaddrinfo(ai);
+    } else {
+      strlcpy(errbuf, gai_strerror(l->error), sizeof(errbuf));
+    }
+    http_client_lookup_cancel(hc);
+    if (hc->hc_fd >= 0) {
+      tvhtrace(LS_HTTPC, "%04X: Connected to %s:%i", shortid(hc), hc->hc_host, hc->hc_port);
+      http_client_send_partial(hc);
+    } else {
+      tvherror(LS_HTTPC, "%04X: Unable to connect to %s:%i - %s",
+               shortid(hc), hc->hc_host, hc->hc_port, errbuf);
+      http_client_failed(hc, -EHOSTUNREACH);
+    }
+  }
+  tvh_mutex_unlock(&hc->hc_mutex);
+}
+
+static void
+http_client_run_lookups ( void )
+{
+  http_client_lookup_t *l;
+  http_client_t *hc;
+
+  tvh_mutex_lock(&http_lock);
+again:
+  TAILQ_FOREACH(l, &http_lookups, link) {
+    hc = l->hc;
+    if (l->state != LOOKUP_DONE || hc->hc_shutdown_wait)
+      continue;                 /* http_client_close() removes it */
+    hc->hc_running = 1;
+    tvh_mutex_unlock(&http_lock);
+    http_client_lookup_done(hc);
+    tvh_mutex_lock(&http_lock);
+    hc->hc_running = 0;
+    if (hc->hc_shutdown_wait)
+      tvh_cond_signal(&http_cond, 1);
+    goto again;
+  }
+  tvh_mutex_unlock(&http_lock);
+}
+
+/*
  * Data thread
  */
 static void *
@@ -1461,16 +1736,16 @@ http_client_thread ( void *p )
   char c;
 
   while (atomic_get(&http_running)) {
-    n = tvhpoll_wait(http_poll, &ev, 1, -1);
+    http_client_run_lookups();
+    n = tvhpoll_wait(http_poll, &ev, 1, http_client_run_later());
     if (n < 0) {
       if (atomic_get(&http_running) && !ERRNO_AGAIN(errno))
         tvherror(LS_HTTPC, "tvhpoll_wait() error");
     } else if (n > 0) {
       if (&http_pipe == ev.ptr) {
-        if (read(http_pipe.rd, &c, 1) == 1) {
-          /* end-of-task */
+        /* a lookup has finished or tvheadend stops */
+        if (read(http_pipe.rd, &c, 1) < 0 && !ERRNO_AGAIN(errno))
           break;
-        }
         continue;
       }
       tvh_mutex_lock(&http_lock);
@@ -1518,7 +1793,40 @@ http_client_ssl_free( http_client_t *hc )
 }
 
 /*
- * Setup a connection (async)
+ * Connect to the server. A registered client only starts the lookup of the host
+ * name here, unless the server is given by its address.
+ */
+static int
+http_client_open ( http_client_t *hc )
+{
+  const int async = hc->hc_efd != NULL && hc->hc_efd == http_poll;
+  struct addrinfo *ai;
+  char errbuf[256];
+
+  hc->hc_connect = 0;
+  hc->hc_pevents = 0;
+  hc->hc_einprogress = 1;
+  if (async && tcp_resolve(hc->hc_host, hc->hc_port, 1, &ai)) {
+    http_client_lookup_start(hc);
+    return 0;
+  }
+  if (async) {
+    hc->hc_fd = tcp_connect_to(ai, hc->hc_host, hc->hc_bindaddr, errbuf, sizeof(errbuf), -1);
+    freeaddrinfo(ai);
+  } else {
+    hc->hc_fd = tcp_connect(hc->hc_host, hc->hc_port, hc->hc_bindaddr, errbuf, sizeof(errbuf), -1);
+  }
+  if (hc->hc_fd < 0) {
+    tvherror(LS_HTTPC, "%04X: Unable to connect to %s:%i - %s",
+             shortid(hc), hc->hc_host, hc->hc_port, errbuf);
+    return -EINVAL;
+  }
+  tvhtrace(LS_HTTPC, "%04X: Connected to %s:%i", shortid(hc), hc->hc_host, hc->hc_port);
+  return 0;
+}
+
+/*
+ * Set up a connection (async). It is opened with the next command.
  */
 static int
 http_client_reconnect
@@ -1526,7 +1834,6 @@ http_client_reconnect
     const char *host, int port )
 {
   struct http_client_ssl *ssl;
-  char errbuf[256];
 #if OPENSSL_VERSION_NUMBER >= 0x10002000L
   X509_VERIFY_PARAM *param;
 #endif
@@ -1537,22 +1844,14 @@ http_client_reconnect
   hc->hc_host = NULL;
 
   if (scheme == NULL || host == NULL)
-    goto errnval;
+    return -EINVAL;
 
-  port           = http_port(hc, scheme, port);
-  hc->hc_fd      = tcp_connect(host, port, hc->hc_bindaddr, errbuf, sizeof(errbuf), -1);
-  if (hc->hc_fd < 0) {
-    tvherror(LS_HTTPC, "%04X: Unable to connect to %s:%i - %s", shortid(hc), host, port, errbuf);
-    goto errnval;
-  }
-  hc->hc_pevents = 0;
   hc->hc_version = ver;
   hc->hc_redirv  = ver;
-  hc->hc_port    = port;
+  hc->hc_port    = http_port(hc, scheme, port);
   hc->hc_scheme  = tvh_strdup(scheme);
   hc->hc_host    = tvh_strdup(host);
-  hc->hc_einprogress = 1;
-  tvhtrace(LS_HTTPC, "%04X: Connected to %s:%i", shortid(hc), host, port);
+  hc->hc_connect = 1;
   http_client_ssl_free(hc);
   if (strcasecmp(scheme, "https") == 0 || strcasecmp(scheme, "rtsps") == 0) {
     ssl = tvh_calloc(1, sizeof(*ssl));
@@ -1564,7 +1863,7 @@ http_client_reconnect
 #endif
     if (ssl->ctx == NULL) {
       tvherror(LS_HTTPC, "%04X: Unable to get SSL_CTX", shortid(hc));
-      goto err1;
+      goto err;
     }
     /* do not use SSLv2 */
     SSL_CTX_set_options(ssl->ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_COMPRESSION);
@@ -1576,19 +1875,21 @@ http_client_reconnect
     /* adjust cipher list */
     if (SSL_CTX_set_cipher_list(ssl->ctx, "HIGH:MEDIUM") != 1) {
       tvherror(LS_HTTPC, "%04X: Unable to adjust SSL cipher list", shortid(hc));
-      goto err2;
+      goto err;
     }
     ssl->rbio  = BIO_new(BIO_s_mem());
     ssl->wbio  = BIO_new(BIO_s_mem());
     ssl->ssl   = SSL_new(ssl->ctx);
     if (ssl->ssl == NULL || ssl->rbio == NULL || ssl->wbio == NULL) {
       tvherror(LS_HTTPC, "%04X: Unable to get SSL handle", shortid(hc));
-      goto err3;
+      BIO_free(ssl->rbio);
+      BIO_free(ssl->wbio);
+      goto err;
     }
     SSL_set_bio(ssl->ssl, ssl->rbio, ssl->wbio);
     if (!SSL_set_tlsext_host_name(ssl->ssl, host)) {
       tvherror(LS_HTTPC, "%04X: Unable to set SSL hostname", shortid(hc));
-      goto err4;
+      goto err;
     }
 #if OPENSSL_VERSION_NUMBER >= 0x10002000L
     /* checked against the certificate when peer verification is on */
@@ -1596,33 +1897,20 @@ http_client_reconnect
     if (!X509_VERIFY_PARAM_set1_ip_asc(param, host) &&
         !X509_VERIFY_PARAM_set1_host(param, host, 0)) {
       tvherror(LS_HTTPC, "%04X: Unable to set SSL host for verification", shortid(hc));
-      goto err4;
+      goto err;
     }
 #endif
   }
 
   return 0;
 
-err4:
-  SSL_free(ssl->ssl);
-  ssl->ssl = NULL;
-err3:
-  BIO_free(ssl->rbio);
-  BIO_free(ssl->wbio);
-  ssl->rbio = ssl->wbio = NULL;
-err2:
-  SSL_CTX_free(ssl->ctx);
-  ssl->ctx = NULL;
-err1:
-  close(hc->hc_fd);
-  hc->hc_fd = -1;
-  free(ssl);
-errnval:
+err:
+  http_client_ssl_free(hc);
   return -EINVAL;
 }
 
 http_client_t *
-http_client_connect 
+http_client_create
   ( void *aux, http_ver_t ver, const char *scheme,
     const char *host, int port, const char *bindaddr )
 {
@@ -1632,6 +1920,7 @@ http_client_connect
 
   hc             = tvh_calloc(1, sizeof(http_client_t));
   tvh_mutex_init(&hc->hc_mutex, NULL);
+  hc->hc_fd      = -1;
   hc->hc_id      = atomic_add(&tally, 1);
   hc->hc_aux     = aux;
   hc->hc_io_size = 2048;
@@ -1648,10 +1937,30 @@ http_client_connect
   r = http_client_reconnect(hc, ver, scheme, host, port);
   tvh_mutex_unlock(&hc->hc_mutex);
   if (r < 0) {
-    free(hc);
+    http_client_close(hc);
     return NULL;
   }
 
+  return hc;
+}
+
+http_client_t *
+http_client_connect 
+  ( void *aux, http_ver_t ver, const char *scheme,
+    const char *host, int port, const char *bindaddr )
+{
+  http_client_t *hc = http_client_create(aux, ver, scheme, host, port, bindaddr);
+  int r;
+
+  if (hc == NULL)
+    return NULL;
+  tvh_mutex_lock(&hc->hc_mutex);
+  r = http_client_open(hc);
+  tvh_mutex_unlock(&hc->hc_mutex);
+  if (r < 0) {
+    http_client_close(hc);
+    return NULL;
+  }
   return hc;
 }
 
@@ -1674,6 +1983,46 @@ http_client_register( http_client_t *hc )
 }
 
 /*
+ * Schedule a call from the HTTP thread after the given time in ms. It is made
+ * even if the connection has been closed by then. Use this only from a client
+ * callback: the thread checks the scheduled calls before it waits again, but it
+ * is not woken up for a new one.
+ */
+void
+http_client_call_later ( http_client_t *hc, int ms, void (*cb)(http_client_t *hc) )
+{
+  tvh_mutex_lock(&http_lock);
+  if (hc->hc_later == NULL)
+    TAILQ_INSERT_TAIL(&http_later, hc, hc_later_link);
+  hc->hc_later = cb;
+  hc->hc_later_time = getmonoclock() + ms2mono(ms);
+  tvh_mutex_unlock(&http_lock);
+}
+
+/*
+ * Lock a mutex from within a callback
+ *
+ * A thread that closes the client waits for the callback to finish, and it may
+ * be holding this very mutex (usually global_lock). Returns zero with the mutex
+ * locked, or -1 if the client is being closed.
+ */
+int
+http_client_callback_lock ( http_client_t *hc, tvh_mutex_t *mutex )
+{
+  int closing;
+
+  while (tvh_mutex_trylock(mutex)) {
+    tvh_mutex_lock(&http_lock);
+    closing = hc->hc_shutdown_wait;
+    tvh_mutex_unlock(&http_lock);
+    if (closing)
+      return -1;
+    tvh_safe_usleep(1000);
+  }
+  return 0;
+}
+
+/*
  * Cancel
  *
  * This function is not allowed to be called inside the callbacks for
@@ -1687,18 +2036,25 @@ http_client_close ( http_client_t *hc )
   if (hc == NULL)
     return;
 
-  if (hc->hc_efd == http_poll) { /* http_client_thread */
-    tvh_mutex_lock(&http_lock);
-    hc->hc_shutdown_wait = 1;
-    while (hc->hc_running)
-      tvh_cond_wait(&http_cond, &http_lock);
-    if (hc->hc_efd) {
-      tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
-      TAILQ_REMOVE(&http_clients, hc, hc_link);
-      hc->hc_efd = NULL;
-    }
-    tvh_mutex_unlock(&http_lock);
+  /* The HTTP thread may still be running a callback of a client that is no
+   * longer in its list: a finished connection is removed before the callback
+   * is called. */
+  tvh_mutex_lock(&http_lock);
+  hc->hc_shutdown_wait = 1;
+  while (hc->hc_running)
+    tvh_cond_wait(&http_cond, &http_lock);
+  if (hc->hc_later != NULL) {
+    TAILQ_REMOVE(&http_later, hc, hc_later_link);
+    hc->hc_later = NULL;
   }
+  /* Both are NULL after http_client_done(). */
+  if (hc->hc_efd != NULL && hc->hc_efd == http_poll) {
+    if (hc->hc_fd >= 0)
+      tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
+    TAILQ_REMOVE(&http_clients, hc, hc_link);
+    hc->hc_efd = NULL;
+  }
+  tvh_mutex_unlock(&http_lock);
   tvh_mutex_lock(&hc->hc_mutex);
   while (http_client_busy(hc)) {
     tvh_mutex_unlock(&hc->hc_mutex);
@@ -1744,6 +2100,8 @@ http_client_init ( void )
   tvh_mutex_init(&http_lock, NULL);
   tvh_cond_init(&http_cond, 1);
   TAILQ_INIT(&http_clients);
+  TAILQ_INIT(&http_later);
+  TAILQ_INIT(&http_lookups);
 
   /* Setup pipe */
   tvh_pipe(O_NONBLOCK, &http_pipe);
@@ -1768,8 +2126,8 @@ http_client_done ( void )
   atomic_set(&http_running, 0);
   tvh_write(http_pipe.wr, "", 1);
   pthread_join(http_client_tid, NULL);
-  tvh_pipe_close(&http_pipe);
   tvh_mutex_lock(&http_lock);
+  tvh_pipe_close(&http_pipe);     /* the lookups use it with this lock held */
   TAILQ_FOREACH(hc, &http_clients, hc_link)
     if (hc->hc_efd == http_poll)
       hc->hc_efd = NULL;

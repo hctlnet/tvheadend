@@ -1058,8 +1058,8 @@ satip_discovery_http_closed(http_client_t *hc, int errn)
 
   uuid = NULL;
   n = http_tokenize((char *)udn, argv, ARRAY_SIZE(argv), ':');
-  for (i = 0; i < n+1; i++)
-    if (argv[i] && strcmp(argv[i], "uuid") == 0) {
+  for (i = 0; i < n-1; i++)
+    if (strcmp(argv[i], "uuid") == 0) {
       uuid = argv[++i];
       break;
     }
@@ -1101,10 +1101,15 @@ satip_discovery_http_closed(http_client_t *hc, int errn)
   info.tunercfg = tvh_strdup(tunercfg);
   htsmsg_destroy(xml);
   xml = NULL;
-  tvh_mutex_lock(&global_lock);
-  if (!satip_device_find(info.uuid))
-    satip_device_create(&info);
-  tvh_mutex_unlock(&global_lock);
+  /* This fails if the timer (satip_discovery_timerq_cb()) is closing the client
+   * with the lock held, because the device never finished its answer. */
+  if (http_client_callback_lock(hc, &global_lock) == 0) {
+    if (!satip_device_find(info.uuid))
+      satip_device_create(&info);
+    tvh_mutex_unlock(&global_lock);
+  } else {
+    tvherror(LS_SATIP, "Cannot get %s: the device did not finish sending its description in time", d->location);
+  }
   free(info.myaddr);
   free(info.location);
   free(info.server);
@@ -1144,13 +1149,14 @@ satip_discovery_timerq_cb(void *aux)
       continue;
     }
 
-    d->http_client = http_client_connect(d, HTTP_VERSION_1_1, d->url.scheme,
-                                         d->url.host, d->url.port, NULL);
+    d->http_client = http_client_create(d, HTTP_VERSION_1_1, d->url.scheme,
+                                        d->url.host, d->url.port, NULL);
     if (d->http_client == NULL)
       satip_discovery_destroy(d, 1);
     else {
       d->http_start = mclk();
       d->http_client->hc_conn_closed = satip_discovery_http_closed;
+      d->http_client->hc_data_limit = 256*1024;
       http_client_register(d->http_client);
       r = http_client_simple(d->http_client, &d->url);
       if (r < 0)

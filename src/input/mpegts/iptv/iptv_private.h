@@ -68,6 +68,14 @@ int  iptv_input_pause_check ( iptv_mux_t *im );
 void iptv_input_recv_flush ( iptv_mux_t *im );
 void iptv_input_pause_handler ( iptv_input_t *mi, iptv_mux_t *im, int pause );
 
+/* Whether the mux is still running on this input. The pointer may be stale. The
+ * caller holds iptv_lock. */
+int  iptv_input_is_running ( iptv_input_t *mi, const iptv_mux_t *im );
+
+/* The source turned out to be unreachable after the start of the mux. The caller
+ * holds global_lock. */
+void iptv_input_tune_failed ( iptv_mux_t *im );
+
 struct iptv_network
 {
   mpegts_network_t;
@@ -178,8 +186,10 @@ struct iptv_mux
 
   uint32_t              mm_iptv_buffer_limit;
 
+  LIST_ENTRY(iptv_mux)  im_running_link; /* protected by iptv_lock */
   iptv_handler_t       *im_handler;
   mtimer_t              im_pause_timer;
+  mtimer_t              im_failed_timer;
 
   int64_t               im_pcr;
   int64_t               im_pcr_start;

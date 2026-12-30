@@ -105,12 +105,18 @@ iptv_libav_thread(void *aux)
   if (buf == NULL)
     goto fail;
 
+  /* The connection copies the callback when it is opened, so it has to be set
+   * before that. Without it, a source that sends nothing would block this
+   * thread forever. */
+  la->ictx = avformat_alloc_context();
+  if (la->ictx == NULL)
+    goto fail;
+  la->ictx->interrupt_callback.callback = iptv_libav_interrupt_callback;
+  la->ictx->interrupt_callback.opaque = la;
   if ((ret = avformat_open_input(&la->ictx, la->url, 0, 0)) < 0) {
     tvherror(LS_IPTV, "libav: Could not open input '%s': %s", la->url, av_err2str(ret));
     goto fail;
   }
-  la->ictx->interrupt_callback.callback = iptv_libav_interrupt_callback;
-  la->ictx->interrupt_callback.opaque = la;
   if ((ret = avformat_find_stream_info(la->ictx, 0)) < 0) {
     tvherror(LS_IPTV, "libav: Unable to find stream info for input '%s': %s", la->url, av_err2str(ret));
     goto fail;
