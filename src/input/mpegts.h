@@ -283,8 +283,6 @@ struct mpegts_table
 
   struct mpegts_table_mux_cb *mt_mux_cb;
 
-  mpegts_service_t *mt_service;
-
   tprofile_t mt_profile;
   
   void (*mt_destroy) (mpegts_table_t *mt); // Allow customisable destroy hook

@@ -209,7 +209,9 @@ int sort_nanos(uint8_t *dest, const uint8_t *src, int len)
     int j, n;
     n = 0x100;
     for (j = 0; j < len;) {
-      int l = src[j + 1] + 2;
+      int l = j + 1 < len ? src[j + 1] + 2 : 2;
+      if (j + l > len)
+        return -1;
       if (src[j] == c) {
         if (w + l > len)
           return -1;
@@ -279,6 +281,10 @@ emm_viaccess
       EP_VIACCESS(ep, idx).shared_mux = mux;
     }
   } else if (data[0] == 0x8e) {
+    /* header with the address (7 bytes) and signature (8 bytes) */
+    if (len < 7 + 8)
+      return;
+
     /* Match SA and provider in shared */
     PROVIDERS_FOREACH(ra, i, ep) {
       if (memcmp(&data[3], &ep->sa[4], 3)) continue;

@@ -319,15 +319,22 @@ cccam_set_sa(uint8_t *dst, uint8_t *src)
  * Handle reply to card data request
  */
 static int
-cccam_decode_card_data_reply(cccam_t *cccam, uint8_t *msg)
+cccam_decode_card_data_reply(cccam_t *cccam, uint8_t *msg, int len)
 {
   cc_card_data_t *pcard;
+  /* the numbers of assigned and rejected SIDs may precede the providers */
+  const int offset = msg[1] == MSG_NEW_CARD_SIDINFO ? 27 : 25;
   int i;
   unsigned int nprov;
   uint8_t **pid, **psa, *saa, *msg2, ua[8];
 
   /* nr of providers */
-  nprov = msg[24];
+  nprov = len >= offset ? msg[24] : 0;
+  if (len < offset || len < offset + nprov * 7) {
+    tvhinfo(cccam->cc_subsys, "%s: Invalid card data (length %d)",
+            cccam->cc_name, len);
+    return -EINVAL;
+  }
 
   pid = nprov ? alloca(nprov * sizeof(uint8_t *)) : NULL;
   psa = nprov ? alloca(nprov * sizeof(uint8_t *)) : NULL;
@@ -336,7 +343,7 @@ cccam_decode_card_data_reply(cccam_t *cccam, uint8_t *msg)
   if (pid == NULL || psa == NULL || saa == NULL)
     return -ENOMEM;
 
-  msg2 = msg + 25;
+  msg2 = msg + offset;
   memset(saa, 0, nprov * 8);
   for (i = 0; i < nprov; i++) {
     pid[i] = msg2;
@@ -367,7 +374,7 @@ cccam_handle_keys(cccam_t *cccam, cc_service_t *ct, cc_ecm_section_t *es,
 {
   uint8_t *dcw_even, *dcw_odd, _dcw[16];
 
-  if (buf[1] == MSG_ECM_REQUEST) {
+  if (buf[1] == MSG_ECM_REQUEST && len >= 20) {
     if (!cccam->cccam_extended) {
       cccam_decrypt_cw(cccam->cccam_nodeid, es->es_card_id, buf + 4);
       memcpy(_dcw, buf + 4, 16);
@@ -434,7 +441,7 @@ cccam_running_reply(cccam_t *cccam, uint8_t *buf, int len)
     case MSG_NEW_CARD_SIDINFO:
     case MSG_NEW_CARD:
       tvhtrace(cccam->cc_subsys, "%s: add card message received", cccam->cc_name);
-      cccam_decode_card_data_reply(cccam, buf);
+      cccam_decode_card_data_reply(cccam, buf, len);
       break;
     case MSG_CARD_REMOVED:
       if (len >= 8) {
@@ -479,7 +486,7 @@ req:
     case MSG_SRV_DATA:
       if (len == 0x4c) {
         tvhinfo(cccam->cc_subsys,
-                "%s: CCcam server version %s nodeid=%02x%02x%02x%02x%02x%02x%02x%02x",
+                "%s: CCcam server version %.32s nodeid=%02x%02x%02x%02x%02x%02x%02x%02x",
                 cccam->cc_name, buf + 12,
                 buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11]);
         if (cccam_oscam_nodeid_check(cccam, buf + 4))

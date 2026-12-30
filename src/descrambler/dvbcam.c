@@ -132,17 +132,11 @@ dvbcam_unregister_ddci(dvbcam_active_cam_t *ac, dvbcam_active_service_t *as)
     return;
   lddci = as->lddci;
   if (lddci) {
-    th_descrambler_t *td = (th_descrambler_t *)as;
-    service_t *t = td->td_service;
-    th_descrambler_runtime_t *dr = t->s_descramble;
-
-    /* unassign the service from the DD CI CAM */
+    /* Unassign the service from the DD CI CAM. We do not hold the lock of its
+     * streams here, so dvbcam_descramble_ddci() resets the pointers of the
+     * service when it notices this in the input thread. */
     as->lddci = NULL;
-    linuxdvb_ddci_unassign(lddci, t);
-    if (dr) {
-      dr->dr_descrambler = NULL;
-      dr->dr_descramble = NULL;
-    }
+    linuxdvb_ddci_unassign(lddci, ((th_descrambler_t *)as)->td_service);
   }
 }
 
@@ -383,7 +377,7 @@ dvbcam_service_destroy(th_descrambler_t *td)
 #endif
 
   LIST_REMOVE(as, dvbcam_link);
-  LIST_REMOVE(td, td_service_link);
+  LIST_SAFE_REMOVE(td, td_service_link);
   TAILQ_REMOVE(&dvbcam_active_services, as, global_link);
   TAILQ_FOREACH(ac, &dvbcam_active_cams, global_link) {
     if (as->ac == ac) {
@@ -408,8 +402,15 @@ dvbcam_descramble_ddci(service_t *t, elementary_stream_t *st, const uint8_t *tsb
   th_descrambler_runtime_t  *dr = ((mpegts_service_t *)t)->s_descramble;
   dvbcam_active_service_t   *as = (dvbcam_active_service_t *)dr->dr_descrambler;
 
-  if (as->ac != NULL)
-    linuxdvb_ddci_put(as->ac->ca->lca_transport->lddci, t, tsb, len);
+  tvh_mutex_lock(&dvbcam_mutex);
+  if (as->lddci) {
+    linuxdvb_ddci_put(as->lddci, t, tsb, len);
+  } else {
+    /* The CAM has been unregistered */
+    dr->dr_descrambler = NULL;
+    dr->dr_descramble = NULL;
+  }
+  tvh_mutex_unlock(&dvbcam_mutex);
 
   return 1;
 }
@@ -655,6 +656,11 @@ end:
 static void
 dvbcam_free(caclient_t *cac)
 {
+  dvbcam_t *dc = (dvbcam_t *)cac;
+  dvbcam_active_service_t *as;
+
+  while ((as = LIST_FIRST(&dc->services)) != NULL)
+    descrambler_remove((th_descrambler_t *)as);
 }
 
 /*
@@ -695,7 +701,7 @@ dvbcam_cat_update(caclient_t *cac, mpegts_mux_t *mux, const uint8_t *data, int l
 {
 #if ENABLE_DDCI
   __cat_update_t services[32], *sp;
-  int i, services_count;
+  int i, j, services_count;
   dvbcam_active_service_t *as;
   mpegts_apids_t pids;
   mpegts_input_t *mi;
@@ -742,11 +748,11 @@ dvbcam_cat_update(caclient_t *cac, mpegts_mux_t *mux, const uint8_t *data, int l
       for (i = 0; i < services_count; i++) {
         sp = &services[i];
         tvh_mutex_lock(&sp->service->s_stream_mutex);
-        for (i = 0; i < sp->to_open.count; i++)
-          mpegts_input_open_pid(mi, mux, sp->to_open.pids[i].pid, MPS_SERVICE,
+        for (j = 0; j < sp->to_open.count; j++)
+          mpegts_input_open_pid(mi, mux, sp->to_open.pids[j].pid, MPS_SERVICE,
                                MPS_WEIGHT_CAT, sp->service, 0);
-        for (i = 0; i < sp->to_close.count; i++)
-          mpegts_input_close_pid(mi, mux, sp->to_close.pids[i].pid, MPS_SERVICE,
+        for (j = 0; j < sp->to_close.count; j++)
+          mpegts_input_close_pid(mi, mux, sp->to_close.pids[j].pid, MPS_SERVICE,
                                  sp->service);
         tvh_mutex_unlock(&sp->service->s_stream_mutex);
         mpegts_pid_done(&sp->to_open);

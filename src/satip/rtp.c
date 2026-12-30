@@ -87,7 +87,7 @@ typedef struct satip_rtp_session {
   void *no_data_opaque;
 } satip_rtp_session_t;
 
-static tvh_mutex_t satip_rtp_lock;
+static tvh_mutex_t satip_rtp_lock = TVH_THREAD_MUTEX_INITIALIZER;
 static pthread_t satip_rtcp_tid;
 static int satip_rtcp_run;
 static TAILQ_HEAD(, satip_rtp_session) satip_rtp_sessions;
@@ -392,8 +392,12 @@ found:
       TAILQ_FOREACH(tbl, &rtp->pmt_tables, link)
         if (tbl->pid == pid) {
           dvb_table_parse(&tbl->tbl, "-", data, 188, 1, 0, satip_rtp_pmt_cb);
-          if (rtp->table_data.sb_ptr) {
-            r = satip_rtp_append_tcp_data(rtp, rtp->table_data.sb_data, rtp->table_data.sb_ptr);
+          if (rtp->table_data.sb_ptr > 0) {
+            for (i = r = 0; i < rtp->table_data.sb_ptr; i += 188) {
+              r = satip_rtp_append_tcp_data(rtp, rtp->table_data.sb_data + i, 188);
+              if (r)
+                break;
+            }
             sbuf_reset(&rtp->table_data, 10*188);
             if (r)
               return -1;
@@ -1032,11 +1036,10 @@ end:
  */
 void satip_rtp_init(int boot)
 {
-  TAILQ_INIT(&satip_rtp_sessions);
-  tvh_mutex_init(&satip_rtp_lock, NULL);
-
-  if (boot)
+  if (boot) {
+    TAILQ_INIT(&satip_rtp_sessions);
     atomic_set(&satip_rtcp_run, 0);
+  }
 
   if (!boot && !atomic_get(&satip_rtcp_run)) {
     atomic_set(&satip_rtcp_run, 1);

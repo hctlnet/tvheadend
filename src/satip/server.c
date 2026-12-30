@@ -1054,9 +1054,11 @@ static void satip_server_save(void)
         satip_server_register();
     } else {
       tvh_mutex_unlock(&global_lock);
+      tvh_mutex_lock(&satip_server_reinit);
       tvhinfo(LS_SATIPS, "SAT>IP Server shutdown");
       satip_server_rtsp_done();
       satips_upnp_send_byebye();
+      tvh_mutex_unlock(&satip_server_reinit);
       tvh_mutex_lock(&global_lock);
       satip_server_registered = 0;
     }

@@ -290,7 +290,7 @@ esfilter_class_type_set_(void *o, const void *v, esfilter_class_t cls)
   HTSMSG_FOREACH(f, types) {
     if (!htsmsg_field_get_u32(f, &u32)) {
       given++;
-      if (SCT_MASK(u32) & vmask)
+      if (u32 <= SCT_LAST && (SCT_MASK(u32) & vmask))
         mask |= SCT_MASK(u32);
     } else {
       return 0;

@@ -976,7 +976,7 @@ satip_frontend_decode_rtcp( satip_frontend_t *lfe, const char *name,
 {
   const satip_device_t *device = lfe->sf_device;
   signal_state_t status;
-  uint16_t l, sl;
+  uint32_t l, sl;
   char *s;
   char *argv[4];
   int n;
@@ -1025,16 +1025,20 @@ satip_frontend_decode_rtcp( satip_frontend_t *lfe, const char *name,
     if ((rtcp[0] & 0xc0) != 0x80)	        /* protocol version: v2 */
       goto fail;
     l = (((rtcp[2] << 8) | rtcp[3]) + 1) * 4;   /* length of payload */
+    if (l > len) {
+      /* workaround for a minisatip bug: the length is one word too large */
+      if (rtcp[1] != 204 || l - 4 != len)
+        goto fail;
+      l = len;
+    }
     if (rtcp[1]  ==  204 && l > 20 &&           /* packet type */
         rtcp[8]  == 'S'  && rtcp[9]  == 'E' &&
         rtcp[10] == 'S'  && rtcp[11] == '1') {
-      /* workaround for broken minisatip */
-      if (l > len && l - 4 != len)
-        goto fail;
       sl = (rtcp[14] << 8) | rtcp[15];
       if (sl > 0 && l - 16 >= sl) {
-        rtcp[sl + 16] = '\0';
-        s = (char *)rtcp + 16;
+        s = alloca(sl + 1);
+        memcpy(s, rtcp + 16, sl);
+        s[sl] = '\0';
         tvhtrace(LS_SATIP, "Status string: '%s'", s);
         status = SIGNAL_NONE;
         if (strncmp(s, "ver=1.2;src=1;tuner=", 20) == 0) {
@@ -1562,14 +1566,10 @@ satip_frontend_rtp_data_received( http_client_t *hc, void *buf, size_t len )
 
   } else if (b[1] == 1) {
 
-    /* note: satip_frontend_decode_rtcp puts '\0' at the end (string termination) */
-    len -= 4;
-    memmove(b, b + 4, len);
-
     tvh_mutex_lock(&lfe->sf_dvr_lock);
     if (lfe->sf_req == lfe->sf_req_thread)
       satip_frontend_decode_rtcp(lfe, lfe->sf_display_name,
-                                 lfe->sf_req->sf_mmi, b, len);
+                                 lfe->sf_req->sf_mmi, b + 4, len - 4);
     tvh_mutex_unlock(&lfe->sf_dvr_lock);
 
   }
@@ -1595,7 +1595,7 @@ satip_frontend_input_thread ( void *aux )
   uint8_t b[2048], session[32];
   sbuf_t *sb;
   int nfds, i, r, tc, rtp_port, start = 0, poll_reg = 0;
-  size_t c;
+  ssize_t c;
   tvhpoll_event_t ev[3];
   tvhpoll_t *efd;
   int changing, ms, fatal, running, play2, exit_flag;

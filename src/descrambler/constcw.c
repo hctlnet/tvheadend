@@ -64,6 +64,8 @@ constcw_bound(const constcw_t *ccw)
   return ccw->ccw_service != NULL && ccw->ccw_service[0] != '\0';
 }
 
+static constcw_t *constcw_service_find(const char *uuid);
+
 /*
  *
  */
@@ -114,14 +116,14 @@ constcw_ecm_reset(th_descrambler_t *th)
 }
 
 /**
- * s_stream_mutex is held
+ * global_lock is held
  */
 static void 
 constcw_service_destroy(th_descrambler_t *td)
 {
   constcw_service_t *ct = (constcw_service_t *)td; 
   
-  LIST_REMOVE(td, td_service_link);
+  LIST_SAFE_REMOVE(td, td_service_link);
   LIST_REMOVE(ct, cs_link);
   free(ct->td_nicename);
   free(ct);
@@ -133,7 +135,7 @@ constcw_service_destroy(th_descrambler_t *td)
 static void
 constcw_service_start(caclient_t *cac, service_t *t)
 {
-  constcw_t *ccw = (constcw_t *)cac;
+  constcw_t *ccw = (constcw_t *)cac, *own;
   constcw_service_t *ct;
   th_descrambler_t *td;
   elementary_stream_t *st;
@@ -147,10 +149,23 @@ constcw_service_start(caclient_t *cac, service_t *t)
     return;
   mt = (mpegts_service_t *)t;
 
+  LIST_FOREACH(ct, &ccw->ccw_services, cs_link)
+    if (ct->td_service == t)
+      break;
+
+  idnode_uuid_as_str(&t->s_id, ubuf);
   if (bound) {
-    if (strcmp(idnode_uuid_as_str(&t->s_id, ubuf), ccw->ccw_service))
+    if (strcmp(ubuf, ccw->ccw_service))
       return;
   } else {
+    /* If there is a key for just this service, only that one is used. */
+    own = constcw_service_find(ubuf);
+    if (own && own->cac_enabled) {
+      if (ct)
+        descrambler_remove((th_descrambler_t *)ct);
+      return;
+    }
+
     if (mt->s_dvb_forcecaid && mt->s_dvb_forcecaid != ccw->ccw_caid)
       return;
 
@@ -161,9 +176,6 @@ constcw_service_start(caclient_t *cac, service_t *t)
       return;
   }
 
-  LIST_FOREACH(ct, &ccw->ccw_services, cs_link)
-    if (ct->td_service == t)
-      break;
   if (ct)
     return;
 
@@ -189,7 +201,9 @@ constcw_service_start(caclient_t *cac, service_t *t)
   td->td_service       = t;
   td->td_stop          = constcw_service_destroy;
   td->td_ecm_reset     = constcw_ecm_reset;
+  tvh_mutex_lock(&t->s_stream_mutex);
   LIST_INSERT_HEAD(&t->s_descramblers, td, td_service_link);
+  tvh_mutex_unlock(&t->s_stream_mutex);
 
   LIST_INSERT_HEAD(&ccw->ccw_services, ct, cs_link);
 
@@ -207,12 +221,8 @@ constcw_free(caclient_t *cac)
   constcw_t *ccw = (constcw_t *)cac;
   constcw_service_t *ct;
 
-  while((ct = LIST_FIRST(&ccw->ccw_services)) != NULL) {
-    service_t *t = ct->td_service;
-    tvh_mutex_lock(&t->s_stream_mutex);
-    constcw_service_destroy((th_descrambler_t *)ct);
-    tvh_mutex_unlock(&t->s_stream_mutex);
-  }
+  while((ct = LIST_FIRST(&ccw->ccw_services)) != NULL)
+    descrambler_remove((th_descrambler_t *)ct);
   if (ccw->ccw_linked)
     LIST_REMOVE(ccw, ccw_link);
   free(ccw->ccw_service);
@@ -738,6 +748,9 @@ constcw_service_key_set(struct service *t, const uint8_t *cw)
       mt->s_dvb_forcecaid = 0;
       idnode_changed(&t->s_id);
     }
+    /* a client that is not bound to the service may have a key for it, too */
+    if (t->s_status == SERVICE_RUNNING)
+      descrambler_service_start(t);
     return 0;
   }
 
