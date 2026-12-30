@@ -31,14 +31,18 @@ const toast = useToastNotify()
 const confirm = useConfirmDialog()
 
 const POLL_MS = 2000
-const DEFAULT_PORT = 8080
+/* where TVF listens: a Samsung uses 8080 itself */
+const PORTS = { lg: 8080, samsung: 8081, tvf: 8081 }
+
+type Kind = keyof typeof PORTS
 
 interface RemoteTv {
   uuid: string
+  kind: Kind
   name: string
   address: string
   mac: string
-  users: string
+  users: string[]
   tvf_port: number
   tvf_username: string
   has_password: boolean
@@ -78,6 +82,12 @@ function message(code: string): { ok: boolean; text: string } | null {
       return { ok: false, text: t('The TV has declined the pairing.') }
     case 'not_reachable':
       return { ok: false, text: t('The TV does not answer. Is it switched on, and is the address right?') }
+    case 'not_paired':
+      return { ok: false, text: t('The TV is not paired.') }
+    case 'other_tv':
+      return { ok: false, text: t('This is not the TV that was paired. Pair it again if it was replaced or reset.') }
+    case 'failed':
+      return { ok: false, text: t('The TV has not accepted that.') }
     default:
       return null
   }
@@ -112,12 +122,16 @@ type Tone = 'ok' | 'warn' | 'idle'
 function state(tv: RemoteTv): { tone: Tone; text: string } {
   const s = status.value.get(tv.uuid)
   if (s?.pairing) return { tone: 'warn', text: t('Confirm on the TV') }
-  if (!tv.has_key || s?.paired === false) return { tone: 'warn', text: t('Not paired') }
+  if (tv.kind === 'lg' && (!tv.has_key || s?.paired === false)) return { tone: 'warn', text: t('Not paired') }
   if (s?.power === 'starting') return { tone: 'idle', text: t('Switching on') }
-  if (s?.power === 'off') return { tone: 'idle', text: t('Off or not reachable') }
+  if (s?.power === 'off') {
+    return { tone: 'idle', text: tv.kind === 'tvf' ? t('Off, or TVF is not open') : t('Off or not reachable') }
+  }
   if (s?.power !== 'on') return { tone: 'idle', text: t('Checking') }
   if (s.tvfProblem === 'login') return { tone: 'warn', text: t('TVF wants a login') }
   if (s.tvfProblem === 'silent') return { tone: 'warn', text: t('TVF does not answer on this port') }
+  /* all but the power key works without */
+  if (tv.kind === 'samsung' && !tv.has_key) return { tone: 'warn', text: t('On, pair it to switch it on and off') }
   return { tone: 'ok', text: s.tvf ? t('On, TVF is open') : t('On') }
 }
 
@@ -197,10 +211,11 @@ const saving = ref(false)
 const formError = ref('')
 const form = reactive({
   name: '',
+  kind: 'lg' as Kind,
   address: '',
   mac: '',
   users: [] as string[],
-  tvf_port: String(DEFAULT_PORT),
+  tvf_port: String(PORTS.lg),
   tvf_username: '',
   tvf_password: '',
 })
@@ -208,20 +223,20 @@ const form = reactive({
 /* Users that are gone stay in the list until somebody takes them out. */
 const userOptions = computed(() => [...new Set([...users.value, ...form.users])].sort((a, b) => a.localeCompare(b)))
 
-function splitUsers(list: string): string[] {
-  return list
-    .split(',')
-    .map((u) => u.trim())
-    .filter(Boolean)
+/* the port goes along as long as nobody has chosen another one */
+function setKind(kind: Kind) {
+  if (form.tvf_port === String(PORTS[form.kind])) form.tvf_port = String(PORTS[kind])
+  form.kind = kind
 }
 
 function edit(tv: RemoteTv | null) {
   editing.value = tv
+  form.kind = tv?.kind ?? 'lg'
   form.name = tv?.name ?? ''
   form.address = tv?.address ?? ''
   form.mac = tv?.mac ?? ''
-  form.users = splitUsers(tv?.users ?? '')
-  form.tvf_port = String(tv?.tvf_port ?? DEFAULT_PORT)
+  form.users = [...(tv?.users ?? [])]
+  form.tvf_port = String(tv?.tvf_port ?? PORTS.lg)
   form.tvf_username = tv?.tvf_username ?? ''
   form.tvf_password = ''
   formError.value = ''
@@ -232,7 +247,7 @@ function invalid(): string {
   if (!form.name.trim()) return t('Enter a name.')
   if (!form.address.trim()) return t('Enter the address of the TV.')
   const mac = form.mac.replace(/[:\-\s]/g, '')
-  if (mac && !/^[0-9a-f]{12}$/i.test(mac)) return t('The MAC address has 12 digits, for example aa:bb:cc:dd:ee:ff.')
+  if (form.kind !== 'tvf' && mac && !/^[0-9a-f]{12}$/i.test(mac)) return t('The MAC address has 12 digits, for example aa:bb:cc:dd:ee:ff.')
   const port = Number(form.tvf_port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) return t('The port is a number from 1 to 65535.')
   return ''
@@ -246,10 +261,11 @@ async function save() {
   try {
     await apiCall('remote/tv/save', {
       uuid: editing.value?.uuid,
+      kind: form.kind,
       name: form.name.trim(),
       address: form.address.trim(),
-      mac: form.mac.trim(),
-      users: form.users.join(','),
+      mac: form.kind === 'tvf' ? '' : form.mac.trim(),
+      users: form.users,
       tvf_port: Number(form.tvf_port),
       tvf_username: username,
       /* left empty it stays as it is, but not without the user name */
@@ -307,9 +323,10 @@ async function save() {
             <span class="remote-config__state" :class="`remote-config__state--${state(tv).tone}`">{{ state(tv).text }}</span>
           </td>
           <td :data-label="t('Address')">{{ tv.address }}</td>
-          <td :data-label="t('Users')">{{ splitUsers(tv.users).join(', ') || t('All') }}</td>
+          <td :data-label="t('Users')">{{ tv.users.join(', ') || t('All') }}</td>
           <td class="remote-config__actions">
             <button
+              v-if="tv.kind !== 'tvf'"
               type="button"
               class="remote-config__btn"
               :class="{ 'remote-config__btn--primary': !tv.has_key }"
@@ -335,16 +352,23 @@ async function save() {
       @update:visible="(v) => (open = v)"
     >
       <form :id="`${id}-form`" class="remote-config__form" @submit.prevent="save">
+        <label :for="`${id}-kind`">{{ t('Type') }}</label>
+        <select :id="`${id}-kind`" :value="form.kind" @change="setKind(($event.target as HTMLSelectElement).value as Kind)">
+          <option value="lg">{{ t('LG TV') }}</option>
+          <option value="samsung">Samsung</option>
+          <option value="tvf">{{ t('Other (TVF only)') }}</option>
+        </select>
+
         <label :for="`${id}-name`">{{ t('Name') }}</label>
         <input :id="`${id}-name`" v-model="form.name" type="text" autocomplete="off" />
 
         <label :for="`${id}-address`">{{ t('Address') }}</label>
         <input :id="`${id}-address`" v-model="form.address" type="text" autocomplete="off" placeholder="192.168.1.20" />
 
-        <label :for="`${id}-mac`">{{ t('MAC address') }}</label>
-        <div>
+        <label v-if="form.kind !== 'tvf'" :for="`${id}-mac`">{{ t('MAC address') }}</label>
+        <div v-if="form.kind !== 'tvf'">
           <input :id="`${id}-mac`" v-model="form.mac" type="text" autocomplete="off" placeholder="aa:bb:cc:dd:ee:ff" />
-          <small>{{ t('Needed to switch the TV on. In its settings, switching on over the network has to be allowed.') }}</small>
+          <small>{{ t('Found by itself while the TV is on. It switches the TV on, which its settings have to allow over the network.') }}</small>
         </div>
 
         <label :for="`${id}-users`">{{ t('Users') }}</label>
@@ -501,7 +525,7 @@ async function save() {
 }
 
 .remote-config__btn:focus-visible,
-.remote-config__form input:focus {
+.remote-config__form :is(input, select):focus {
   outline: 2px solid var(--tvh-primary);
   outline-offset: 1px;
 }
@@ -536,7 +560,7 @@ async function save() {
   font-weight: 600;
 }
 
-.remote-config__form input {
+.remote-config__form :is(input, select) {
   width: 100%;
   min-height: 36px;
   padding: 6px 10px;
