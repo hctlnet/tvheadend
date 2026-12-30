@@ -8,7 +8,8 @@ inside it becomes a **sub-mux** of that transponder, with services, scan, EPG
 and channels of its own. That covers the input streams of a multistream
 carrier, DAB ensembles, T2-MI streams and the IP streams of MPE and GSE.
 Around this it adds radio from software defined radios, support for the
-Neumo DVB driver, instant zapping, and a number of smaller changes.
+Neumo DVB driver, instant zapping, a [remote control](#remote-control-for-tvf)
+for the TV as a web app, and a number of smaller changes.
 
 Everything else works as in Tvheadend, and the
 [Tvheadend documentation](https://docs.tvheadend.org) applies. This README
@@ -185,8 +186,6 @@ which has the fixes this work needed.
   received, and corrects the local oscillator frequencies of that LNB for all
   positions that use it (*LNB alignment* of a network in the mux tree).
 
-The live view also works through Unicable, with a window of up to 45 MHz.
-
 The blindscan and the live view also work with cards whose tuners have no
 selectable RF input (two tuners behind each connector, linked as master and
 slave), such as the TBS 6508. The time allowed for a blind tune and for a
@@ -226,11 +225,47 @@ Settings: *Configuration → Stream → Instant Zapping*.
 Remote control for TVF
 ----------------------
 
-The page `/remote/` turns a phone into a remote control for LG TVs that run
-[TVF](https://github.com/hctlnet/tvfrontend): power, volume, all keys, a
-channel list with the current and next programme, and the recordings. The
-page has its own sign-in with the accounts of Tvheadend. The TVs are set up
-and paired in *Configuration → Remote control*.
+The page `/remote/` of Tvheadend turns a phone or a tablet into a remote
+control for TVs that run [TVF](https://github.com/hctlnet/tvfrontend). It is a
+web app: nothing has to be installed, and it can be added to the home screen.
+
+- **TV:** power, volume and all keys. The colour buttons show what they do in
+  an HbbTV application or in teletext.
+- **Channels:** a list with logos, the current and the next programme, groups
+  and a search. A tap changes the channel, and a long press opens the
+  schedule, from which programmes can be recorded.
+- **Recordings:** start and stop them, and play, resume or delete them on the
+  TV.
+- **Audio and subtitles** are chosen on the phone. Administrators can change
+  the settings of TVF there as well.
+- **Several TVs:** the page remembers the last one, and each phone has its own
+  order. A TV can be limited to certain users.
+
+A tablet shows the keys and the channel list side by side. The page is
+available in English and German.
+
+To set it up:
+
+1. Add the TV in *Configuration → Remote control* of the new web interface,
+   with its kind and its address.
+2. Pair it there and confirm the question on the TV. To switch the TV on, its
+   settings must allow this over the network. The MAC address is found by
+   itself while the TV is on.
+3. Open `/remote/` on the phone and sign in with an account of Tvheadend that
+   may use the web interface.
+
+LG and Samsung TVs are supported. On other TVs, only TVF itself is controlled.
+The labels of the buttons, the choice of audio and subtitles and the settings
+need TVF 1.2.0 or newer.
+
+Regional variants
+-----------------
+
+Some broadcasters send a channel as several services that differ only for a
+few regional programmes a day, such as ORF 2 for each Austrian state. These
+services can be variants of a single channel. A client chooses one like a
+sound track, and a recording can name the one it wants. *Map services →
+Regional variants…* in the new web interface proposes the groups.
 
 Other changes
 -------------
@@ -265,6 +300,9 @@ Other changes
 - **SAT>IP:** the server reads the input stream and PLS of a request (`isi`,
   `plsm`, `plsc`) and keeps the muxes a network has; the client asks for an
   input stream with `isi`.
+- **Start:** large configurations load much faster.
+- **IPTV:** HLS channels continue after failed requests and play encrypted
+  segments. Server names are looked up in the background.
 - **Fixes** across the code, among them in the descrambler and in capmt.
 
 Building
