@@ -4236,8 +4236,29 @@ msgstr "Fernseher bearbeiten"
 msgid "MAC address"
 msgstr "MAC-Adresse"
 
-msgid "Needed to switch the TV on. In its settings, switching on over the network has to be allowed."
-msgstr "Wird zum Einschalten gebraucht. In den Einstellungen des Fernsehers muss das Einschalten über das Netzwerk erlaubt sein."
+msgid "Found by itself while the TV is on. It switches the TV on, which its settings have to allow over the network."
+msgstr "Wird von selbst gefunden, während der Fernseher an ist. Sie wird zum Einschalten gebraucht, das in seinen Einstellungen über das Netzwerk erlaubt sein muss."
+
+msgid "The TV is not paired."
+msgstr "Der Fernseher ist nicht gekoppelt."
+
+msgid "This is not the TV that was paired. Pair it again if it was replaced or reset."
+msgstr "Das ist nicht der gekoppelte Fernseher. Kopple ihn neu, wenn er getauscht oder zurückgesetzt wurde."
+
+msgid "The TV has not accepted that."
+msgstr "Der Fernseher hat das nicht angenommen."
+
+msgid "Off, or TVF is not open"
+msgstr "Aus, oder TVF ist nicht offen"
+
+msgid "On, pair it to switch it on and off"
+msgstr "An, zum Ein- und Ausschalten koppeln"
+
+msgid "LG TV"
+msgstr "LG-Fernseher"
+
+msgid "Other (TVF only)"
+msgstr "Anderer (nur TVF)"
 
 msgid "Who may use this TV. Administrators always may."
 msgstr "Wer diesen Fernseher bedienen darf. Administratoren dürfen es immer."

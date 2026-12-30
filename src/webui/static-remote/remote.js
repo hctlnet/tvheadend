@@ -22,27 +22,44 @@ const store = {
 }
 const S = {
   loaded: false, tvs: [], admin: false, recorder: false, skew: 0, tv: store.get('tv'), tab: store.get('tab') || 'control',
-  channels: [], byNumber: new Map(), byId: new Map(), tags: [], channelsAt: 0, haveChannels: false,
-  tag: store.get('tag') || '', q: '', tip: !store.get('held'),
-  digits: '', seg: 'have', recs: null, plan: null, open: null, ask: null, sheet: null, msg: '', seen: {}
+  channels: [], byNumber: new Map(), byId: new Map(), tags: [], channelsAt: 0, recsAt: 0, haveChannels: false, loads: 0,
+  tag: store.get('tag') || '', q: '', tucked: false, tip: !store.get('held'),
+  digits: '', seg: 'have', recs: null, plan: null, more: {}, open: null, ask: null, sheet: null, msg: '', seen: {}
 }
 const now = () => Date.now() / 1000 + S.skew
 const tv = () => S.tvs.find((t) => t.uuid === S.tv)
+/* everybody has their own order of the TVs, new ones come last */
+const inOrder = (tvs) => {
+  const order = (store.get('order') || '').split(','), at = (t) => (order.indexOf(t.uuid) + 1) || 1e6
+  return [...tvs].sort((a, b) => at(a) - at(b))
+}
 const isOn = (t) => t?.power === 'on'
+/* a tablet: the keys stay on the left, the tabs change what is next to them */
+const wide = matchMedia('(min-width: 740px) and (min-height: 600px)')
+const shownTab = () => wide.matches && S.tab === 'control' ? 'channels' : S.tab
 
 /* ---- server ---- */
 
-async function api(path, params) {
-  const r = await fetch('api/' + path, {
-    method: 'POST', credentials: 'same-origin', body: new URLSearchParams(params || {})
-  })
-  if (!r.ok) throw Object.assign(new Error(path), { status: r.status })
-  const j = await r.json()
+async function api(path, params, stop = new AbortController()) {
+  /* an app on the home screen of an iPhone starts without its cookies */
+  const session = store.get('session')
+  /* a request that got lost with the network would never end */
+  const timer = setTimeout(() => stop.abort(), path === 'remote/tvf/settings' ? 15000 : 10000)
+  let j
+  try {
+    const r = await fetch('api/' + path, {
+      method: 'POST', credentials: 'same-origin', headers: session ? { 'X-Remote-Session': session } : {}, body: new URLSearchParams(params || {}), signal: stop.signal
+    })
+    if (!r.ok) throw Object.assign(new Error(path), { status: r.status })
+    j = await r.json()
+  } finally { clearTimeout(timer) }
   if (!j.login) return j
-  /* nobody is signed in, or no longer */
-  S.login = true
-  S.sheet = null
-  render()
+  /* nobody is signed in, or no longer. Not so if somebody signed in meanwhile */
+  if (session === store.get('session')) {
+    S.login = true
+    closeSheet()
+    render()
+  }
   throw Object.assign(new Error(path), { status: 401, challenge: j.challenge })
 }
 
@@ -76,7 +93,10 @@ async function signIn(username, password) {
   try {
     /* a fresh question, as typing may have taken a while */
     const challenge = await api('remote/status').then(() => null, (e) => { if (!e.challenge) throw e; return e.challenge })
-    if (challenge) await api('session/login', { username, challenge, response: sha256(`${challenge}:${username}:${password}`) })
+    if (challenge) {
+      const r = await api('session/login', { username, challenge, response: sha256(`${challenge}:${username}:${password}`) })
+      store.set('session', r.session)
+    }
   } catch (e) {
     const err = $('loginerr')
     if (err) err.textContent = T(e.status === 401 ? 'badLogin' : 'mOffline')
@@ -85,52 +105,79 @@ async function signIn(username, password) {
   document.activeElement?.blur()
   S.login = false
   S.msg = ''
+  S.channelsAt = S.recsAt = 0
   await status()
-  loadChannels()
-  if (S.tab === 'recordings') loadRecordings()
+  refresh()
 }
 
-const MSG = { pair_ok: 'mPairOk', pair_refused: 'mPairRefused', not_reachable: 'mNotReachable', not_paired: 'mNotPaired',
-  wake_timeout: 'mWake', tvf_timeout: 'mTvf', not_found: 'mNotFound', tvf_login: 'mTvfLogin', failed: 'mFailed' }
+const MSG = { pair_ok: 'mPairOk', pair_refused: 'mPairRefused', not_reachable: 'mNotReachable', not_paired: 'mNotPaired', other_tv: 'mOtherTv',
+  wake_timeout: 'mWake', tvf_timeout: 'mTvf', not_found: 'mNotFound', tvf_login: 'mTvfLogin', tvf_closed: 'mTvfClosed', failed: 'mFailed' }
 
-let statusTimer = 0, statusBusy = false, statusAgain = false
+let statusTimer = 0, statusDue = 0, statusBusy = null, statusAgain = false
+function statusIn(ms) {
+  /* a held key must not put it off again and again */
+  if (statusTimer && statusDue <= Date.now() + ms) return
+  clearTimeout(statusTimer)
+  statusDue = Date.now() + ms
+  statusTimer = setTimeout(status, ms)
+}
 async function status() {
   clearTimeout(statusTimer)
+  statusTimer = 0
   if (S.login) return
   if (statusBusy) { statusAgain = true; return }
-  statusBusy = true
+  const stop = statusBusy = new AbortController(), first = !S.loaded
   statusAgain = false
   try {
-    const r = await api('remote/status')
+    const r = await api('remote/status', null, stop)
     S.skew = r.now - Date.now() / 1000
-    S.tvs = r.tvs
+    S.tvs = inOrder(r.tvs)
     S.admin = r.admin
     S.recorder = r.recorder
     S.user = r.session
     /* the one used last, also after it was missing for a while */
     const last = store.get('tv')
-    S.tv = (S.tvs.find((t) => t.uuid === last) || tv() || S.tvs[0])?.uuid
+    setTv((S.tvs.find((t) => t.uuid === last) || tv() || S.tvs[0])?.uuid)
     if (S.offline) { S.offline = false; say('') }
     for (const t of S.tvs) {
       if (S.loaded && t.uuid === S.tv && t.msgSeq && t.msgSeq !== S.seen[t.uuid] && MSG[t.msg]) say(T(MSG[t.msg]))
       S.seen[t.uuid] = t.msgSeq
     }
     S.loaded = true
+    if (first && S.tab === 'recordings') loadRecordings()
   } catch (e) {
-    S.offline = e.status !== 401
-    S.msg = S.offline ? T('mOffline') : ''
+    /* back from the background it starts anew */
+    if (!stop.anew) {
+      S.offline = e.status !== 401
+      S.msg = S.offline ? T('mOffline') : ''
+    }
   }
-  statusBusy = false
+  statusBusy = null
   render()
-  if (!document.hidden) statusTimer = setTimeout(status, statusAgain ? 150 : ['starting', 'unknown'].includes(tv()?.power) && tv()?.paired !== false || tv()?.pairing ? 700 : 2000)
+  if (!document.hidden) statusIn(statusAgain ? 150 : ['starting', 'unknown'].includes(tv()?.power) && tv()?.paired !== false || tv()?.pairing ? 700 : 2000)
 }
-const statusSoon = () => { clearTimeout(statusTimer); statusTimer = setTimeout(status, 350) }
+/* what belongs to one TV goes when another one is chosen */
+function setTv(uuid) {
+  if (uuid === S.tv) return
+  S.tv = uuid
+  S.tvf = S.ask = null
+  S.digits = ''
+  clearTimeout(digitTimer)
+}
 
-async function command(cmd, id) {
-  if (!tv()) return
+/* One after the other, so that they arrive in this order. A key that had to
+ * wait is dropped: it would come as a surprise. rep: the key is being held */
+let sending = Promise.resolve(), waiting = 0
+function command(cmd, id, rep) {
+  if (!tv() || (rep && waiting)) return
+  const uuid = S.tv, at = Date.now()
+  waiting++
+  sending = sending.then(() => { if (id || Date.now() - at < 2500 || ['on', 'off', 'pair'].includes(cmd)) return send(uuid, cmd, id) }).finally(() => { waiting-- })
+}
+async function send(uuid, cmd, id) {
   try {
-    await api('remote/command', id ? { tv: S.tv, cmd, id } : { tv: S.tv, cmd })
-    statusSoon()
+    await api('remote/command', id ? { tv: uuid, cmd, id } : { tv: uuid, cmd })
+    statusIn(350)
   } catch (e) {
     say(T(e.status === 400 && cmd === 'channel' ? 'mNoChNumber' : e.status ? 'mError' : 'mOffline'))
   }
@@ -148,33 +195,42 @@ async function loadChannels() {
     for (const c of S.channels) c.find = (c.number + ' ' + c.name).toLowerCase()
     if (!S.tags.some((t) => t.uuid === S.tag)) S.tag = ''
     S.haveChannels = true
+    S.loads++
+    broken.clear()
     render()
   } catch { S.channelsAt = Date.now() - 50000 }
 }
 
+const RECS = 500                       /* of each kind: more is slow on a phone */
 async function loadRecordings() {
   if (!S.recorder) return
+  S.recsAt = Date.now()
   try {
     const [up, done] = await Promise.all([
-      api('dvr/entry/grid_upcoming', { sort: 'start', dir: 'ASC', limit: 500 }),
-      api('dvr/entry/grid_finished', { sort: 'start', dir: 'DESC', limit: 500 })])
+      api('dvr/entry/grid_upcoming', { sort: 'start', dir: 'ASC', limit: RECS }),
+      api('dvr/entry/grid_finished', { sort: 'start', dir: 'DESC', limit: RECS })])
     const live = up.entries.filter((r) => r.sched_status === 'recording')
     S.recs = live.concat(done.entries)
     S.plan = up.entries.filter((r) => r.sched_status !== 'recording')
+    S.more = { have: done.entries.length >= RECS && done.total > RECS, plan: up.entries.length >= RECS && up.total > RECS }
     render()
   } catch { say(T('mError')) }
 }
 
 /* ---- small helpers ---- */
 
-const hm = (t) => new Date(t * 1000).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' })
+/* the clock as the phone has it, the names of the days in the language of the page */
+const locale = (navigator.language || '').toLowerCase().startsWith(lang) ? navigator.language : lang
+const clock = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }), relDay = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' })
+const weekday = new Intl.DateTimeFormat(lang, { weekday: 'long' }), date = new Intl.DateTimeFormat(locale, { weekday: 'short', day: 'numeric', month: 'numeric' })
+const hm = (t) => clock.format(t * 1000)
 const day = (t) => {
   const d = new Date(t * 1000), diff = Math.round((new Date(d).setHours(0, 0, 0, 0) - new Date(now() * 1000).setHours(0, 0, 0, 0)) / 864e5)
   if (Math.abs(diff) <= 1) {
-    const s = new Intl.RelativeTimeFormat(lang, { numeric: 'auto' }).format(diff, 'day')
+    const s = relDay.format(diff, 'day')
     return s[0].toUpperCase() + s.slice(1)
   }
-  return d.toLocaleDateString(lang, Math.abs(diff) < 7 ? { weekday: 'long' } : { weekday: 'short', day: 'numeric', month: 'numeric' })
+  return (Math.abs(diff) < 7 ? weekday : date).format(d)
 }
 const pct = (e) => Math.round(Math.min(1, Math.max(0, (now() - e.start) / (e.stop - e.start))) * 100)
 const left = (e) => T('left', Math.max(0, Math.ceil((e.stop - now()) / 60)))
@@ -191,11 +247,11 @@ const I = {
 }
 const recDot = () => `<svg class="dot" viewBox="0 0 24 24" role="img" aria-label="${esc(T('recording'))}"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="5" fill="currentColor"/></svg>`
 
-/* imagecache/… belongs to tvheadend, other schemes than http do not load */
+/* logo/… comes from tvheadend, other schemes than http do not load */
 const broken = new Set(), pale = new Map()
 function logo(c) {
   let u = c?.icon || ''
-  u = /^imagecache\//.test(u) ? '../' + u : /^https?:/.test(u) ? u : ''
+  u = /^(logo\/|https?:)/.test(u) ? u : ''
   return `<span class="logo${pale.get(u) ? ' pale' : ''}" aria-hidden="true">${u && !broken.has(u) ? `<img src="${esc(u)}" alt="" decoding="async">` : esc((c?.name || '').replace(/ (U?HD|SD|4K)$/i, '').slice(0, 14))}</span>`
 }
 document.addEventListener('error', (e) => {
@@ -222,17 +278,19 @@ document.addEventListener('load', (e) => {
   } catch { /* from elsewhere */ }
 }, true)
 
-let msgTimer = 0
+let msgTimer = 0, askTimer = 0
 function say(text, ms) {
   clearTimeout(msgTimer)
   S.msg = text
-  if (text) msgTimer = setTimeout(() => { S.msg = ''; S.ask = null; render() }, ms || 2600)
+  if (text) msgTimer = setTimeout(() => { S.msg = ''; render() }, ms || 2600)
   render()
 }
 /* the second press on the same thing confirms */
 function confirmed(id) {
   if (S.ask === id) { S.ask = null; return true }
   S.ask = id
+  clearTimeout(askTimer)
+  askTimer = setTimeout(() => { S.ask = null; render() }, 4000)
   say(T('again'), 4000)
   return false
 }
@@ -278,41 +336,61 @@ function playing(t) {
   const ch = S.byNumber.get(String(p.id))
   return p.id ? { ch, ev: nowOf(ch), title: p.title } : {}
 }
-/* open HbbTV application: { name, keys } with keys[x] = { on, label } */
+/* TVF does not know the TV's own key for teletext. One without an action for it opens it with blue,
+ * as long as that is not the key of an application, and closes it with back */
+function textKey(t) {
+  if (!t.tvf) return 'text'
+  if (t.play?.state?.actions?.includes('teletext')) return 'teletext'
+  if (teletext(t)) return 'back'
+  const h = hbbtv(t)
+  return !h || h.keys.blue.own ? 'blue' : ''
+}
+/* { page, keys } while teletext is open, false while it is not, undefined if TVF does not tell */
+const teletext = (t) => isOn(t) && t.tvf ? t.play?.state?.teletext : undefined
+/* open HbbTV application: { keys, colors, labels, open } with keys[x] = { on, own } */
 function hbbtv(t) {
+  if (teletext(t)) return null
   const h = isOn(t) && t.play?.state?.hbbtv
   if (!h || !h.url) return null
-  const known = HBBTV_KEYS.find((k) => k.url.test(h.url)), keys = {}
-  for (const k of ['red', 'green', 'yellow', 'blue', 'navigation', 'numeric', 'info', 'vcr'])
-    keys[k] = { on: (h.keys || []).includes(k), label: known?.keys?.[k]?.[lang] || known?.keys?.[k]?.en }
-  return { name: h.title || known?.name || 'HbbTV', keys }
+  const keys = {}
+  for (const k of ['red', 'green', 'yellow', 'blue', 'navigation', 'numeric', 'info', 'vcr']) {
+    /* some keys may still be those of TVF, such as blue before red was pressed */
+    const app = (h.keys || []).includes(k), own = !app && (h.tvf || []).includes(k)
+    keys[k] = { on: app || own, own }
+  }
+  /* open: it has the arrows, not just an invitation to press red */
+  return { keys, colors: h.colors, labels: h.labels, open: !keys.navigation.own }
 }
 function stateText(t) {
   if (t.pairing) return T('pairing')
   if (t.paired === false) return T('unpaired')
-  if (t.power === 'off') return T('off')
+  if (t.power === 'off') return T(t.tvfOnly ? 'tvfClosed' : 'off')
   if (t.power === 'starting') return T('starting')
   if (t.power !== 'on') return '…'
-  const p = playing(t), h = hbbtv(t)
-  return h?.name || p.app || (p.rec ? p.title : p.ch?.name) || T('on')
+  const p = playing(t)
+  return p.app || (p.rec ? p.title : p.ch?.name) || T('on')
 }
 
 function head() {
   const t = tv()
   return `<div class="tvs" role="group">${S.tvs.map((x) => `<button class="tv" data-a="tv" data-v="${esc(x.uuid)}" aria-pressed="${x === t}"><b class="cut">${esc(x.name)}</b><span><i class="${esc(x.power)}"></i><span class="cut">${esc(stateText(x))}</span></span></button>`).join('')}</div>` +
-    (t ? `<button class="power${isOn(t) ? ' on' : ''}" data-a="power" aria-label="${esc(T(isOn(t) || t.power === 'starting' ? 'switchOff' : 'switchOn'))}">${I.power}</button>` : '')
+    (t && !t.tvfOnly ? `<button class="power${isOn(t) ? ' on' : ''}" data-a="power" aria-label="${esc(T(isOn(t) || t.power === 'starting' ? 'switchOff' : 'switchOn'))}">${I.power}</button>` : '')
 }
 
 const key = (cmd, label, inner, dis, cls, rep) => `<button${cls ? ` class="${cls}"` : ''} data-a="key" data-v="${cmd}"${rep ? ' data-rep="1"' : ''} aria-label="${esc(label)}"${dis ? ' disabled' : ''}>${inner ?? esc(label)}</button>`
 
+const TTX = { prev: 'ttx_prev', next: 'ttx_next', index: 'ttx_index', close: 'ttx_close' }
 function control() {
-  const t = tv(), on = isOn(t), p = playing(t), h = hbbtv(t), ev = p.ev, off = !on
+  const t = tv(), on = isOn(t), p = playing(t), h = hbbtv(t), ev = p.ev
+  /* a Samsung shows something else: the keys only reach TVF */
+  const dead = on && t.samsung && !t.tvf, off = !on || dead
   let top = '', title, below = ''
   if (t.pairing) { title = T('pairing'); below = `<p>${esc(T('pairHint'))}</p>` }
   else if (t.paired === false) { title = T('unpaired'); below = `<p>${esc(T('unpairedHint'))}</p>` }
   else if (t.power === 'starting') { title = T('starting'); below = `<p>${esc(T('startHint'))}</p>` }
+  else if (dead) { title = T('mTvfClosed'); below = `<p>${esc(T('otherHint'))}</p>` }
+  else if (off && t.tvfOnly) { title = T(t.power === 'off' ? 'mTvfClosed' : 'unknown'); below = t.power === 'off' ? `<p>${esc(T('tvfClosedHint'))}</p>` : '' }
   else if (off) { title = T(t.power === 'off' ? 'offTitle' : 'unknown'); below = `<p>${esc(T('offHint'))}</p>` }
-  else if (h) { top = p.ch ? logo(p.ch) + `<span class="cut">${esc(T('app', p.ch.name))}</span>` : ''; title = h.name; below = `<p>${esc(T('appHint'))}</p>` }
   else if (p.app) { title = p.app; below = `<p>${esc(T('otherHint'))}</p>` }
   else if (t.tvfProblem && !p.ch) { title = T(t.tvfProblem === 'login' ? 'tvfLogin' : 'tvfSilent'); below = `<p>${esc(T(t.tvfProblem === 'login' ? 'tvfLoginHint' : 'tvfSilentHint'))}</p>` }
   else if (p.rec) { top = `<span class="cut">${esc(T('recording'))}</span>`; title = p.title; below = bar(p.pct) }
@@ -322,27 +400,63 @@ function control() {
     title = ev?.title || p.title || p.ch?.name
     below = (ev ? bar(pct(ev)) : '') + (p.ch?.rec && ev ? `<p class="rec">${esc(T('recUntil', hm(ev.stop)))}</p>` : n ? `<p class="cut">${hm(n.start)}&ensp;${esc(n.title)}</p>` : ev ? '' : `<p>${esc(T('noInfo'))}</p>`)
   } else title = T('idle')
+  if (teletext(t)) below = `<p>${esc(T('ttxOpen', teletext(t).page || ''))}</p>`
+  if (h?.open) below = `<p>${esc(T('appHint'))}</p>`
   const need = t.paired === false && S.admin
+  /* without the TV's own remote control only some TVF can set the volume */
+  const sound = !(t.tvfOnly || t.samsung) || t.volume >= 0
   const no = (k) => off || (h && !h.keys[k].on)
-  const col = (c) => key(c, h?.keys[c].label ? T(c) + ': ' + h.keys[c].label : T(c), esc(h?.keys[c].label || T(c)), no(c), c)
+  /* The colours are for HbbTV and, while it is open, for teletext. TVF's own functions have buttons of
+   * their own. A TVF that does not tell about teletext may need any of them */
+  const x = teletext(t), known = x !== undefined
+  const colour = (c) => {
+    if (x) {
+      const k = x.keys?.[c]
+      return [k && (k.label || (k.action in TTX ? T(TTX[k.action]) : k.page && T('ttx_page', k.page))), !!k]
+    }
+    const k = h?.keys[c]
+    /* what the application takes at once, also before red has opened it */
+    if (h?.colors) return [(h.colors.includes(c) && h.labels?.[c]) || (c === 'red' && !h.open ? 'HbbTV' : ''), h.colors.includes(c), 'hbbtv.' + c]
+    if (k?.on && !k.own) return ['', true]
+    if (!known) return ['', !h || k.on]
+    /* red opens the application, if the channel comes with one */
+    return c === 'red' && !h?.open && (h || p.ch?.hbbtv) ? ['HbbTV', true] : ['', false]
+  }
+  const col = (c) => { const [l, on, cmd] = colour(c); return key(cmd || c, l ? T(c) + ': ' + l : T(c), esc(l || T(c)), off || !on, c) }
   const rec = !!(p.ch && p.ch.rec)
+  const named = t.play?.audio || t.play?.subtitles
+  const tracks = off || !(p.ch || p.rec || named) || (h && !h.keys.yellow.own) || (x && !named)
   const ringOff = off, noNav = h ? !h.keys.navigation.on : false
-  return `<div class="pane control"><section class="now"><div class="top">${top || `<span class="cut">${esc(t.name)}</span>`}</div><h1>${esc(title)}</h1>${below}</section>
-${need ? `<button class="wide main" data-a="pair"${t.pairing ? ' disabled' : ''}>${esc(T('pair'))}</button>` : ''}
-<div class="pad"><div class="rocker">${key('volumeup', T('louder'), '+', off, '', 1)}<div aria-hidden="true">${t.volume >= 0 && on ? +t.volume : I.sound}</div>${key('volumedown', T('quieter'), '−', off, '', 1)}</div>
-<div class="ring">${key('up', T('up'), I.up, ringOff || noNav, 'u', 1)}${key('down', T('down'), I.down, ringOff || noNav, 'd', 1)}${key('left', T('left_'), I.left, ringOff || noNav, 'l', 1)}${key('right', T('right'), I.right, ringOff || noNav, 'r', 1)}${off
-    ? `<button class="ok" data-a="on" aria-label="${esc(T('switchOn'))}"${t.paired === false && !S.admin || t.power === 'starting' ? ' disabled' : ''}>${I.power}</button>` : key('select', T('ok'), 'OK', noNav, 'ok')}</div>
-<div class="rocker">${key('channelup', T('chUp'), I.up, off)}<div aria-hidden="true">${esc(p.ch?.number || '')}</div>${key('channeldown', T('chDown'), I.down, off)}</div></div>
-<div class="keys">${key('back', T('back'), null, off)}${key('info', T('info'), null, no('info'))}${key('text', T('text'), null, off || !!h)}${key('mute', T(t.muted ? 'unmute' : 'mute'), null, off)}</div>
-<div class="keys colors${h ? ' named' : ''}">${['red', 'green', 'yellow', 'blue'].map(col).join('')}</div>
-<div class="keys">${key('rewind', T('rewind'), I.rew, no('vcr'))}${key('playpause', T(t.play?.speed === 0 ? 'play' : 'pause'), t.play?.speed === 0 ? I.play : I.pause, no('vcr'))}${key('fastforward', T('forward'), I.fwd, no('vcr'))}<button class="rec${rec ? ' on' : ''}" data-a="record" aria-label="${esc(T(rec ? 'stopRec' : 'record'))}"${!p.ch || !S.recorder ? ' disabled' : ''}>${rec ? I.stop : I.rec}</button></div></div>`
+  return `<div class="pane control"><div class="lead"><section class="now"><div class="top">${top || `<span class="cut">${esc(t.name)}</span>`}</div><h1>${esc(title)}</h1>${below}</section>
+${need ? `<button class="wide main" data-a="pair"${t.pairing ? ' disabled' : ''}>${esc(T('pair'))}</button>` : ''}${dead ? `<button class="wide main" data-a="on">${esc(T('openTvf'))}</button>` : ''}
+<div class="pad"><div class="rocker${sound ? '' : ' gone'}">${key('volumeup', T('louder'), '+', off, '', 1)}<div aria-hidden="true">${t.volume >= 0 && on ? +t.volume : I.sound}</div>${key('volumedown', T('quieter'), '−', off, '', 1)}</div>
+<div class="ring">${key('up', T('up'), I.up, ringOff || noNav, 'u', 1)}${key('down', T('down'), I.down, ringOff || noNav, 'd', 1)}${key('left', T('left_'), I.left, ringOff || noNav, 'l', 1)}${key('right', T('right'), I.right, ringOff || noNav, 'r', 1)}${off && !t.tvfOnly && !dead
+    ? `<button class="ok" data-a="on" aria-label="${esc(T('switchOn'))}"${t.paired === false && !S.admin || t.power === 'starting' ? ' disabled' : ''}>${I.power}</button>` : key('select', T('ok'), 'OK', off || noNav, 'ok')}</div>
+<div class="rocker">${key('channelup', T('chUp'), I.up, off)}<div aria-hidden="true">${esc(p.ch?.number || '')}</div>${key('channeldown', T('chDown'), I.down, off)}</div></div></div>
+<div class="more"><div class="keys${sound ? ' five' : ''}">${key('back', T('back'), null, off)}${key('info', T('info'), null, no('info'))}<button data-a="text"${off || (t.tvf && !textKey(t)) ? ' disabled' : ''}>${esc(T('text'))}</button><button data-a="tracks" aria-label="${esc(T('tracks'))}"${tracks ? ' disabled' : ''}>${esc(T('tracksShort'))}</button>${sound ? key('mute', T(t.muted ? 'unmute' : 'mute'), null, off) : ''}</div>
+<div class="keys colors${h?.open || known ? ' named' : ''}">${['red', 'green', 'yellow', 'blue'].map(col).join('')}</div>
+<div class="keys">${key('rewind', T('rewind'), I.rew, no('vcr'))}${key('playpause', T(t.play?.speed === 0 ? 'play' : 'pause'), t.play?.speed === 0 ? I.play : I.pause, no('vcr'))}${key('fastforward', T('forward'), I.fwd, no('vcr'))}<button class="rec${rec ? ' on' : ''}" data-a="record" aria-label="${esc(T(rec ? 'stopRec' : 'record'))}"${!p.ch || !S.recorder ? ' disabled' : ''}>${rec ? I.stop : I.rec}</button></div></div></div>`
 }
 
 function channelsView() {
-  return `<div class="pane list-pane"><input id="q" type="search" data-keep="1" enterkeyhint="search" autocomplete="off" placeholder="${esc(T('search'))}" aria-label="${esc(T('search'))}">
+  return `<div class="pane list-pane"><div class="find${S.tucked ? ' tucked' : ''}" id="find"><input id="q" type="search" data-keep="1" enterkeyhint="search" autocomplete="off" placeholder="${esc(T('search'))}" aria-label="${esc(T('search'))}">
 <div class="chips" role="group">${[{ uuid: '', name: T('all') }, ...S.tags].map((g) => `<button data-a="tag" data-v="${esc(g.uuid)}" aria-pressed="${g.uuid === S.tag}">${esc(g.name)}</button>`).join('')}</div>
-<div class="tip"${S.tip ? '' : ' hidden'}>${esc(T('tip'))}</div>
+<div class="tip"${S.tip ? '' : ' hidden'}>${esc(T('tip'))}</div></div>
 <div class="scroll" id="list" data-keep="1"></div></div>`
+}
+
+/* Search and groups make room while the list moves down and come back as soon
+ * as it moves up. They lie over the list, so nothing jumps */
+let lastTop = 0
+function tuck(list) {
+  const top = list.scrollTop, d = top - lastTop, end = list.scrollHeight - list.clientHeight
+  /* small moves add up; iOS lets the list swing past its ends */
+  if (top > 0 && top < end && Math.abs(d) < 14) return
+  lastTop = top
+  const hide = top > $('find').offsetHeight && (d > 0 || (S.tucked && top >= end)) && document.activeElement?.id !== 'q'
+  if (hide === S.tucked) return
+  S.tucked = hide
+  $('find').classList.toggle('tucked', hide)
 }
 
 /* 2000 channels: only the rows in sight exist */
@@ -353,17 +467,29 @@ function filterRows() {
   const q = S.q.trim().toLowerCase()
   shown = S.channels.filter((c) => q ? c.find.includes(q) || (nowOf(c)?.title || '').toLowerCase().includes(q) : !S.tag || c.tags.includes(S.tag))
 }
-function rows() {
+/* the list is made anew after another tab and when the page changes its columns */
+let listAt = 0
+function mountList(list) {
+  list.innerHTML = '<div class="rows"></div>'
+  rowEls.clear()
+  $('q').value = S.q
+  S.tucked = false
+  $('find').classList.remove('tucked')
+  list.addEventListener('scroll', () => { listAt = list.scrollTop; tuck(list); rows(true) }, { passive: true })
+}
+function rows(moved) {
   const list = $('list')
-  if (!list) { rowEls.clear(); return }
-  const k = S.q + '|' + S.tag + '|' + S.channelsAt
+  if (!list) { rowEls.clear(); S.tucked = false; return }
+  let fresh = false
+  const k = S.q + '|' + S.tag + '|' + S.loads
   if (k !== rowsKey || !list.firstChild) {
     const keepPos = rowsKey.split('|').slice(0, -1).join('|') === S.q + '|' + S.tag
     rowsKey = k
     filterRows()
-    if (!list.firstChild) { list.innerHTML = '<div class="rows"></div>'; rowEls.clear(); list.addEventListener('scroll', rows, { passive: true }) }
-    if (!keepPos) list.scrollTop = 0
+    if (!list.firstChild) { mountList(list); fresh = true }
+    if (!keepPos) list.scrollTop = listAt = lastTop = 0
   }
+  if (!moved) list.style.paddingTop = $('find').offsetHeight + 'px'
   const box = list.firstChild
   if (!shown.length) {
     rowEls.clear()
@@ -373,8 +499,10 @@ function rows() {
   }
   if (box._html) { box.textContent = ''; box._html = null }
   box.style.height = shown.length * ROW + 'px'
+  if (fresh) list.scrollTop = lastTop = listAt
   const from = Math.max(0, Math.floor(list.scrollTop / ROW) - 4), to = Math.min(shown.length, Math.ceil((list.scrollTop + list.clientHeight) / ROW) + 4)
   const cur = playing(tv()).ch, keep = new Set()
+  let at = box.firstChild              /* in the order of the list, for Tab and screen readers */
   for (let i = from; i < to; i++) {
     const c = shown[i]
     keep.add(c.uuid)
@@ -385,8 +513,11 @@ function rows() {
       el.dataset.v = c.uuid
       el.setAttribute('aria-haspopup', 'dialog')
       rowEls.set(c.uuid, el)
-      box.appendChild(el)
     }
+    if (el === at) at = at.nextSibling
+    else box.insertBefore(el, at)
+    if (c === cur) el.setAttribute('aria-current', 'true')
+    else el.removeAttribute('aria-current')
     el.className = 'row' + (c === cur ? ' cur' : '')
     el.style.top = i * ROW + 'px'
     const e = nowOf(c), n = nextOf(c)
@@ -395,6 +526,13 @@ function rows() {
   for (const [u, el] of rowEls) if (!keep.has(u)) { el.remove(); rowEls.delete(u) }
 }
 
+/* up to 1000 entries: only made anew when something has changed */
+let recsKey = [], recsHtml = ''
+function recordingsList(l, item) {
+  const k = [l, S.open, !!tv(), Math.floor(now() / 60)]
+  if (k.some((v, i) => v !== recsKey[i])) { recsKey = k; recsHtml = l.map(item).join('') }
+  return recsHtml
+}
 function recordingsView() {
   const seg = (id, name) => `<button data-a="seg" data-v="${id}" aria-pressed="${S.seg === id}">${esc(T(name))}</button>`
   const l = S.seg === 'have' ? S.recs : S.plan
@@ -406,13 +544,13 @@ function recordingsView() {
     const acts = S.seg === 'plan' ? b('unplan', 'unplan') : (tv() ? b('playrec', pos ? 'resume' : 'watchRec', 1) + (pos || live ? b('playstart', 'fromStart') : '') : '') + (live ? b('stoprec', 'stopRec') : b('delrec', 'del'))
     return `<div class="item${open ? ' open' : ''}${live ? ' live' : ''}"><button data-a="open" data-v="${esc(r.uuid)}" aria-expanded="${open}"><strong class="cut">${esc(r.disp_title)}</strong><small class="cut">${esc(info)}</small>${live ? bar(pct(r)) : pos && dur ? bar(Math.min(100, pos / dur * 100)) : ''}</button>${open ? `<div class="acts">${acts}</div>` : ''}</div>`
   }
-  return `<div class="pane"><div class="seg" role="group">${seg('have', 'have')}${seg('plan', 'planned')}</div><div class="scroll">${!S.recorder ? `<p class="empty">${esc(T('noRight'))}</p>` : !l ? '' : l.length ? l.map(item).join('') : `<p class="empty">${esc(T(S.seg === 'have' ? 'noRecs' : 'noPlan'))}</p>`}${signOut()}</div></div>`
+  return `<div class="pane"><div class="seg" role="group">${seg('have', 'have')}${seg('plan', 'planned')}</div><div class="scroll">${!S.recorder ? `<p class="empty">${esc(T('noRight'))}</p>` : !l ? '' : l.length ? recordingsList(l, item) + (S.more[S.seg] ? `<p class="empty">${esc(T(S.seg === 'have' ? 'moreRecs' : 'morePlan', RECS))}</p>` : '') : `<p class="empty">${esc(T(S.seg === 'have' ? 'noRecs' : 'noPlan'))}</p>`}${signOut()}</div></div>`
 }
 
 function digitsView() {
   const c = S.byNumber.get(S.digits)
-  const h = hbbtv(tv())?.keys.numeric.on
-  return `<div class="pane digits"><div class="n"><b>${esc(S.digits || '–')}</b><span>${esc(h ? T('appHint') : S.digits ? c?.name || T('noNumber') : T('enter'))}</span></div><div class="grid">${['1', '2', '3', '4', '5', '6', '7', '8', '9', 'clear', '0', 'ok'].map((d) => `<button data-a="digit" data-v="${d}"${d.length > 1 ? ` class="w ${d}"` : ''}>${d.length > 1 ? esc(T(d)) : d}</button>`).join('')}</div></div>`
+  const n = hbbtv(tv())?.keys.numeric, x = teletext(tv()), h = x || (n?.on && !n.own)
+  return `<div class="pane digits"><div class="n"><b>${esc(S.digits || '–')}</b><span>${esc(x ? T('ttxHint', x.page || '') : h ? T('appHint') : S.digits ? c?.name || T('noNumber') : T('enter'))}</span></div><div class="grid">${['1', '2', '3', '4', '5', '6', '7', '8', '9', 'clear', '0', 'ok'].map((d) => `<button data-a="digit" data-v="${d}"${d.length > 1 ? ` class="w ${d}"` : ''}>${d.length > 1 ? esc(T(d)) : d}</button>`).join('')}</div></div>`
 }
 
 const appLogo = '<img class="applogo" src="icon-192.png" alt="" width="96" height="96">'
@@ -445,42 +583,99 @@ function sheet() {
     return wrap(`<div class="top">${logo(c)}<div><small>${esc([c.number, c.name].filter(Boolean).join('  '))}</small><h2>${esc(e?.title || T('noInfo'))}</h2></div>${x}</div>
 ${e ? `<div class="when"><span>${hm(e.start)} ${esc(T('until'))} ${hm(e.stop)}</span><span class="cut">${esc(s.genres?.[full?.genre?.[0]] || '')}</span><span>${esc(left(e))}</span></div>${bar(pct(e))}` : ''}
 ${desc ? `<p class="desc">${esc(desc)}</p>` : ''}
-<div class="two">${tv() ? `<button class="wide main" data-a="watch" data-v="${esc(c.uuid)}">${esc(T(isOn(tv()) ? 'watch' : 'watchOn'))}</button>` : ''}${S.recorder && e ? `<button class="wide${c.rec ? ' rec' : ''}" data-a="chrec" data-v="${esc(c.uuid)}">${esc(T(c.rec ? 'stopRec' : 'record'))}</button>` : ''}</div>
+<div class="two">${tv() ? `<button class="wide main" data-a="watch" data-v="${esc(c.uuid)}">${esc(T(isOn(tv()) || tv().tvfOnly ? 'watch' : 'watchOn'))}</button>` : ''}${S.recorder && e ? `<button class="wide${c.rec ? ' rec' : ''}" data-a="chrec" data-v="${esc(c.uuid)}">${esc(T(c.rec ? 'stopRec' : 'record'))}</button>` : ''}</div>
 <div class="say" role="status">${esc(S.msg)}</div>${guide ? `<h3>${esc(T('then'))}</h3><div class="guide">${guide}</div>` : ''}`, c.name)
+  }
+  if (s.kind === 'tracks') {
+    const p = tv()?.play || {}, a = p.audio || [], u = p.subtitles || []
+    const row = (kind, id, name, on, http) => `<button class="track" data-a="${kind}" data-v="${id}" aria-pressed="${!!on}"><span class="cut">${esc(name)}</span>${http ? `<small>${esc(T('httpTrack'))}</small>` : ''}</button>`
+    return wrap(`<div class="top"><span></span><h2>${esc(T('tracks'))}</h2>${x}</div><div class="guide">
+${a.length ? `<h3>${esc(T('audio'))}</h3>${a.map((v) => row('audio', v.id + 1, v.name || T('trackNo', v.id + 1), v.on, v.http)).join('')}` : ''}
+<h3>${esc(T('subtitles'))}</h3>${u.length ? row('subtitle', 0, T('subsOff'), !u.some((v) => v.on)) + u.map((v) => row('subtitle', v.id + 1, v.name || T('trackNo', v.id + 1), v.on)).join('') : `<p>${esc(T('noSubs'))}</p>`}
+</div><div class="say" role="status">${esc(S.msg)}</div>`, T('tracks'))
   }
   if (s.kind === 'tv') {
     const t = tv()
     if (!t) return ''
     return wrap(`<div class="top"><span></span><div><small>${esc(stateText(t))}</small><h2>${esc(t.name)}</h2></div>${x}</div><div class="say" role="status">${esc(S.msg)}</div><div class="list">
-<button class="wide main" data-a="pair"${t.pairing ? ' disabled' : ''}>${esc(t.pairing ? T('pairing') : T('pair'))}</button><button class="wide" data-a="edittv">${esc(T('editTv'))}</button><button class="wide" data-a="addtv">${esc(T('addTv'))}</button></div>`, t.name)
+${S.tvs.length > 1 ? `<div class="two"><button class="wide" data-a="movetv" data-v="-1"${t === S.tvs[0] ? ' disabled' : ''}>${esc(T('moveLeft'))}</button><button class="wide" data-a="movetv" data-v="1"${t === S.tvs.at(-1) ? ' disabled' : ''}>${esc(T('moveRight'))}</button></div>` : ''}
+${S.admin && S.tvf?.sections?.length ? `<button class="wide" data-a="tvfset">${esc(T('tvfSettings'))}</button>` : ''}
+${S.admin ? `${t.tvfOnly ? '' : `<button class="wide main" data-a="pair"${t.pairing ? ' disabled' : ''}>${esc(t.pairing ? T('pairing') : T('pair'))}</button>`}<button class="wide" data-a="edittv">${esc(T('editTv'))}</button><button class="wide" data-a="addtv">${esc(T('addTv'))}</button>` : ''}</div>`, t.name)
   }
-  const f = (name, label, attr) => `<label>${esc(T(label))}<input name="${name}" id="f-${name}" value="${esc(s.values[name] ?? '')}" autocomplete="off" autocapitalize="off" spellcheck="false" ${attr || ''}></label>`
-  return wrap(`<div class="top"><span></span><h2>${esc(T(s.id ? 'editTv' : 'addTv'))}</h2>${x}</div><form data-keep="1" id="tvform">${f('name', 'name', 'required autocapitalize="words"')}${f('address', 'address', 'required inputmode="url" placeholder="192.168.0.20"')}${f('mac', 'mac', 'placeholder="aa:bb:cc:dd:ee:ff"')}${f('users', 'users')}
+  if (s.kind === 'tvf') {
+    const d = S.tvf || { sections: [] }, due = Object.keys(s.values).length > 0
+    const pick = (v) => {
+      const value = String(s.values[v.key] ?? v.value), known = v.options.some((o) => String(o.value) === value)
+      /* a value from an edited file need not be one of them */
+      const options = (known ? '' : `<option value="${esc(value)}" disabled selected>${esc(value)}</option>`) +
+        v.options.map((o) => `<option value="${esc(o.value)}"${String(o.value) === value ? ' selected' : ''}>${esc(o.name)}</option>`).join('')
+      return `<label class="pick${v.key in s.values ? ' changed' : ''}"><span>${esc(v.name)}</span><select data-set="${esc(v.key)}" data-value="${esc(value)}"${s.busy ? ' disabled' : ''}>${options}</select></label>`
+    }
+    return wrap(`<div class="top"><span></span><div><small>${esc(tv()?.name)}</small><h2>${esc(T('tvfSettings'))}</h2></div>${x}</div><div class="guide picks">
+${d.sections.map((c) => `<h3>${esc(c.name)}</h3>${c.settings.map(pick).join('')}`).join('')}</div>
+<div class="say" role="status">${esc(S.msg || (due || d.restart ? T('tvfDue') : ''))}</div>
+<button class="wide main" data-a="tvfsave"${s.busy || !(due || d.restart) ? ' disabled' : ''}>${esc(T(due || !d.restart ? 'tvfSave' : 'tvfRestart'))}</button>`, T('tvfSettings'))
+  }
+  const f = (name, label, attr) => `<label class="f-${name}">${esc(T(label))}<input name="${name}" id="f-${name}" value="${esc(s.values[name] ?? '')}" autocomplete="off" autocapitalize="off" spellcheck="false" ${attr || ''}></label>`
+  return wrap(`<div class="top"><span></span><h2>${esc(T(s.id ? 'editTv' : 'addTv'))}</h2>${x}</div><form data-keep="1" id="tvform"${s.values.kind === 'tvf' ? ' class="only"' : ''}><label>${esc(T('kind'))}<select name="kind" id="f-kind">${[['lg', 'kindLg'], ['samsung', 'kindSamsung'], ['tvf', 'kindOnly']].map(([k, n]) => `<option value="${k}"${s.values.kind === k ? ' selected' : ''}>${esc(T(n))}</option>`).join('')}</select></label>${f('name', 'name', 'required autocapitalize="words"')}${f('address', 'address', 'required inputmode="url" placeholder="192.168.0.20"')}${f('mac', 'mac', 'placeholder="aa:bb:cc:dd:ee:ff"')}<label class="f-users">${esc(T('users'))}<textarea name="users" id="f-users" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false">${esc((s.values.users || []).join('\n'))}</textarea></label>
 <div class="half">${f('tvf_username', 'tvfUser')}${f('tvf_password', 'tvfPass', `type="password" placeholder="${esc(s.values.has_password ? T('keep') : '')}"`)}</div>${f('tvf_port', 'tvfPort', 'inputmode="numeric"')}
 <p class="err" id="tverr" role="alert"></p><button class="wide main" type="submit">${esc(T('save'))}</button>${s.id ? `<button class="wide" type="button" data-a="deltv">${esc(T('removeTv'))}</button>` : ''}</form><div class="say" role="status">${esc(S.msg)}</div>`, T('editTv'))
 }
 
 /* the back button of the phone closes a sheet */
-let opener = null
+let opener = null, closing = false
 function openSheet(s) {
   if (!S.sheet) {
     opener = document.activeElement
     history.pushState({ sheet: 1 }, '')
   }
   S.sheet = s
+  S.ask = null
   $('sheet')._html = null
   $('sheet').textContent = ''
   S.msg = ''
   render()
   $('sheet').querySelector('.x')?.focus({ preventScroll: true })
 }
-const closeSheet = () => { if (S.sheet) history.back() }
+/* history.back() takes a moment, a second one would leave the page */
+function closeSheet() {
+  if (!S.sheet || closing) return
+  closing = true
+  history.back()
+}
 addEventListener('popstate', () => {
+  closing = false
   if (!S.sheet) return
   S.sheet = null
   render()
   opener?.focus?.({ preventScroll: true })
 })
+
+/* ---- settings of TVF ---- */
+
+/* TVF says what there is to set, the page only draws it */
+async function loadTvf() {
+  const uuid = S.tv
+  const r = await api('remote/tvf/settings', { tv: uuid, language: lang }).catch(() => null)
+  if (uuid !== S.tv) return
+  if (r?.result?.sections) S.tvf = r.result
+  /* what somebody is looking at stays */
+  else if (S.sheet?.kind === 'tvf') return say(T('tvfSilent'))
+  else S.tvf = null
+  render()
+}
+async function setTvf(values, restart) {
+  const s = S.sheet
+  s.busy = true
+  render()
+  let r = null
+  try {
+    r = await api('remote/tvf/settings', { tv: S.tv, restart: restart ? 1 : 0, ...(Object.keys(values).length ? { values: JSON.stringify(values) } : {}) })
+  } catch { /* told below */ }
+  s.busy = false
+  say(T(!r ? 'mError' : r.error ? { refused: 'mTvfRefused', closed: 'mTvfClosed' }[r.error] || 'tvfSilent' : { now: 'mTvfNow', due: 'mTvfDue' }[r.result.restart] || 'saved'))
+  return r?.result
+}
 
 let genres = null
 async function openChannel(id) {
@@ -500,7 +695,9 @@ async function loadEvents(id) {
 /* ---- recording ---- */
 
 async function recordEvent(id) {
-  await api('dvr/entry/create_by_event', { event_id: id, config_uuid: '' })
+  const r = await api('dvr/entry/create_by_event', { event_id: id, config_uuid: '' })
+  /* without one the programme is gone from the guide */
+  if (!r.uuid || !r.uuid.length) throw new Error('nothing recorded')
   say(T('mRec'))
 }
 async function toggleChannelRec(c) {
@@ -521,7 +718,8 @@ async function toggleChannelRec(c) {
 /* ---- actions ---- */
 
 let digitTimer = 0
-const watch = (id) => { setTab('control'); say(S.byId.get(id)?.name || ''); command('channel', id) }
+const watch = (id) => { showKeys(); say(S.byId.get(id)?.name || ''); command('channel', id) }
+const showKeys = () => { if (!wide.matches) setTab('control') }
 function setTab(t) {
   S.tab = t
   store.set('tab', t)
@@ -532,38 +730,51 @@ function setTab(t) {
 const A = {
   tab: setTab,
   tv(v) {
-    if (v === S.tv) { if (S.admin) openSheet({ kind: 'tv' }); return }
-    S.tv = v
+    if (v === S.tv) {
+      S.tvf = null
+      if (S.admin && tv().tvf) loadTvf()
+      if (S.admin || S.tvs.length > 1) openSheet({ kind: 'tv' })
+      return
+    }
+    setTv(v)
     store.set('tv', v)
     render()
   },
-  power() { const t = tv(); command(isOn(t) || t.power === 'starting' ? 'off' : 'on') },
+  power() {
+    const t = tv()
+    if (t.needsPair && isOn(t)) {
+      if (S.admin) openSheet({ kind: 'tv' })
+      return say(T('pairPower'), 5000)
+    }
+    command(isOn(t) || t.power === 'starting' ? 'off' : 'on')
+  },
   on() { command('on') },
   pair() { command('pair') },
-  key(v) { command(v) },
+  key(v, rep) { command(v, undefined, rep) },
   channel(v) { watch(v) },
   watch(v) { closeSheet(); watch(v) },
   tag(v) { S.tag = v; S.q = ''; if ($('q')) $('q').value = ''; store.set('tag', v); render() },
   record() { const c = playing(tv()).ch; if (c) toggleChannelRec(c) },
   chrec(v) { toggleChannelRec(S.byId.get(v)) },
   async evrec(v) {
-    const e = S.sheet?.events?.find((x) => x.eventId === +v)
+    const id = S.sheet?.id, e = S.sheet?.events?.find((x) => x.eventId === +v)
     if (!e) return
     try {
       if (e.dvrUuid && e.dvrState !== 'completed') { await api('dvr/entry/cancel', { uuid: e.dvrUuid }); say(T('mUnplan')) } else await recordEvent(v)
-      await loadEvents(S.sheet.id)
+      if (S.sheet?.id === id) await loadEvents(id)
     } catch { say(T('mError')) }
   },
   seg(v) { S.seg = v; S.open = null; render() },
   open(v) { S.open = S.open === v ? null : v; render() },
-  playrec(v) { setTab('control'); command('recording', v) },
-  playstart(v) { setTab('control'); command('recording_start', v) },
+  playrec(v) { showKeys(); command('recording', v) },
+  playstart(v) { showKeys(); command('recording_start', v) },
   stoprec: (v) => drop(v, 'stop', 'mRecStop'),
   delrec: (v) => drop(v, 'remove', 'mDeleted'),
   unplan: (v) => drop(v, 'cancel', 'mUnplan'),
   digit(v) {
     clearTimeout(digitTimer)
-    if (v.length === 1 && hbbtv(tv())?.keys.numeric.on) return command('number' + v)
+    const n = hbbtv(tv())?.keys.numeric
+    if (v.length === 1 && (teletext(tv()) || (n?.on && !n.own))) return command('number' + v)
     if (v === 'clear') { S.digits = ''; return render() }
     const go = () => { const c = S.byNumber.get(S.digits); S.digits = ''; if (c) watch(c.uuid); else say(T('noNumber')) }
     if (v === 'ok') { if (S.digits) go(); return }
@@ -575,12 +786,33 @@ const A = {
   async signout() {
     if (!confirmed('signout')) return
     try { await api('session/logout') } catch { return say(T('mOffline')) }
+    store.set('session', '')
     S.loaded = false
     S.tvs = []
     S.channels = []
+    S.recs = S.plan = null
     status()
   },
-  addtv() { openSheet({ kind: 'form', id: '', values: { tvf_port: 8080 } }) },
+  addtv() { openSheet({ kind: 'form', id: '', values: { tvf_port: 8080, kind: 'lg' } }) },
+  /* a TVF that does not name its tracks shows its own menu for them, on yellow */
+  tracks() { if (tv()?.play?.audio || tv()?.play?.subtitles) openSheet({ kind: 'tracks' }); else command('yellow') },
+  text() { const k = textKey(tv()); if (k) command(k) },
+  audio(v) { command('audio', v) },
+  subtitle(v) { command('subtitle', v) },
+  movetv(v) {
+    const i = S.tvs.indexOf(tv()), to = i + +v
+    if (i < 0 || !S.tvs[to]) return
+    S.tvs.splice(to, 0, ...S.tvs.splice(i, 1))
+    store.set('order', S.tvs.map((t) => t.uuid).join(','))
+    render()
+  },
+  tvfset() { openSheet({ kind: 'tvf', values: {} }) },
+  async tvfsave() {
+    const s = S.sheet, r = await setTvf(s.values, true)
+    if (!r) return
+    s.values = {}
+    if (r.restart === 'now') { if (S.sheet === s) closeSheet() } else loadTvf()
+  },
   async edittv() {
     try {
       const v = (await api('remote/tv/list')).entries.find((x) => x.uuid === S.tv)
@@ -588,8 +820,9 @@ const A = {
     } catch { say(T('mError')) }
   },
   async deltv() {
-    if (!confirmed('deltv')) return
-    try { await api('remote/tv/delete', { uuid: S.sheet.id }); closeSheet(); status() } catch { say(T('mError')) }
+    const uuid = S.sheet.id
+    if (!confirmed('deltv' + uuid)) return
+    try { await api('remote/tv/delete', { uuid }); closeSheet(); status() } catch { say(T('mError')) }
   }
 }
 async function drop(uuid, what, done) {
@@ -601,6 +834,28 @@ async function drop(uuid, what, done) {
   } catch { say(T('mError')) }
 }
 
+document.addEventListener('change', async (ev) => {
+  if (ev.target.id === 'f-kind') {
+    const other = ev.target.value !== 'lg', port = $('f-tvf_port')
+    ev.target.form.classList.toggle('only', ev.target.value === 'tvf')
+    /* TVF's own defaults: a Samsung uses 8080 itself */
+    if (port.value === (other ? '8080' : '8081')) port.value = other ? '8081' : '8080'
+    return
+  }
+  const k = ev.target.dataset?.set, s = S.sheet
+  if (!k || s?.kind !== 'tvf') return
+  const v = S.tvf.sections.flatMap((c) => c.settings).find((x) => x.key === k)
+  const value = v.options.find((o) => String(o.value) === ev.target.value).value
+  if (v.live) {
+    s.values[k] = value                /* shown until TVF has answered */
+    await setTvf({ [k]: value }, false)
+    delete s.values[k]
+    return loadTvf()
+  }
+  if (value === v.value) delete s.values[k]
+  else s.values[k] = value
+  render()
+})
 document.addEventListener('submit', async (ev) => {
   ev.preventDefault()
   if (ev.target.id === 'login') {
@@ -613,15 +868,24 @@ document.addEventListener('submit', async (ev) => {
   }
   const v = Object.fromEntries(new FormData(ev.target)), id = S.sheet.id
   if (!v.tvf_password) delete v.tvf_password
+  v.users = JSON.stringify(v.users.split('\n').map((u) => u.trim()).filter(Boolean))
   if (id) v.uuid = id
+  const b = ev.target.querySelector('[type=submit]')
+  b.disabled = true                    /* twice would add two TVs */
+  $('tverr').textContent = ''
   try {
     const r = await api('remote/tv/save', v)
-    S.tv = r.uuid
+    setTv(r.uuid)
     store.set('tv', r.uuid)
     closeSheet()
     await status()
-    say(T(id ? 'saved' : 'pairNext'), 5000)
-  } catch { $('tverr').textContent = T('badTv') }
+    say(T(v.kind === 'samsung' && tv()?.needsPair ? 'pairPower' : id || v.kind === 'tvf' ? 'saved' : 'pairNext'), 5000)
+  } catch (e) {
+    b.disabled = false
+    const err = $('tverr'), text = T(e.status === 400 ? 'badTv' : e.status ? 'mError' : 'mOffline')
+    if (err) err.textContent = text
+    else say(text)
+  }
 })
 
 /* ---- fingers ---- */
@@ -645,7 +909,7 @@ document.addEventListener('pointerdown', (e) => {
     el.classList.add('down')
     A.key(el.dataset.v)
     swallow = Date.now() + 1e6
-    press.timer = setTimeout(() => { if (press) press.rep = setInterval(() => A.key(el.dataset.v), 180) }, 450)
+    press.timer = setTimeout(() => { if (press) press.rep = setInterval(() => A.key(el.dataset.v, true), 180) }, 450)
   } else if (el.dataset.a === 'channel') {
     press.timer = setTimeout(() => {
       swallow = Date.now() + 1e6
@@ -677,8 +941,9 @@ document.addEventListener('click', (e) => {
 })
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') return closeSheet()
+  if (e.key === 'Enter' && e.target.id === 'q') e.target.blur()
   if (S.sheet && e.key === 'Tab') {
-    const f = [...$('sheet').querySelectorAll('button:not(:disabled), input')], i = f.indexOf(document.activeElement)
+    const f = [...$('sheet').querySelectorAll('button:not(:disabled), input, select, textarea')], i = f.indexOf(document.activeElement)
     if (f.length && (e.shiftKey ? i <= 0 : i === f.length - 1)) { e.preventDefault(); f[e.shiftKey ? f.length - 1 : 0].focus() }
   }
 })
@@ -688,6 +953,8 @@ document.addEventListener('input', (e) => { if (e.target.id === 'q') { S.q = e.t
 
 let inSight = null
 function render() {
+  const w = wide.matches
+  document.body.classList.toggle('duo', w && !S.login)
   if (S.login) {
     for (const id of ['head', 'tabs', 'sheet']) morph($(id), '')
     $('msg').textContent = ''
@@ -701,24 +968,30 @@ function render() {
     inSight = S.tv
     $('head').querySelector('[data-a=tv][aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }
-  const v = !t && S.tab !== 'recordings' ? 'start' : S.tab
-  morph($('view'), { start: startView, control, channels: channelsView, recordings: recordingsView, digits: digitsView }[v]())
-  if (v === 'channels') rows()
-  else rowEls.clear()
-  morph($('tabs'), ['control', 'channels', 'recordings', 'digits'].map((id) => `<button data-a="tab" data-v="${id}"${S.tab === id ? ' aria-current="page"' : ''}>${esc(T(id))}</button>`).join(''))
+  const tab = shownTab(), v = !t && !w && tab !== 'recordings' ? 'start' : tab
+  morph($('view'), (w ? (t ? control() : startView()) : '') + { start: startView, control, channels: channelsView, recordings: recordingsView, digits: digitsView }[v]())
+  rows()
+  morph($('tabs'), (w ? [] : ['control']).concat('channels', 'recordings', 'digits').map((id) => `<button data-a="tab" data-v="${id}"${tab === id ? ' aria-current="page"' : ''}>${esc(T(id))}</button>`).join(''))
   $('msg').textContent = S.sheet ? '' : S.msg
   morph($('sheet'), sheet())
+  /* what somebody picked outweighs the attribute */
+  for (const e of $('sheet').querySelectorAll('select[data-set]')) if (e.value !== e.dataset.value) e.value = e.dataset.value
 }
 
-setInterval(() => {
-  if (document.hidden) return
-  if (Date.now() - S.channelsAt > 60000) loadChannels()
+/* what does not come with the status */
+function refresh() {
+  if (document.hidden || S.login) return
+  const old = Date.now() - 60000
+  if (S.tab === 'recordings' && S.recsAt < old) loadRecordings()
+  if (S.channelsAt < old) loadChannels()
   else render()
-}, 10000)
+}
+setInterval(refresh, 10000)
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { clearTimeout(statusTimer); stopPress(); return }
+  if (document.hidden) { clearTimeout(statusTimer); statusTimer = 0; stopPress(); return }
+  if (statusBusy) { statusBusy.anew = true; statusBusy.abort() }
   status()
-  if (Date.now() - S.channelsAt > 60000) loadChannels()
+  refresh()
 })
 addEventListener('resize', () => render())
 
@@ -728,5 +1001,4 @@ if (!['control', 'channels', 'recordings', 'digits'].includes(S.tab)) S.tab = 'c
 if (history.state?.sheet) history.replaceState(null, '')
 status()
 loadChannels()
-if (S.tab === 'recordings') setTimeout(loadRecordings, 300)
 }

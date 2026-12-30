@@ -7,10 +7,13 @@
  *  whenever it is opened.
  *
  *  Users, passwords and rights are those of tvheadend. The password is not sent:
- *  the page answers a challenge with a hash over it. A session is a random token
- *  in a cookie. What is stored of it is no use to somebody who reads it, and it
- *  ends when the password changes or the user is disabled, as the token is checked
- *  together with the current password.
+ *  the page answers a challenge with a hash over it. A session is a random token.
+ *  The page keeps it and sends it in a header, as an app on the home screen of an
+ *  iPhone does not get its cookie back when it is started again. The cookie is
+ *  there for browsers that do not let the page store anything. What is kept here
+ *  is no use to somebody who reads it, and a session ends when the password
+ *  changes or the user is disabled, as the token is checked together with the
+ *  current password.
  */
 #include <ctype.h>
 
@@ -24,7 +27,9 @@
 #include "uuid.h"
 
 #define SESSION_COOKIE     "tvhremote"
-#define SESSION_MAX        64
+#define SESSION_HEADER     "X-Remote-Session"
+#define SESSION_MAX        32                  /* for each user */
+#define CHALLENGE_USED     32                  /* remembered, so that none works twice */
 #define SESSION_TIME       (365 * 24 * 3600)   /* s without being used */
 #define SESSION_TOUCH      (24 * 3600)         /* s until the use is saved again */
 #define CHALLENGE_TIME     60                  /* s, the page gets one when the password is there */
@@ -40,6 +45,7 @@ typedef struct remote_session {
 static TAILQ_HEAD(, remote_session) remote_sessions;
 static tvh_mutex_t session_lock;       /* never held together with global_lock */
 static char session_secret[65];
+static struct { char hash[65]; time_t when; } session_used[CHALLENGE_USED];
 
 /* what a password is checked against */
 typedef struct session_verify {
@@ -101,6 +107,8 @@ session_access ( http_connection_t *hc, const char *username, session_verify_t *
     access_destroy(a);
     return NULL;
   }
+  if (a->aa_username == NULL)          /* the superuser */
+    a->aa_username = strdup(username);
   return a;
 }
 
@@ -141,26 +149,29 @@ session_find ( const char *id )
 static int
 session_token ( http_connection_t *hc, char token[65], char id[33] )
 {
-  const char *p = http_arg_get(&hc->hc_args, "Cookie");
+  const char *p = http_arg_get(&hc->hc_args, SESSION_HEADER);
   const size_t len = strlen(SESSION_COOKIE);
   char h[65];
   int i;
 
-  for (; p; p = strchr(p, ';')) {
-    p += strspn(p, "; ");
-    if (strncmp(p, SESSION_COOKIE "=", len + 1))
-      continue;
-    p += len + 1;
-    for (i = 0; i < 64 && isxdigit((unsigned char)p[i]); i++)
-      token[i] = p[i];
-    token[i] = '\0';
-    if (i != 64)
+  if (strempty(p)) {
+    for (p = http_arg_get(&hc->hc_args, "Cookie"); p; p = strchr(p, ';')) {
+      p += strspn(p, "; ");
+      if (!strncmp(p, SESSION_COOKIE "=", len + 1))
+        break;
+    }
+    if (p == NULL)
       return 0;
-    session_hash(h, "session", token);
-    strlcpy(id, h, 33);
-    return 1;
+    p += len + 1;
   }
-  return 0;
+  for (i = 0; i < 64 && isxdigit((unsigned char)p[i]); i++)
+    token[i] = p[i];
+  token[i] = '\0';
+  if (i != 64)
+    return 0;
+  session_hash(h, "session", token);
+  strlcpy(id, h, 33);
+  return 1;
 }
 
 static void
@@ -252,13 +263,45 @@ session_challenge_valid ( const char *c )
   return !strcmp(h, p + 1) && t <= gclk() && t + CHALLENGE_TIME > gclk();
 }
 
+/* An <img> can not say who asks, so the address of a logo carries a hash that only
+ * tvheadend can make. It is good until the next start. */
+void
+remote_logo_hash ( char out[65], int id )
+{
+  char s[24];
+
+  snprintf(s, sizeof(s), "logo%d", id);
+  session_hash(out, session_secret, s);
+  out[32] = '\0';
+}
+
+/* each answer counts once: 0 = it is new */
+static int
+session_answer_used ( const char *response )
+{
+  int i, at = 0, r = 0;
+
+  tvh_mutex_lock(&session_lock);
+  for (i = 0; i < CHALLENGE_USED && !r; i++) {
+    r = !strcmp(session_used[i].hash, response) && session_used[i].hash[0];
+    if (session_used[i].when < session_used[at].when)
+      at = i;
+  }
+  if (!r) {
+    strlcpy(session_used[at].hash, response, sizeof(session_used[at].hash));
+    session_used[at].when = gclk();
+  }
+  tvh_mutex_unlock(&session_lock);
+  return r;
+}
+
 void
 remote_session_login ( http_connection_t *hc )
 {
   const char *user = http_arg_get(&hc->hc_req_args, "username"),
              *chal = http_arg_get(&hc->hc_req_args, "challenge"),
              *resp = http_arg_get(&hc->hc_req_args, "response");
-  char token[65], before[512], h[65];
+  char token[65], before[512], h[65], was[65], id[33];
   session_verify_t v = { 0 };
   remote_session_t *s, *old;
   access_t *a = NULL;
@@ -271,6 +314,10 @@ remote_session_login ( http_connection_t *hc )
     v.hash = resp;
     v.token = token;
     a = session_access(hc, user, &v);
+  }
+  if (a && session_answer_used(resp)) {
+    access_destroy(a);
+    a = NULL;
   }
   if (a == NULL) {
     tvhwarn(LS_REMOTE, "%s: sign-in failed", hc->hc_peer_ipstr);
@@ -287,10 +334,15 @@ remote_session_login ( http_connection_t *hc )
   s->username = strdup(user);
   s->used = gclk();
   tvh_mutex_lock(&session_lock);
+  /* the one that this phone had until now */
+  if (session_token(hc, was, id) && (old = session_find(id)) != NULL)
+    session_free(old, 1);
   TAILQ_INSERT_TAIL(&remote_sessions, s, link);
   session_save(s);
   old = s;
   TAILQ_FOREACH(s, &remote_sessions, link) {
+    if (strcmp(s->username, user))
+      continue;
     count++;
     if (s->used < old->used)
       old = s;
@@ -299,7 +351,7 @@ remote_session_login ( http_connection_t *hc )
     session_free(old, 1);
   tvh_mutex_unlock(&session_lock);
   tvhinfo(LS_REMOTE, "%s: '%s' has signed in", hc->hc_peer_ipstr, user);
-  htsbuf_append_str(&hc->hc_reply, "{}");
+  htsbuf_qprintf(&hc->hc_reply, "{\"session\":\"%s\"}", token);
   session_cookie(hc, token, SESSION_TIME);
 }
 

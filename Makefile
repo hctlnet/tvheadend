@@ -352,7 +352,13 @@ SRCS-2 = \
 	src/remote/remote.c \
 	src/remote/remote_session.c \
 	src/remote/remote_ssap.c \
+	src/remote/remote_net.c \
+	src/remote/remote_samsung.c \
+	src/remote/remote_ws.c \
 	src/remote/remote_tv.c \
+	src/remote/remote_tv_lg.c \
+	src/remote/remote_tv_samsung.c \
+	src/remote/remote_tv_tvf.c \
 	src/remote/remote_tvf.c
 
 SRCS-2 += \

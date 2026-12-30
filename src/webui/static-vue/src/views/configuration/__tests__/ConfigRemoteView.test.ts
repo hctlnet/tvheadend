@@ -21,16 +21,17 @@ stubs.resetEachTest()
 
 const LIVING = {
   uuid: 'a',
+  kind: 'lg',
   name: 'Living room',
   address: '192.0.2.1',
   mac: '',
-  users: 'anna, bert ernie',
+  users: ['anna', 'bert, ernie'],
   tvf_port: 8080,
   tvf_username: 'kodi',
   has_password: true,
   has_key: true,
 }
-const BEDROOM = { ...LIVING, uuid: 'b', name: 'Bedroom', users: '', has_key: false }
+const BEDROOM = { ...LIVING, uuid: 'b', name: 'Bedroom', users: [], has_key: false }
 
 let answers: Record<string, unknown>
 let wrapper: VueWrapper | undefined
@@ -66,7 +67,7 @@ describe('ConfigRemoteView', () => {
   it('shows state and users of each TV', async () => {
     const rows = (await open()).findAll('tbody tr')
     expect(rows[0].text()).toContain('On, TVF is open')
-    expect(rows[0].text()).toContain('anna, bert ernie')
+    expect(rows[0].text()).toContain('anna, bert, ernie')
     expect(rows[1].text()).toContain('Not paired')
     expect(rows[1].text()).toContain('All')
   })
@@ -84,7 +85,7 @@ describe('ConfigRemoteView', () => {
     await button(w, 'Edit').trigger('click')
     await w.find('form').trigger('submit')
     await flushPromises()
-    expect(calls('remote/tv/save')[0]).toMatchObject({ uuid: 'a', users: 'anna,bert ernie', tvf_username: 'kodi' })
+    expect(calls('remote/tv/save')[0]).toMatchObject({ uuid: 'a', users: ['anna', 'bert, ernie'], tvf_username: 'kodi' })
     expect(calls('remote/tv/save')[0].tvf_password).toBeUndefined()
     await button(w, 'Edit').trigger('click')
     await w.find('input[id$="-user"]').setValue('')
@@ -119,6 +120,28 @@ describe('ConfigRemoteView', () => {
     await button(w, 'Remove').trigger('click')
     await flushPromises()
     expect(calls('remote/tv/delete')).toEqual([{ uuid: 'a' }])
+  })
+
+  it('knows what a Samsung and a TV with TVF only can do', async () => {
+    const samsung = { ...LIVING, uuid: 'c', kind: 'samsung', has_key: false }
+    const other = { ...LIVING, uuid: 'd', kind: 'tvf', has_key: false }
+    answers['remote/tv/list'] = { entries: [samsung, other] }
+    answers['remote/status'] = { tvs: [{ uuid: 'c', power: 'on', tvf: true }, { uuid: 'd', power: 'on', tvf: true }] }
+    const rows = (await open()).findAll('tbody tr')
+    expect(rows[0].text()).toContain('On, pair it to switch it on and off')
+    expect(rows[1].text()).toContain('On, TVF is open')
+    expect(rows[1].text()).not.toContain('Pair')
+  })
+
+  it('sends the type, and its usual port', async () => {
+    const w = await open()
+    await button(w, 'Add TV').trigger('click')
+    await w.find('input[id$="-name"]').setValue('Office')
+    await w.find('input[id$="-address"]').setValue('192.0.2.9')
+    await w.find('select').setValue('samsung')
+    await w.find('form').trigger('submit')
+    await flushPromises()
+    expect(calls('remote/tv/save')[0]).toMatchObject({ kind: 'samsung', name: 'Office', tvf_port: 8081 })
   })
 
   it('stops asking when it is left', async () => {

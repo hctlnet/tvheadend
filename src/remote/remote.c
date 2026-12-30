@@ -7,6 +7,7 @@
  *  the common API; here is the list of the TVs, the commands to them and the
  *  channel list with now and next in one piece.
  */
+#include <ctype.h>
 #include "tvheadend.h"
 #include "access.h"
 #include "api.h"
@@ -39,18 +40,97 @@ static tvh_mutex_t remote_lock;        /* the list; not taken with global_lock h
  * Configuration
  * *************************************************************************/
 
+static const char *const remote_kinds[] = {
+  [REMOTE_KIND_LG] = "lg", [REMOTE_KIND_SAMSUNG] = "samsung", [REMOTE_KIND_TVF] = "tvf"
+};
+
+static int
+remote_kind ( const char *str )
+{
+  int i;
+
+  for (i = 0; str && i < ARRAY_SIZE(remote_kinds); i++)
+    if (!strcmp(remote_kinds[i], str))
+      return i;
+  return -1;
+}
+
+/* The users of a TV are kept one per line: all else may be part of a name */
+static htsmsg_t *
+remote_users_list ( const char *users )
+{
+  htsmsg_t *l = htsmsg_create_list();
+  char *s, *save = NULL, *buf = tvh_strdupa(users);
+
+  for (s = strtok_r(buf, "\n", &save); s; s = strtok_r(NULL, "\n", &save))
+    htsmsg_add_str(l, NULL, s);
+  return l;
+}
+
+/* a list of names, or as it was at first: one string with commas. Returns NULL
+ * if it is not understood: no users would mean everybody */
+static char *
+remote_users_get ( htsmsg_t *m, const char *key )
+{
+  htsmsg_t *l = htsmsg_get_list(m, key);
+  const char *s = l ? NULL : htsmsg_get_str(m, key);
+  htsbuf_queue_t q;
+  htsmsg_field_t *f;
+  char *buf, *n, *t, *save = NULL;
+  int count = 0, empty = 1;
+
+  if (l == NULL && s == NULL)
+    return NULL;
+  htsbuf_queue_init(&q, 0);
+  if (l) {
+    HTSMSG_FOREACH(f, l) {
+      empty = 0;
+      s = htsmsg_field_get_str(f);
+      if (strempty(s) || strchr(s, '\n')) {
+        count = 0;
+        break;
+      }
+      htsbuf_qprintf(&q, "%s%s", count++ ? "\n" : "", s);
+    }
+  } else {
+    empty = *s == '\0';
+    buf = tvh_strdupa(s);
+    for (n = strtok_r(buf, ",\n", &save); n; n = strtok_r(NULL, ",\n", &save)) {
+      while (*n == ' ')
+        n++;
+      for (t = n + strlen(n); t > n && t[-1] == ' '; )
+        *--t = '\0';
+      if (*n)
+        htsbuf_qprintf(&q, "%s%s", count++ ? "\n" : "", n);
+    }
+  }
+  buf = count || empty ? htsbuf_to_string(&q) : NULL;
+  htsbuf_queue_flush(&q);
+  return buf;
+}
+
 static void
 remote_save ( remote_entry_t *e )
 {
   htsmsg_t *m = htsmsg_create_map();
+  char *s, *users = tvh_strdupa(e->conf.users);
 
   htsmsg_add_str(m, "name", e->conf.name);
   htsmsg_add_str(m, "address", e->conf.address);
   htsmsg_add_str(m, "mac", e->conf.mac);
-  htsmsg_add_str(m, "users", e->conf.users);
+  /* "users" is for versions that do not know the list: without it they would
+   * let everybody in */
+  for (s = users; (s = strchr(s, '\n')) != NULL; )
+    *s = ',';
+  htsmsg_add_str(m, "users", users);
+  htsmsg_add_msg(m, "userlist", remote_users_list(e->conf.users));
   htsmsg_add_str(m, "key", e->conf.key);
+  htsmsg_add_str(m, "cert", e->conf.cert);
+  htsmsg_add_bool(m, "pin", e->conf.pin);
   htsmsg_add_str(m, "app", e->conf.app);
   htsmsg_add_u32(m, "tvf_port", e->conf.tvf_port);
+  htsmsg_add_str(m, "kind", remote_kinds[e->conf.kind]);
+  htsmsg_add_bool(m, "mac_learned", e->conf.mac_learned);
   htsmsg_add_str(m, "tvf_username", e->conf.tvf_username);
   htsmsg_add_str(m, "tvf_password", e->conf.tvf_password);
   hts_settings_save(m, "remote/tvs/%s", e->uuid);
@@ -69,15 +149,21 @@ remote_find ( const char *uuid )
   return NULL;
 }
 
-/* from the thread of a TV that has just been paired */
+/* what is said about another TV than the one that is there now does not count */
 static void
-remote_key_changed ( const char *uuid, const char *key )
+remote_learned ( const char *uuid, const remote_tv_conf_t *conf )
 {
   remote_entry_t *e;
 
   tvh_mutex_lock(&remote_lock);
-  if ((e = remote_find(uuid)) != NULL) {
-    tvh_str_set(&e->conf.key, key);
+  if ((e = remote_find(uuid)) != NULL && e->conf.kind == conf->kind &&
+      !strcmp(e->conf.address, conf->address)) {
+    tvh_str_set(&e->conf.key, conf->key);
+    tvh_str_set(&e->conf.cert, conf->cert);
+    if (!e->conf.mac[0] || e->conf.mac_learned) {
+      tvh_str_set(&e->conf.mac, conf->mac);
+      e->conf.mac_learned = conf->mac_learned;
+    }
     remote_save(e);
   }
   tvh_mutex_unlock(&remote_lock);
@@ -90,6 +176,7 @@ remote_load ( void )
   htsmsg_field_t *f;
   remote_entry_t *e;
   remote_tv_conf_t c;
+  char *users;
 
   if ((l = hts_settings_load("remote/tvs")) == NULL)
     return;
@@ -100,16 +187,27 @@ remote_load ( void )
     c.name         = (char *)htsmsg_get_str(m, "name");
     c.address      = (char *)htsmsg_get_str(m, "address");
     c.mac          = (char *)htsmsg_get_str(m, "mac");
-    c.users        = (char *)htsmsg_get_str(m, "users");
+    users          = remote_users_get(m, "userlist") ?: remote_users_get(m, "users");
+    if (users == NULL && htsmsg_field_find(m, "users") != NULL)
+      users        = strdup("\n");     /* not understood: nobody but administrators */
+    c.users        = users;
+    c.cert         = (char *)htsmsg_get_str(m, "cert");
+    c.pin          = htsmsg_get_bool_or_default(m, "pin", 0);
     c.key          = (char *)htsmsg_get_str(m, "key");
     c.app          = (char *)htsmsg_get_str(m, "app") ?: (char *)REMOTE_TVF_APP;
     c.tvf_username = (char *)htsmsg_get_str(m, "tvf_username");
     c.tvf_password = (char *)htsmsg_get_str(m, "tvf_password");
     c.tvf_port     = htsmsg_get_u32_or_default(m, "tvf_port", REMOTE_TVF_PORT);
+    c.kind         = remote_kind(htsmsg_get_str(m, "kind"));
+    if (c.kind < 0)                    /* as it was written at first */
+      c.kind = !htsmsg_get_bool_or_default(m, "tvf_only", 0) ? REMOTE_KIND_LG :
+               htsmsg_get_bool_or_default(m, "samsung", 0) ? REMOTE_KIND_SAMSUNG : REMOTE_KIND_TVF;
+    c.mac_learned  = htsmsg_get_bool_or_default(m, "mac_learned", 0);
     e = calloc(1, sizeof(*e));
     strlcpy(e->uuid, htsmsg_field_name(f), sizeof(e->uuid));
     remote_tv_conf_copy(&e->conf, &c);
-    e->tv = remote_tv_start(e->uuid, &e->conf, remote_key_changed);
+    free(users);
+    e->tv = remote_tv_start(e->uuid, &e->conf, remote_learned);
     TAILQ_INSERT_TAIL(&remote_entries, e, link);
   }
   htsmsg_destroy(l);
@@ -125,7 +223,7 @@ remote_is_admin ( access_t *perm )
 static int
 remote_allowed ( remote_entry_t *e, access_t *perm )
 {
-  char *users, *s, *t, *save = NULL;
+  char *users, *s, *save = NULL;
   int r = 0;
 
   if (!e->conf.users[0] || remote_is_admin(perm))
@@ -133,13 +231,8 @@ remote_allowed ( remote_entry_t *e, access_t *perm )
   if (strempty(perm->aa_username))
     return 0;
   users = tvh_strdupa(e->conf.users);
-  for (s = strtok_r(users, ",", &save); s && !r; s = strtok_r(NULL, ",", &save)) {
-    while (*s == ' ')
-      s++;
-    for (t = s + strlen(s); t > s && t[-1] == ' '; )
-      *--t = '\0';
+  for (s = strtok_r(users, "\n", &save); s && !r; s = strtok_r(NULL, "\n", &save))
     r = !strcmp(s, perm->aa_username);
-  }
   return r;
 }
 
@@ -223,6 +316,10 @@ api_remote_command
       return EINVAL;
     if ((r = remote_resolve(perm, cmd, id, &arg)) != 0)
       return r;
+  } else if (!strcmp(cmd, "audio") || !strcmp(cmd, "subtitle")) {
+    if (id == NULL || !isdigit((unsigned char)id[0]))
+      return EINVAL;
+    arg = strtoul(id, NULL, 10);
   }
   tvh_mutex_lock(&remote_lock);
   e = remote_find(htsmsg_get_str(args, "tv"));
@@ -232,6 +329,76 @@ api_remote_command
     r = remote_tv_command(e->tv, cmd, arg);
   tvh_mutex_unlock(&remote_lock);
   return r;
+}
+
+/* Reads the settings of TVF, or changes them: "values" (JSON) and "restart".
+ * The answer is that of TVF or "error". What there is to set is up to TVF. For
+ * administrators: it lasts, holds for everybody and may start TVF anew. */
+static int
+api_remote_tvf_settings
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *lang = htsmsg_get_str(args, "language"), *str = htsmsg_get_str(args, "values");
+  const int restart = htsmsg_get_bool_or_default(args, "restart", 0);
+  const char *error = "silent";
+  htsmsg_t *values = NULL, *call, *params, *list, *res, *m, *r;
+  remote_entry_t *e;
+  remote_tvf_t tvf = { .denied = 0 };
+  int front = 0;
+
+  if (str && ((values = htsmsg_json_deserialize(str)) == NULL || values->hm_islist)) {
+    htsmsg_destroy(values);
+    return EINVAL;
+  }
+  tvh_mutex_lock(&remote_lock);
+  e = remote_find(htsmsg_get_str(args, "tv"));
+  if (e && !remote_allowed(e, perm))
+    e = NULL;
+  if (e && (front = remote_tv_in_front(e->tv)) != 0) {
+    strlcpy(tvf.address, e->conf.address, sizeof(tvf.address));
+    strlcpy(tvf.username, e->conf.tvf_username, sizeof(tvf.username));
+    strlcpy(tvf.password, e->conf.tvf_password, sizeof(tvf.password));
+    tvf.port = e->conf.tvf_port;
+  }
+  tvh_mutex_unlock(&remote_lock);
+  if (e == NULL) {
+    htsmsg_destroy(values);
+    return ENOENT;
+  }
+  *resp = htsmsg_create_map();
+  if (!front) {
+    htsmsg_destroy(values);
+    htsmsg_add_str(*resp, "error", "closed");
+    return 0;
+  }
+  params = htsmsg_create_map();
+  call = htsmsg_create_map();
+  if (values || restart) {
+    htsmsg_add_str(call, "method", "TVF.SetSettings");
+    if (values)
+      htsmsg_add_msg(params, "values", values);
+    htsmsg_add_bool(params, "restart", restart);
+  } else {
+    htsmsg_add_str(call, "method", "TVF.GetSettings");
+    if (lang)
+      htsmsg_add_str(params, "language", lang);
+  }
+  htsmsg_add_msg(call, "params", params);
+  list = htsmsg_create_list();
+  htsmsg_add_msg(list, NULL, call);
+  res = remote_tvf_call(&tvf, list);     /* without a lock, this may take seconds */
+  if (res && (m = htsmsg_get_map_in_list(res, 1)) != NULL) {
+    if ((r = htsmsg_get_map(m, "result")) != NULL) {
+      htsmsg_add_msg(*resp, "result", htsmsg_copy(r));
+      error = NULL;
+    } else if ((r = htsmsg_get_map(m, "error")) != NULL) {
+      error = htsmsg_get_s32_or_default(r, "code", 0) == -32601 ? "old" : "refused";
+    }
+  }
+  htsmsg_destroy(res);
+  if (error)
+    htsmsg_add_str(*resp, "error", error);
+  return 0;
 }
 
 static void
@@ -252,19 +419,41 @@ remote_add_event ( htsmsg_t *out, const char *key, epg_broadcast_t *b,
   htsmsg_add_msg(out, key, m);
 }
 
+/* Does the channel come with an HbbTV application? If it is being received,
+ * what counts is the service in use: another one may differ */
+static int
+remote_has_hbbtv ( channel_t *ch )
+{
+  idnode_list_mapping_t *ilm;
+  service_t *s;
+  int any = 0, running = 0, app;
+
+  LIST_FOREACH(ilm, &ch->ch_services, ilm_in2_link) {
+    s = (service_t *)ilm->ilm_in1;
+    tvh_mutex_lock(&s->s_stream_mutex);
+    app = s->s_hbbtv != NULL;
+    tvh_mutex_unlock(&s->s_stream_mutex);
+    any |= app;
+    if (s->s_status == SERVICE_RUNNING)
+      running |= app ? 2 : 1;
+  }
+  return running ? running > 1 : any;
+}
+
 static int
 api_remote_channels
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
 {
   const int recorder = access_verify2(perm, ACCESS_RECORDER) == 0;
-  char buf[128], ibuf[64], ubuf[UUID_HEX_SIZE];
+  char buf[128], ibuf[64], logo[96], hash[65], ubuf[UUID_HEX_SIZE];
+  htsmsg_field_t *f;
   htsmsg_t *l = htsmsg_create_list(), *tags = htsmsg_create_list(), *m, *t;
   channel_t **list, *ch;
   channel_tag_t **ctlist, *ct;
   idnode_list_mapping_t *ilm;
   dvr_entry_t *de;
   const char *s;
-  int i, count;
+  int i, id, count;
 
   tvh_mutex_lock(&global_lock);
   ctlist = channel_tag_get_sorted_list(NULL, &count);
@@ -290,8 +479,12 @@ api_remote_channels
       htsmsg_add_str(m, "number", channel_get_number_as_str(ch, buf, sizeof(buf)));
     htsmsg_add_str(m, "name", channel_get_name(ch, ""));
     if (!strempty(s = channel_get_icon(ch)) &&
-        (s = imagecache_get_propstr(s, ibuf, sizeof(ibuf))) != NULL)
-      htsmsg_add_str(m, "icon", s);
+        (s = imagecache_get_propstr(s, ibuf, sizeof(ibuf))) != NULL) {
+      if (sscanf(s, "imagecache/%d", &id) == 1)
+        htsmsg_add_s32(m, "logo", id);
+      else
+        htsmsg_add_str(m, "icon", s);
+    }
     t = htsmsg_create_list();
     LIST_FOREACH(ilm, &ch->ch_ctms, ilm_in2_link) {
       ct = (channel_tag_t *)ilm->ilm_in1;
@@ -299,6 +492,8 @@ api_remote_channels
         htsmsg_add_uuid(t, NULL, &ct->ct_id.in_uuid);
     }
     htsmsg_add_msg(m, "tags", t);
+    if (remote_has_hbbtv(ch))
+      htsmsg_add_bool(m, "hbbtv", 1);
     remote_add_event(m, "now", ch->ch_epg_now, perm);
     remote_add_event(m, "next", ch->ch_epg_next, perm);
     if (recorder)
@@ -311,6 +506,15 @@ api_remote_channels
   }
   free(list);
   tvh_mutex_unlock(&global_lock);
+
+  /* takes a while with many channels, so not under the lock */
+  HTSMSG_FOREACH(f, l)
+    if ((m = htsmsg_get_map_by_field(f)) != NULL && !htsmsg_get_s32(m, "logo", &id)) {
+      remote_logo_hash(hash, id);
+      snprintf(logo, sizeof(logo), "logo/%d-%s", id, hash);
+      htsmsg_delete_field(m, "logo");
+      htsmsg_add_str(m, "icon", logo);
+    }
 
   *resp = htsmsg_create_map();
   htsmsg_add_s64(*resp, "now", gclk());
@@ -333,12 +537,15 @@ api_remote_tv_list
     htsmsg_add_str(m, "name", e->conf.name);
     htsmsg_add_str(m, "address", e->conf.address);
     htsmsg_add_str(m, "mac", e->conf.mac);
-    htsmsg_add_str(m, "users", e->conf.users);
+    htsmsg_add_msg(m, "users", remote_users_list(e->conf.users));
     htsmsg_add_u32(m, "tvf_port", e->conf.tvf_port);
+    htsmsg_add_str(m, "kind", remote_kinds[e->conf.kind]);
     htsmsg_add_str(m, "tvf_username", e->conf.tvf_username);
     /* the secrets stay here */
     htsmsg_add_bool(m, "has_password", e->conf.tvf_password[0] != '\0');
     htsmsg_add_bool(m, "has_key", e->conf.key[0] != '\0');
+    htsmsg_add_bool(m, "has_cert", e->conf.cert[0] != '\0');
+    htsmsg_add_bool(m, "pin", e->conf.pin);
     htsmsg_add_msg(l, NULL, m);
   }
   tvh_mutex_unlock(&remote_lock);
@@ -359,38 +566,58 @@ static int
 api_remote_tv_save
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
 {
-  const char *uuid = htsmsg_get_str(args, "uuid");
+  const char *uuid = htsmsg_get_str(args, "uuid"), *kind;
   remote_entry_t *e;
   remote_tv_conf_t c, def = { .app = (char *)REMOTE_TVF_APP, .tvf_port = REMOTE_TVF_PORT };
+  const remote_tvf_t *tvf;             /* what fits there */
   tvh_uuid_t u;
   uint8_t mac[6];
   int64_t port;
+  char *users = NULL;
+
+  if (htsmsg_field_find(args, "users") && (users = remote_users_get(args, "users")) == NULL)
+    return EINVAL;
 
   tvh_mutex_lock(&remote_lock);
   e = remote_find(uuid);
   if (!strempty(uuid) && e == NULL) {
     tvh_mutex_unlock(&remote_lock);
+    free(users);
     return ENOENT;
   }
   remote_tv_conf_copy(&c, e ? &e->conf : &def);
   remote_arg(args, "name", &c.name);
   remote_arg(args, "address", &c.address);
   remote_arg(args, "mac", &c.mac);
-  remote_arg(args, "users", &c.users);
+  if (users) {
+    free(c.users);
+    c.users = users;
+  }
+  c.pin = htsmsg_get_bool_or_default(args, "pin", c.pin);
   remote_arg(args, "tvf_username", &c.tvf_username);
   remote_arg(args, "tvf_password", &c.tvf_password);
   if (!htsmsg_get_s64(args, "tvf_port", &port))
     c.tvf_port = port;
+  if ((kind = htsmsg_get_str(args, "kind")) != NULL)
+    c.kind = remote_kind(kind);
+  if (!e || strcmp(c.mac, e->conf.mac))
+    c.mac_learned = 0;
   if (!c.name[0] || !c.address[0] || strpbrk(c.address, "/@ \r\n") ||
-      c.tvf_port <= 0 || c.tvf_port > 65535 ||
+      c.tvf_port <= 0 || c.tvf_port > 65535 || c.kind < 0 ||
+      strlen(c.address) >= sizeof(tvf->address) ||
+      strlen(c.tvf_username) >= sizeof(tvf->username) ||
+      strlen(c.tvf_password) >= sizeof(tvf->password) ||
       (c.mac[0] && remote_mac_parse(c.mac, mac))) {
     remote_tv_conf_free(&c);
     tvh_mutex_unlock(&remote_lock);
     return EINVAL;
   }
   /* another TV: the key was not made for it */
-  if (e && strcmp(c.address, e->conf.address) && strcmp(c.mac, e->conf.mac))
+  if (e && ((strcmp(c.address, e->conf.address) && strcmp(c.mac, e->conf.mac)) ||
+            c.kind != e->conf.kind)) {
     tvh_str_set(&c.key, "");
+    tvh_str_set(&c.cert, "");
+  }
   if (e) {
     remote_tv_conf_free(&e->conf);
     e->conf = c;
@@ -400,7 +627,7 @@ api_remote_tv_save
     uuid_set(&u, NULL);
     uuid_get_hex(&u, e->uuid);
     e->conf = c;
-    e->tv = remote_tv_start(e->uuid, &e->conf, remote_key_changed);
+    e->tv = remote_tv_start(e->uuid, &e->conf, remote_learned);
     TAILQ_INSERT_TAIL(&remote_entries, e, link);
   }
   remote_save(e);
@@ -439,7 +666,7 @@ api_remote_tv_delete
 /* what the page may ask for with its own sign-in. The rights that each of
  * these needs are checked as usual */
 static const char *const remote_page_api[] = {
-  "remote/status", "remote/command", "remote/channels",
+  "remote/status", "remote/command", "remote/channels", "remote/tvf/settings",
   "remote/tv/list", "remote/tv/save", "remote/tv/delete",
   "epg/events/grid", "epg/content_type/list",
   "dvr/entry/grid_upcoming", "dvr/entry/grid_finished", "dvr/entry/create_by_event",
@@ -506,6 +733,20 @@ page_remote_api ( http_connection_t *hc, const char *op )
 }
 
 static int
+page_remote_logo ( http_connection_t *hc, const char *name )
+{
+  char hash[65], fname[PATH_MAX];
+  int id, len = 0;
+
+  if (sscanf(name, "%d-%n", &id, &len) != 1 || len == 0)
+    return HTTP_STATUS_NOT_FOUND;
+  remote_logo_hash(hash, id);
+  if (strcmp(name + len, hash) || imagecache_filename(id, fname, sizeof(fname)))
+    return HTTP_STATUS_NOT_FOUND;
+  return http_serve_file(hc, fname, 0, NULL, NULL, NULL, NULL, NULL);
+}
+
+static int
 page_remote ( http_connection_t *hc, const char *remain, void *opaque )
 {
   if (remain == NULL) {
@@ -515,6 +756,8 @@ page_remote ( http_connection_t *hc, const char *remain, void *opaque )
   }
   if (!strncmp(remain, "api/", 4))
     return page_remote_api(hc, remain + 4);
+  if (!strncmp(remain, "logo/", 5))
+    return page_remote_logo(hc, remain + 5);
   if (*remain == '\0')
     remain = "index.html";
   return page_static_file(hc, remain, (void *)REMOTE_STATIC);
@@ -530,6 +773,7 @@ remote_init ( void )
   static api_hook_t ah[] = {
     { "remote/status",    ACCESS_WEB_INTERFACE, api_remote_status,    NULL },
     { "remote/command",   ACCESS_WEB_INTERFACE, api_remote_command,   NULL },
+    { "remote/tvf/settings", ACCESS_ADMIN, api_remote_tvf_settings, NULL },
     { "remote/channels",  ACCESS_WEB_INTERFACE, api_remote_channels,  NULL },
     { "remote/tv/list",   ACCESS_ADMIN,         api_remote_tv_list,   NULL },
     { "remote/tv/save",   ACCESS_ADMIN,         api_remote_tv_save,   NULL },
@@ -553,6 +797,10 @@ remote_done ( void )
 
   remote_session_done();
 
+  tvh_mutex_lock(&remote_lock);
+  TAILQ_FOREACH(e, &remote_entries, link)
+    remote_tv_stop_begin(e->tv);
+  tvh_mutex_unlock(&remote_lock);
   while (1) {
     tvh_mutex_lock(&remote_lock);
     if ((e = TAILQ_FIRST(&remote_entries)) != NULL)
